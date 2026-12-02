@@ -154,7 +154,8 @@ export async function handleGateways(request, env, url, input) {
           await db.batch(statements);
         }
       }
-      if (await getMode(db,g.org_id)==='harness') {
+      const claimHasAcpRegistration=Array.isArray(input?.capabilities)&&input.capabilities.includes('acp-v1')&&Array.isArray(input?.acpAgents)&&input.acpAgents.length>0;
+      if (claimHasAcpRegistration && await getMode(db,g.org_id)==='harness') {
         try {
           const { resumeAgentFallbacksForGateway } = await import('../channelRoutes.js');
           await resumeAgentFallbacksForGateway(env,{orgId:g.org_id,gatewayId:g.id,at});
