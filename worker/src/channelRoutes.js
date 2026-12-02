@@ -1005,22 +1005,97 @@ export async function resumeAgentFallbackOnComputer(env, orgId, request) {
   const requester = await getUserByLogin(env.DB, request.requester_login).catch(() => null);
   const row = await env.DB.prepare(`SELECT * FROM channel_messages WHERE org_id=?1 AND id=?2 AND channel=?3 AND deleted_at IS NULL`)
     .bind(orgId, request.source_message_id, request.channel).first();
+  const owner = await getUserByGithubId(env.DB, request.owner_id).catch(() => null);
+  const ownerMembership = await env.DB.prepare(`SELECT created_at FROM memberships WHERE org_id=?1 AND user_github_id=?2
+    AND LOWER(TRIM(COALESCE(role,'guest')))!='guest'`).bind(orgId,String(request.owner_id)).first();
+  const requesterMembership = await env.DB.prepare(`SELECT created_at FROM memberships WHERE org_id=?1 AND user_github_id=?2
+    AND LOWER(TRIM(COALESCE(role,'guest')))!='guest'`).bind(orgId,String(request.requester_id)).first();
   const teammate = agent ? await loadTeammate(env.DB, orgId, agent.provider, env).catch(() => null) : null;
   const node = teammate?.remote?.gatewayId && teammate.remote.agentKey
     ? await env.DB.prepare(`SELECT g.last_seen_at FROM hx_gateways g JOIN hx_gateway_acp_agents a
       ON a.org_id=g.org_id AND a.gateway_id=g.id AND a.agent_key=?3
       WHERE g.org_id=?1 AND g.id=?2 AND g.revoked_at IS NULL`).bind(orgId, teammate.remote.gatewayId, teammate.remote.agentKey).first().catch(() => null)
     : null;
-  if (!agent || !requester || !row || !teammate?.enabled || teammate.agentId !== agent.id || !node || node.last_seen_at == null ||
+  if (!agent || !requester || !owner || owner.login !== request.owner_login || agent.owner_login !== request.owner_login ||
+      !ownerMembership || ownerMembership.created_at !== request.owner_membership || !requesterMembership || requesterMembership.created_at !== request.requester_membership ||
+      !row || (row.parent_id || row.id) !== request.thread_id || await sha256Hex(row.body) !== request.source_hash ||
+      !teammate?.enabled || teammate.agentId !== agent.id || teammate.remote?.gatewayId !== request.gateway_id || request.gateway_id == null || !node || node.last_seen_at == null ||
       Date.now() - Number(node.last_seen_at) > 90_000 || !await mayRunAgent(env.DB, orgId, agent, request.requester_id) ||
       !await mayUseConversation(env.DB, orgId, request.requester_id, request.channel) || await getMode(env.DB, orgId).catch(() => null) !== 'harness')
     return { error: 'The execution computer is not available or access changed.' };
   const members = await listMembers(env.DB, orgId, request.requester_id).catch(() => []);
   const resolved = await resolveChannel(env.DB, orgId, requester, request.channel, members).catch(() => null);
   if (!resolved) return { error: 'The original conversation is unavailable.' };
-  await runAgents(env, { orgId, session: { github_id: request.requester_id }, user: requester, resolved, row, members,
+  // Gateway claims are a polling hot path. Queue the resumed ACP turn without
+  // waiting here for its answer; the normal run watcher and Gateway finish
+  // callback deliver completion independently.
+  await runAgents({ ...env, TEAMMATE_WATCH_MS: '0' }, { orgId, session: { github_id: request.requester_id }, user: requester, resolved, row, members,
     locale: requester.locale || 'en', agents: [agent], forceLocalFallbackAgentId: agent.id });
   return { ok: true };
+}
+
+async function settleReturnedFallbackCard(env, request, at) {
+  const db = env.DB;
+  await db.prepare(`UPDATE hx_agent_fallback_approvals SET decided_at=COALESCE(decided_at,?3),
+    decided_by=COALESCE(decided_by,'system:gateway'),updated_at=?3
+    WHERE org_id=?1 AND id=?2 AND status='returned_to_node'`).bind(request.org_id,request.id,at).run();
+  const row = await db.prepare(`SELECT recipient_user_id,data FROM cards WHERE org_id=?1 AND card_id=?2`).bind(request.org_id,request.card_id).first();
+  if (!row) return;
+  let card;
+  try { card=JSON.parse(row.data); } catch { return; }
+  if (card.status === 'approved') return;
+  const owner = await getUserByLogin(db,request.owner_login).catch(()=>null);
+  const locale = owner?.locale || 'en';
+  card.status='approved';
+  card.summary=serverText(locale,'agent.fallbackReturnedToComputer');
+  const saved = await db.prepare(`UPDATE cards SET data=?5,status='approved',updated_at=?6
+    WHERE org_id=?1 AND card_id=?2 AND recipient_user_id=?3 AND status='pending' AND data=?4`)
+    .bind(request.org_id,request.card_id,row.recipient_user_id,row.data,JSON.stringify(card),at).run();
+  if (!saved.meta?.changes) return;
+  await appendCardEvent(db,request.org_id,{cardId:request.card_id,type:'decided',action:'return_to_node',actorUserId:'system:gateway',note:'computer reconnected',snapshot:card});
+  await announceCards(env,request.org_id,[card]).catch(()=>{});
+}
+
+export async function resumeAgentFallbacksForGateway(env,{orgId,gatewayId,at=Date.now(),limit=10}) {
+  const db=env.DB, stamp=new Date(at).toISOString(), recoveryBefore=new Date(at-5*60*1000).toISOString();
+  const {results=[]}=await db.prepare(`SELECT * FROM hx_agent_fallback_approvals
+    WHERE org_id=?1 AND gateway_id=?2 AND expires_at>?3
+      AND ((status='pending' AND (decided_by IS NULL OR (decided_by='system:gateway' AND updated_at<=?4)))
+        OR (status='returned_to_node' AND (decided_by IS NULL OR decided_by!='system:gateway' OR updated_at<=?4)))
+    ORDER BY created_at,id LIMIT ?5`).bind(orgId,gatewayId,stamp,recoveryBefore,Math.max(1,Math.min(25,Number(limit)||10))).all();
+  let resumed=0;
+  for(const request of results) {
+    const findJob=async createdAfter=>db.prepare(`SELECT id,status FROM hx_gateway_jobs
+      WHERE org_id=?1 AND gateway_id=?2 AND created_at>=?3 AND json_valid(payload)=1
+        AND json_extract(payload,'$.conversationContext.sourceMessageId')=?4 LIMIT 1`)
+      .bind(orgId,gatewayId,createdAfter,request.source_message_id).first();
+    const prior=await findJob(Date.parse(request.created_at));
+    if(prior) {
+      if(request.status==='pending') await db.prepare(`UPDATE hx_agent_fallback_approvals SET status='returned_to_node',updated_at=?3 WHERE org_id=?1 AND id=?2 AND status='pending'`)
+        .bind(orgId,request.id,stamp).run();
+      await settleReturnedFallbackCard(env,{...request,org_id:orgId},stamp);
+      continue;
+    }
+    const claimed=await db.prepare(`UPDATE hx_agent_fallback_approvals SET status='returned_to_node',decided_by='system:gateway',updated_at=?4
+      WHERE org_id=?1 AND id=?2 AND status=?3 AND updated_at=?5 AND expires_at>?4
+        AND (status='pending' OR decided_by!='system:gateway' OR decided_by IS NULL OR updated_at<=?6)`)
+      .bind(orgId,request.id,request.status,stamp,request.updated_at,recoveryBefore).run();
+    if(!claimed.meta?.changes) continue;
+    let outcome;
+    try { outcome=await resumeAgentFallbackOnComputer(env,orgId,request); }
+    catch(error) { outcome={error:String(error?.message||error).slice(0,160)}; }
+    const queued=await findJob(at);
+    if(!queued) {
+      await db.prepare(`UPDATE hx_agent_fallback_approvals SET status='pending',updated_at=?4
+        WHERE org_id=?1 AND id=?2 AND status='returned_to_node' AND updated_at=?3`)
+        .bind(orgId,request.id,stamp,new Date(at+1).toISOString()).run();
+      console.error('Agent fallback return did not enqueue a local job',safe(outcome?.error||'run ended without a durable job'));
+      continue;
+    }
+    await settleReturnedFallbackCard(env,{...request,org_id:orgId},stamp);
+    resumed++;
+  }
+  return resumed;
 }
 
 /// Where a teammate's words go: under the message that called it, or, in a

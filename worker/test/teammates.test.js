@@ -5,7 +5,7 @@ import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
 import { runAgents, watchTeammateRuns } from "../src/channelRoutes.js";
 import {drainAgentFallbackNotifications,recordAgentFallbackState} from '../src/harness/agentFallback.js';
-import {decideAgentFallbackApproval} from '../src/harness/agentFallbackApprovals.js';
+import {decideAgentFallbackApproval,requestAgentFallbackApproval} from '../src/harness/agentFallbackApprovals.js';
 import {resumeApprovedAgentFallback} from '../src/channelRoutes.js';
 
 // AI teammates, the way Claude Tag works in Slack: an admin sets Claude up
@@ -178,6 +178,47 @@ test('offline ACP fallback waits for an owner decision and only runs Workspace A
  expect((await env.DB.prepare('SELECT COUNT(*) n FROM hx_agent_fallback_permissions WHERE org_id=?1').bind(ORG).first()).n).toBe(0);
  expect(await resumeApprovedAgentFallback({...env,OPENAI_API_KEY:'sk-existing-workspace'},ORG,settled.request)).toEqual({ok:true});
  expect((await thread(toru,source.id)).map(row=>row.body).join('\n')).toContain('Approved workspace answer.');
+},15000);
+
+test('a reconnecting computer resumes an approval-waiting ACP request locally once',async()=>{
+ const {setMode}=await import('../src/harness/mode.js');await setMode(env.DB,ORG,'harness','9701');
+ const registered=await send('POST','/gateways',toru,{orgId:ORG,name:'Mac mini'});
+ const {gateway,token}=await registered.json();
+ const claim=()=>worker.fetch(new Request('https://example.com/gateways/claim',{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({capabilities:['acp-v1'],acpAgents:['codex-local']})}),env,ctx);
+ await claim();
+ const configured=await send('PUT','/teammates',toru,{orgId:ORG,provider:'acp',enabled:true,gatewayId:gateway.id,agentKey:'codex-local'});
+ expect(configured.status).toBe(200);
+ await env.DB.prepare('UPDATE hx_gateways SET last_seen_at=1 WHERE org_id=?1 AND id=?2').bind(ORG,gateway.id).run();
+ const source=(await (await send('POST','/channels/messages',toru,{orgId:ORG,channel:'b:cafe',body:'resume this exact request locally'})).json()).message;
+ const agent=await env.DB.prepare("SELECT * FROM custom_agents WHERE org_id=?1 AND owner_login='toru' AND provider='acp'").bind(ORG).first();
+ const {getUserByLogin}=await import('../src/db.js');
+ const {listMembers}=await import('../src/team.js');
+ const {resolveChannel}=await import('../src/channels.js');
+ const requester=await getUserByLogin(env.DB,'toru');
+ const members=await listMembers(env.DB,ORG,'9701');
+ const resolved=await resolveChannel(env.DB,ORG,requester,'b:cafe',members);
+ const row=await env.DB.prepare('SELECT * FROM channel_messages WHERE org_id=?1 AND id=?2').bind(ORG,source.id).first();
+ const teammate=await (await import('../src/teammates.js')).loadTeammate(env.DB,ORG,'acp',env);
+ const pendingApproval=await requestAgentFallbackApproval(env,{orgId:ORG,agent,teammate,requester:{...requester,github_id:'9701'},channel:'b:cafe',threadId:source.id,sourceMessageId:source.id,sourceBody:source.body,fallbackReason:'offline'});
+ expect(pendingApproval.approval.status).toBe('pending');
+ const claims=await Promise.all([claim(),claim()]);
+ const jobs=claims.map(async response=>(await response.json()).job).filter(Boolean);
+ const claimedJobs=(await Promise.all(jobs)).filter(Boolean);
+ expect(claimedJobs).toHaveLength(1);
+ const approval=await env.DB.prepare('SELECT status,updated_at FROM hx_agent_fallback_approvals WHERE org_id=?1 AND id=?2').bind(ORG,pendingApproval.approval.id).first();
+ expect(approval.status).toBe('returned_to_node');
+ const savedJobs=await env.DB.prepare('SELECT id,status,payload FROM hx_gateway_jobs WHERE org_id=?1 AND gateway_id=?2').bind(ORG,gateway.id).all();
+ expect(savedJobs.results).toHaveLength(1);
+ expect(JSON.parse(savedJobs.results[0].payload)).toMatchObject({acp:true,agentKey:'codex-local',conversationContext:{sourceMessageId:source.id,channel:'b:cafe',requesterLogin:'toru'}});
+ const card=await env.DB.prepare('SELECT status,data FROM cards WHERE org_id=?1 AND card_id=?2').bind(ORG,pendingApproval.approval.cardId).first();
+ expect(card.status).toBe('approved');
+ expect(JSON.parse(card.data).summary).toContain('resumed locally');
+ expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM card_events WHERE org_id=?1 AND card_id=?2 AND action='return_to_node'").bind(ORG,pendingApproval.approval.cardId).first()).toEqual({n:1});
+ // Once a durable local job exists, even a stale recovery attempt cannot enqueue another copy.
+ await env.DB.prepare("UPDATE hx_agent_fallback_approvals SET updated_at='2026-01-01T00:00:00.000Z' WHERE org_id=?1 AND id=?2").bind(ORG,pendingApproval.approval.id).run();
+ await claim();
+ expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM hx_gateway_jobs WHERE org_id=?1 AND gateway_id=?2').bind(ORG,gateway.id).first()).n).toBe(1);
+ expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM card_events WHERE org_id=?1 AND card_id=?2 AND action='return_to_node'").bind(ORG,pendingApproval.approval.cardId).first()).toEqual({n:1});
 },15000);
 
 test('explicit ACP cloud fallback uses existing Workspace AI when the configured node is offline and preserves owner opt-out',async()=>{
