@@ -214,7 +214,8 @@ test('a reconnecting computer resumes an approval-waiting ACP request locally on
  expect(card.status).toBe('approved');
  expect(JSON.parse(card.data).summary).toContain('resumed locally');
  expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM card_events WHERE org_id=?1 AND card_id=?2 AND action='return_to_node'").bind(ORG,pendingApproval.approval.cardId).first()).toEqual({n:1});
- // Once a durable local job exists, even a stale recovery attempt cannot enqueue another copy.
+ // A claim repairs a card/event split and still does not enqueue another job.
+ await env.DB.prepare("DELETE FROM card_events WHERE org_id=?1 AND card_id=?2 AND action='return_to_node'").bind(ORG,pendingApproval.approval.cardId).run();
  await env.DB.prepare("UPDATE hx_agent_fallback_approvals SET updated_at='2026-01-01T00:00:00.000Z' WHERE org_id=?1 AND id=?2").bind(ORG,pendingApproval.approval.id).run();
  await claim();
  expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM hx_gateway_jobs WHERE org_id=?1 AND gateway_id=?2').bind(ORG,gateway.id).first()).n).toBe(1);

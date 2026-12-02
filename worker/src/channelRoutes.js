@@ -1043,17 +1043,25 @@ async function settleReturnedFallbackCard(env, request, at) {
   if (!row) return;
   let card;
   try { card=JSON.parse(row.data); } catch { return; }
-  if (card.status === 'approved') return;
   const owner = await getUserByLogin(db,request.owner_login).catch(()=>null);
   const locale = owner?.locale || 'en';
-  card.status='approved';
-  card.summary=serverText(locale,'agent.fallbackReturnedToComputer');
-  const saved = await db.prepare(`UPDATE cards SET data=?5,status='approved',updated_at=?6
-    WHERE org_id=?1 AND card_id=?2 AND recipient_user_id=?3 AND status='pending' AND data=?4`)
-    .bind(request.org_id,request.card_id,row.recipient_user_id,row.data,JSON.stringify(card),at).run();
-  if (!saved.meta?.changes) return;
-  await appendCardEvent(db,request.org_id,{cardId:request.card_id,type:'decided',action:'return_to_node',actorUserId:'system:gateway',note:'computer reconnected',snapshot:card});
-  await announceCards(env,request.org_id,[card]).catch(()=>{});
+  let cardChanged=false;
+  if (card.status !== 'approved') {
+    card.status='approved';
+    card.summary=serverText(locale,'agent.fallbackReturnedToComputer');
+    const saved = await db.prepare(`UPDATE cards SET data=?5,status='approved',updated_at=?6
+      WHERE org_id=?1 AND card_id=?2 AND recipient_user_id=?3 AND status='pending' AND data=?4`)
+      .bind(request.org_id,request.card_id,row.recipient_user_id,row.data,JSON.stringify(card),at).run();
+    if (!saved.meta?.changes) return;
+    cardChanged=true;
+  }
+  // A later Gateway claim repairs the window where card state persisted but
+  // its append-only decision event did not.
+  const event = await db.prepare(`INSERT INTO card_events(id,org_id,card_id,type,action,actor_user_id,note,snapshot,created_at)
+    SELECT ?1,?2,?3,'decided','return_to_node','system:gateway','computer reconnected',?4,?5
+    WHERE NOT EXISTS(SELECT 1 FROM card_events WHERE org_id=?2 AND card_id=?3 AND type='decided' AND action='return_to_node')`)
+    .bind(crypto.randomUUID(),request.org_id,request.card_id,JSON.stringify(card),at).run();
+  if(cardChanged||event.meta?.changes) await announceCards(env,request.org_id,[card]).catch(()=>{});
 }
 
 export async function resumeAgentFallbacksForGateway(env,{orgId,gatewayId,at=Date.now(),limit=10}) {
