@@ -154,6 +154,13 @@ export async function handleGateways(request, env, url, input) {
           await db.batch(statements);
         }
       }
+      const claimHasAcpRegistration=Array.isArray(input?.capabilities)&&input.capabilities.includes('acp-v1')&&Array.isArray(input?.acpAgents)&&input.acpAgents.length>0;
+      if (claimHasAcpRegistration && await getMode(db,g.org_id)==='harness') {
+        try {
+          const { resumeAgentFallbacksForGateway } = await import('../channelRoutes.js');
+          await resumeAgentFallbacksForGateway(env,{orgId:g.org_id,gatewayId:g.id,at});
+        } catch (err) { console.error('Agent fallback return deferred',String(err?.message||err).slice(0,160)); }
+      }
       // A returning node completes the cloud-to-computer transition even
       // before another user sends work to that Agent.
       if ((g.last_seen_at == null || at - Number(g.last_seen_at) > 90_000) && await getMode(db,g.org_id)==='harness') {
