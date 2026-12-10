@@ -39,7 +39,7 @@ jobs:
       - name: Live tail (temporary outage diagnosis, aggregates only)
         continue-on-error: true
         run: |
-          timeout 150 npx -y wrangler@4.149.0 tail tiktokforwork --format json > "$RUNNER_TEMP/tail.json" 2> "$RUNNER_TEMP/tail.err" || true
+          timeout 420 npx -y wrangler@4.149.0 tail tiktokforwork --format json > "$RUNNER_TEMP/tail.json" 2> "$RUNNER_TEMP/tail.err" || true
           tail -c 400 "$RUNNER_TEMP/tail.err" | sed -E 's/[0-9a-f]{16,}/<id>/g'
           node scripts/live-tail-summary.mjs "$RUNNER_TEMP/tail.json"
       - name: Samples per hour (last 48 h)
