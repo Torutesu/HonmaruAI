@@ -36,5 +36,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - name: Live tail (temporary outage diagnosis, aggregates only)
+        continue-on-error: true
+        run: |
+          timeout 150 npx -y wrangler@4.149.0 tail tiktokforwork --format json > "$RUNNER_TEMP/tail.json" 2> "$RUNNER_TEMP/tail.err" || true
+          tail -c 400 "$RUNNER_TEMP/tail.err" | sed -E 's/[0-9a-f]{16,}/<id>/g'
+          node scripts/live-tail-summary.mjs "$RUNNER_TEMP/tail.json"
+      - name: Samples per hour (last 48 h)
+        continue-on-error: true
+        run: |
+          since=$(date -u -d '48 hours ago' +%Y-%m-%dT%H:%M:%S)
+          npx -y wrangler@4.149.0 d1 execute tiktokforwork --remote --json --command "SELECT substr(created_at,1,13) AS hour, colo, client, count(*) AS n FROM perf_samples WHERE created_at >= '$since' GROUP BY hour, colo, client ORDER BY hour" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{for(const p of JSON.parse(s.slice(s.indexOf("[")))) for(const r of p.results||[]) console.log(r.hour, r.colo, r.client, r.n)})'
       - name: Read the samples
         run: node scripts/perf-report.mjs "$DAYS"
