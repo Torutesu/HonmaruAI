@@ -280,6 +280,11 @@ jobs:
           command -v jq >/dev/null || brew install jq
       - name: Generate the project
         run: xcodegen generate
+      - name: Share extension packaging and input checks
+        run: |
+          node --test .github/scripts/ios-share.test.cjs
+          swiftc -j 1 -target "$(uname -m)-apple-macosx14.0" HonmaruShare/ShareInput.swift scripts/test-ios-share.swift -o "$RUNNER_TEMP/test-ios-share"
+          "$RUNNER_TEMP/test-ios-share"
       - name: Review configuration regression gate
         run: node scripts/verify-review-config.mjs
       - name: Pick a simulator

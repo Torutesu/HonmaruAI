@@ -64,6 +64,33 @@ asc apps list --output table
 
 Put the numeric id into `ASC_APP_ID` in `.asc.env`.
 
+### Share extension signing
+
+Register the explicit iOS identifier `com.honmaru.ai.share` under the app's
+team and App ID prefix. Enable Keychain Sharing in both Xcode targets. Both
+profiles must permit `$(AppIdentifierPrefix)com.honmaru.ai.sharing`. The host
+keeps its original private group first. No App Group container or separate
+App Store listing is needed. Preserve push on the host only.
+
+Install App Store profiles **HonmaruAI AppStore** and **HonmaruShare AppStore**
+for their respective identifiers using the same distribution certificate.
+Regenerate profiles if their entitlements or certificate are stale. For Actions
+set the base64 profiles in `IOS_PROVISIONING_PROFILE` and
+`IOS_SHARE_PROVISIONING_PROFILE`. The local release script uses both profiles
+through the same export template. Development devices need both development
+profiles or automatic signing.
+
+Open the updated app once and restore or sign in before sharing. After consent,
+the app publishes the active relay session and workspace in a device-only
+Keychain item readable while unlocked. The existing relay token has normal
+session privileges. The extension has no access to the app's other credentials.
+Switching teams or signing out invalidates an open review.
+
+Before release, check a signed iPhone build from Photos (multiple images),
+Files (PDF), and Safari (link). Enable Honmaru in More if hidden. Verify Cancel
+posts nothing, switching teams blocks Send, and Send posts exactly once to the
+chosen chat. Check expired sign-in, oversized files and offline errors too.
+
 ### Create the distribution certificate and profile
 
 Release builds are signed **manually** (see the `Release` block in

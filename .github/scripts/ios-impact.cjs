@@ -2,6 +2,7 @@ const fs = require('node:fs');
 
 const IOS_AFFECTING_PATHS = [
   /^TikTokForWork\//,
+  /^HonmaruShare\//,
   /^apps\/mobile\//,
   /^packages\/(?:core|protocol)\//,
   /\.xcodeproj\//,

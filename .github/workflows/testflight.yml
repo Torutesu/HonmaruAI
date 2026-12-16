@@ -35,9 +35,10 @@ jobs:
           CERT: ${{ secrets.IOS_DIST_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
           PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          SHARE_PROFILE: ${{ secrets.IOS_SHARE_PROVISIONING_PROFILE }}
         run: |
           set -euo pipefail
-          for name in API_KEY API_ISSUER API_P8 CERT CERT_PASSWORD PROFILE; do
+          for name in API_KEY API_ISSUER API_P8 CERT CERT_PASSWORD PROFILE SHARE_PROFILE; do
             [ -n "${!name}" ] || { echo "::error::Missing $name"; exit 1; }
           done
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -89,6 +90,7 @@ jobs:
           CERT: ${{ secrets.IOS_DIST_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
           PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          SHARE_PROFILE: ${{ secrets.IOS_SHARE_PROVISIONING_PROFILE }}
           API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
           API_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
@@ -104,13 +106,15 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/.private_keys"
-          printf '%s' "$PROFILE" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
-          UUID=$(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" | plutil -extract UUID raw -o - -)
-          cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
-          cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$UUID.mobileprovision"
+          for name in PROFILE SHARE_PROFILE; do
+            printf '%s' "${!name}" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+            UUID=$(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" | plutil -extract UUID raw -o - -)
+            echo "${name}_UUID=$UUID" >> "$GITHUB_ENV"
+            cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+            cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$UUID.mobileprovision"
+          done
           printf '%s' "$API_P8" > "$HOME/.private_keys/AuthKey_$API_KEY.p8"
           rm "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/profile.mobileprovision"
-          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
       - name: Archive and verify signature
         run: |
           set -euo pipefail
@@ -123,6 +127,13 @@ jobs:
             DEVELOPMENT_TEAM="$TEAM" | xcbeautify
           APP=build/TikTokForWork.xcarchive/Products/Applications/TikTokForWork.app
           codesign --verify --deep --strict "$APP"
+          SHARE="$APP/PlugIns/HonmaruShare.appex"
+          [ "$(plutil -extract CFBundleIdentifier raw "$SHARE/Info.plist")" = com.honmaru.ai.share ]
+          [ "$(plutil -extract CFBundleShortVersionString raw "$SHARE/Info.plist")" = "$VERSION" ]
+          [ "$(plutil -extract CFBundleVersion raw "$SHARE/Info.plist")" = "$BUILD_NUMBER" ]
+          for bundle in "$APP" "$SHARE"; do
+            codesign -d --entitlements :- "$bundle" | plutil -extract keychain-access-groups xml1 -o - - | grep -F ".com.honmaru.ai.sharing</string>"
+          done
           codesign -d --entitlements :- "$APP" > "$RUNNER_TEMP/entitlements.plist"
           [ "$(plutil -extract aps-environment raw "$RUNNER_TEMP/entitlements.plist")" = production ]
           [ "$(plutil -extract get-task-allow raw "$RUNNER_TEMP/entitlements.plist")" = false ]
@@ -162,7 +173,8 @@ jobs:
           security delete-keychain "$RUNNER_TEMP/ios-signing.keychain-db" || true
           rm -f "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/profile.mobileprovision"
           rm -f "$HOME/.private_keys/"*.p8
-          if [ -n "${PROFILE_UUID:-}" ]; then
-            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
-            rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
-          fi
+          for UUID in "${PROFILE_UUID:-}" "${SHARE_PROFILE_UUID:-}"; do
+            [ -n "$UUID" ] || continue
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+            rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$UUID.mobileprovision"
+          done

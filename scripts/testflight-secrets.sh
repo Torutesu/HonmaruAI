@@ -5,11 +5,8 @@
 #     scripts/testflight-secrets.sh            # do it
 #     scripts/testflight-secrets.sh --run 1.0.1  # and start the TestFlight workflow
 #
-# The workflow (.github/workflows/testflight.yml) wants seven repository
-# secrets. Six of them can be made from the seventh: with an API key, `asc`
-# can issue the distribution certificate and the App Store profile, and `gh`
-# can store all of it. So the one thing left for a browser is creating the
-# key (docs/handoff-computer-use.md walks a person, or an agent, through it).
+# Register the app and the Share extension identifiers first, with the same
+# App ID prefix. See docs/app-store-release.md for Keychain Sharing setup.
 #
 # Needs a Mac (`security`, `openssl`), `asc`, `gh` logged in, and `.asc.env`
 # from scripts/setup.sh. Idempotent: an existing IOS_DISTRIBUTION certificate
@@ -96,47 +93,52 @@ openssl pkcs12 -export -inkey dist.key -in dist.pem -out dist.p12 \
   -passout "pass:$P12_PASSWORD" -macalg sha1 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES
 note "dist.p12 written under $SIGNING_DIR (back up dist.key)"
 
-say "2. App Store profile"
-BUNDLE_ID="$(asc bundle-ids list --output json \
-  | json "import sys,json; rows=json.load(sys.stdin)['data']; m=[r['id'] for r in rows if r['attributes'].get('identifier')=='$BUNDLE']; print(m[0] if m else '')")"
-[ -n "$BUNDLE_ID" ] || die "no bundle id $BUNDLE in this team — register it once at developer.apple.com → Identifiers"
-PROFILE_ID="$(asc profiles list --output json \
-  | json "import sys,json; rows=json.load(sys.stdin)['data']; m=[r['id'] for r in rows if r['attributes'].get('name')=='$PROFILE_NAME' and r['attributes'].get('profileState')=='ACTIVE']; print(m[0] if m else '')")"
-if [ -n "$PROFILE_ID" ]; then
-  # A profile only knows the certificates it was made with. One made before
-  # this certificate signs nothing built with it.
-  if asc profiles view --id "$PROFILE_ID" --output json --include certificates 2>/dev/null | grep -q "\"$CERT_ID\""; then
-    note "reusing profile $PROFILE_ID"
-  else
-    note "profile $PROFILE_ID predates this certificate; replacing it"
-    asc profiles delete --id "$PROFILE_ID" --confirm >/dev/null 2>&1 || true
-    PROFILE_ID=""
+say "2. App Store profiles"
+download_profile() {
+  local BUNDLE="$1" PROFILE_NAME="$2" output="$3" BUNDLE_ID PROFILE_ID
+  BUNDLE_ID="$(asc bundle-ids list --output json \
+    | json "import sys,json; rows=json.load(sys.stdin)['data']; m=[r['id'] for r in rows if r['attributes'].get('identifier')=='$BUNDLE']; print(m[0] if m else '')")"
+  [ -n "$BUNDLE_ID" ] || die "no bundle id $BUNDLE in this team — register it once at developer.apple.com → Identifiers"
+  PROFILE_ID="$(asc profiles list --output json \
+    | json "import sys,json; rows=json.load(sys.stdin)['data']; m=[r['id'] for r in rows if r['attributes'].get('name')=='$PROFILE_NAME' and r['attributes'].get('profileState')=='ACTIVE']; print(m[0] if m else '')")"
+  if [ -n "$PROFILE_ID" ]; then
+    # A profile only knows the certificates it was made with. One made before
+    # this certificate signs nothing built with it.
+    if asc profiles view --id "$PROFILE_ID" --output json --include certificates 2>/dev/null | grep -q "\"$CERT_ID\""; then
+      note "reusing profile $PROFILE_ID"
+    else
+      note "profile $PROFILE_ID predates this certificate; replacing it"
+      asc profiles delete --id "$PROFILE_ID" --confirm >/dev/null 2>&1 || true
+      PROFILE_ID=""
+    fi
   fi
-fi
-if [ -z "$PROFILE_ID" ]; then
-  PROFILE_ID="$(asc profiles create --name "$PROFILE_NAME" --profile-type IOS_APP_STORE \
-    --bundle "$BUNDLE_ID" --certificate "$CERT_ID" --output json \
-    | json 'import sys,json; print(json.load(sys.stdin)["data"]["id"])')"
-  note "created profile $PROFILE_ID"
-fi
-asc profiles download --id "$PROFILE_ID" --output profile.mobileprovision >/dev/null
-[ -s profile.mobileprovision ] || die "the profile did not download"
+  if [ -z "$PROFILE_ID" ]; then
+    PROFILE_ID="$(asc profiles create --name "$PROFILE_NAME" --profile-type IOS_APP_STORE \
+      --bundle "$BUNDLE_ID" --certificate "$CERT_ID" --output json \
+      | json 'import sys,json; print(json.load(sys.stdin)["data"]["id"])')"
+    note "created profile $PROFILE_ID"
+  fi
+  asc profiles download --id "$PROFILE_ID" --output "$output" >/dev/null
+  [ -s "$output" ] || die "the profile did not download"
+}
+download_profile "$BUNDLE" "$PROFILE_NAME" profile.mobileprovision
+download_profile "$BUNDLE.share" "HonmaruShare AppStore" share.mobileprovision
 
 say "3. Repository secrets"
 set_secret() { printf '%s' "$2" | gh secret set "$1" --repo "$REPO" >/dev/null && note "$1"; }
-set_secret ASC_KEY_ID "$ASC_KEY_ID"
-set_secret ASC_ISSUER_ID "$ASC_ISSUER_ID"
-set_secret ASC_KEY_P8 "$(cat "$ASC_PRIVATE_KEY")"
-set_secret DEVELOPMENT_TEAM "$DEVELOPMENT_TEAM"
-set_secret DIST_CERT_P12 "$(base64 -i dist.p12)"
-set_secret DIST_CERT_PASSWORD "$P12_PASSWORD"
-set_secret PROVISIONING_PROFILE "$(base64 -i profile.mobileprovision)"
+set_secret APPLE_API_KEY_ID "$ASC_KEY_ID"
+set_secret APPLE_API_ISSUER "$ASC_ISSUER_ID"
+set_secret APPLE_API_KEY_P8 "$(cat "$ASC_PRIVATE_KEY")"
+set_secret IOS_DIST_CERT_P12 "$(base64 -i dist.p12)"
+set_secret IOS_DIST_CERT_PASSWORD "$P12_PASSWORD"
+set_secret IOS_PROVISIONING_PROFILE "$(base64 -i profile.mobileprovision)"
+set_secret IOS_SHARE_PROVISIONING_PROFILE "$(base64 -i share.mobileprovision)"
 rm -f dist.csr dist.cer dist.pem
 note "seven secrets set on $REPO"
 
 if [ -n "$RUN_VERSION" ]; then
   say "4. TestFlight"
-  gh workflow run testflight.yml --repo "$REPO" -f "version=$RUN_VERSION" -f "group=Internal Testers"
+  gh workflow run testflight.yml --repo "$REPO" -f "version=$RUN_VERSION"
   note "started; watch it with: gh run watch --repo $REPO"
 else
   say "Done."

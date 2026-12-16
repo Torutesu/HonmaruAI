@@ -15,6 +15,8 @@
 	<string>iPhone Distribution</string>
 	<key>provisioningProfiles</key>
 	<dict>
+		<key>com.honmaru.ai.share</key>
+		<string>HonmaruShare AppStore</string>
 		<key>com.honmaru.ai</key>
 		<string>HonmaruAI AppStore</string>
 	</dict>

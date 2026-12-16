@@ -536,12 +536,20 @@ enum ChatService {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
+        #if SHARE_EXTENSION
+        let (data, response) = try await SessionStore.network.data(for: request)
+        #else
         // An owner's change asks for a recent sign-in first (Reauth.swift).
         let (data, response) = try await Reauth.send(request)
+        #endif
         guard let http = response as? HTTPURLResponse else { throw Failure.server(0, nil) }
         guard (200...299).contains(http.statusCode) else {
+            #if SHARE_EXTENSION
+            if http.statusCode == 401 { throw Failure.notSignedIn }
+            #else
             SessionPolicy.noticeIfEnded(status: http.statusCode, data: data)
             if http.statusCode == 401 && !Reauth.isAsked(status: 401, data: data) { throw Failure.notSignedIn }
+            #endif
             if http.statusCode == 409 || http.statusCode == 422, let said = try? JSONDecoder().decode(DataRuleAnswer.self, from: data),
                said.code == "dlp-warning" || said.code == "dlp-blocked" {
                 throw Failure.dataRule(blocked: said.code == "dlp-blocked", rules: said.rules ?? [], message: said.message)
@@ -699,6 +707,20 @@ enum ChatService {
     /// A picture or a file, uploaded into a conversation before the message
     /// that carries it is sent. The bytes are the body.
     static func upload(orgId: String, channel: String, data: Data, type: String, name: String, width: Int? = nil, height: Int? = nil, base: URL, token: String) async throws -> ChatFile {
+        let request = try uploadRequest(orgId: orgId, channel: channel, type: type, name: name, width: width, height: height, base: base, token: token)
+        return try uploaded(await URLSession.shared.upload(for: request, from: data))
+    }
+
+    #if SHARE_EXTENSION
+    // Stream the provider copy from disk within the extension's memory budget.
+    static func upload(orgId: String, channel: String, file: URL, type: String, name: String, base: URL) async throws -> ChatFile {
+        guard let token = SessionStore.sessionToken else { throw Failure.notSignedIn }
+        let request = try uploadRequest(orgId: orgId, channel: channel, type: type, name: name, width: nil, height: nil, base: base, token: token)
+        return try uploaded(await SessionStore.network.upload(for: request, fromFile: file))
+    }
+    #endif
+
+    private static func uploadRequest(orgId: String, channel: String, type: String, name: String, width: Int?, height: Int?, base: URL, token: String) throws -> URLRequest {
         var components = URLComponents(url: base, resolvingAgainstBaseURL: true)
         components?.path = "/channels/files"
         var q = [URLQueryItem(name: "orgId", value: orgId), URLQueryItem(name: "channel", value: channel), URLQueryItem(name: "name", value: name)]
@@ -711,7 +733,11 @@ enum ChatService {
         request.timeoutInterval = 120
         request.setValue(token, forHTTPHeaderField: "x-session-token")
         request.setValue(type, forHTTPHeaderField: "Content-Type")
-        let (body, response) = try await URLSession.shared.upload(for: request, from: data)
+        return request
+    }
+
+    private static func uploaded(_ result: (Data, URLResponse)) throws -> ChatFile {
+        let (body, response) = result
         guard let http = response as? HTTPURLResponse else { throw Failure.server(0, nil) }
         guard (200...299).contains(http.statusCode) else {
             if http.statusCode == 401 { throw Failure.notSignedIn }

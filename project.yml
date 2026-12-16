@@ -29,6 +29,9 @@ targets:
       path: TikTokForWork/HonmaruAI.entitlements
       properties:
         aps-environment: $(APNS_ENVIRONMENT)
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.honmaru.ai
+          - $(AppIdentifierPrefix)com.honmaru.ai.sharing
     sources:
       - path: TikTokForWork
         excludes:
@@ -77,10 +80,45 @@ targets:
           CODE_SIGN_IDENTITY: iPhone Distribution
           PROVISIONING_PROFILE_SPECIFIER: HonmaruAI AppStore
     dependencies:
+      - target: HonmaruShare
+        embed: true
       - package: RevenueCat
         product: RevenueCat
       - package: RevenueCat
         product: RevenueCatUI
+
+  HonmaruShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: HonmaruShare
+        excludes: [Share.entitlements, Info.plist]
+      - path: TikTokForWork/Services/ShareSession.swift
+      - path: TikTokForWork/Services/ChatService.swift
+    entitlements:
+      path: HonmaruShare/Share.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.honmaru.ai.sharing
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.honmaru.ai.share
+        MARKETING_VERSION: "1.3.14"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: HonmaruShare/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) SHARE_EXTENSION
+        TARGETED_DEVICE_FAMILY: "1"
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: iPhone Distribution
+          PROVISIONING_PROFILE_SPECIFIER: HonmaruShare AppStore
 
   # Unit tests over the logic that decides what a user sees and what reaches
   # their teammates. Views are deliberately out of scope — a snapshot test of a
