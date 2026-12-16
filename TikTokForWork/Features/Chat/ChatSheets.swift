@@ -11,13 +11,15 @@ struct ChatThreadSheet: View {
     @ObservedObject var store: ChatStore
     let onOpenCard: (String) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var draft = ""
+    private var attachments: ChatDraftAttachments {
+        guard let parent = store.thread?.parent else { return emptyDraft }
+        return store.composer(parent.channel, parentId: parent.id)
+    }
+    @State private var emptyDraft = ChatDraftAttachments()
     /// "Also send to the conversation": for the next reply only.
     @State private var alsoChannel = false
-    @State private var unsent: (text: String, clientId: String)?
     @State private var reactingTo: ChatMessage?
     @State private var photoItems: [PhotosPickerItem] = []
-    @StateObject private var attachments = ChatDraftAttachments()
     @State private var focused = false
     @AccessibilityFocusState private var referenceButtonFocused: Bool
     /// Whether the newest reply is in view. There, what arrives is scrolled
@@ -147,7 +149,7 @@ struct ChatThreadSheet: View {
                     .padding(.horizontal, 16)
                     .accessibilityIdentifier("alsoSendToChannel")
                     if !attachments.files.isEmpty || attachments.uploading > 0 {
-                        ChatAttachedStrip(store: store, attached: $attachments.files, uploading: attachments.uploading).padding(.horizontal, 12)
+                        ChatAttachedStrip(store: store, draft: attachments).padding(.horizontal, 12)
                     }
                     if let note = attachments.note {
                         Text(note)
@@ -156,7 +158,7 @@ struct ChatThreadSheet: View {
                     }
                     // "@" offers names here too, as in the conversation.
                     if let channel = store.thread?.parent.channel {
-                        ChatMentionSuggestions(store: store, view: channel, draft: $draft)
+                        ChatMentionSuggestions(store: store, view: channel, draft: Bindable(attachments).text)
                     }
                     HStack(alignment: .bottom, spacing: 8) {
                         let photoRoom = attachments.room
@@ -172,39 +174,30 @@ struct ChatThreadSheet: View {
                             photoItems = []
                             attach(items.map(ChatPhotos.Source.picked))
                         }
-                        ChatComposerField(text: $draft, focused: $focused,
+                        ChatComposerField(text: Bindable(attachments).text, focused: $focused,
                                           placeholder: String(localized: "Reply… — @AI to ask the AI"),
                                           maxLines: 5, onPasteImages: store.thread == nil ? nil : attach)
                         Button {
                             guard let t = store.thread else { return }
-                            let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let files = attachments.files
-                            guard !text.isEmpty || !files.isEmpty, attachments.uploading == 0 else { return }
+                            let draft = attachments
+                            let revision = draft.revision
                             let both = alsoChannel
                             let quote = replyQuote
-                            let clientId = unsent?.text == text ? unsent!.clientId : ChatService.newClientId()
-                            // Out of the box at once and into the thread, faded
-                            // until the server has it: one tap is one reply.
-                            draft = ""
                             alsoChannel = false
-                            attachments.reset()
                             Task {
-                                let went = await store.send(t.parent.channel, text: text, parentId: t.parent.id, alsoChannel: both, replyTo: quote, files: files, clientId: clientId)
-                                if went || store.isHeld(clientId) {
-                                    unsent = nil
+                                let went = await store.sendDraft(t.parent.channel, parentId: t.parent.id,
+                                                                 draft: draft, revision: revision, alsoChannel: both, replyTo: quote)
+                                guard attachments === draft else { return }
+                                if went {
                                     if replyingTo?.id == quote?.id { replyingTo = nil }
-                                }
-                                else {
-                                    unsent = (text, clientId)
-                                    if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = text; alsoChannel = both }
-                                    if attachments.files.isEmpty { attachments.files = files }
-                                }
+                                } else if !draft.isEmpty { alsoChannel = both }
                             }
                         } label: {
                             Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
                                 .frame(width: 44, height: 44).glassCircle(tint: Theme.Colors.accent)
                         }
-                        .disabled(attachments.uploading > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.files.isEmpty))
+                        .disabled(!attachments.unavailable.isEmpty || attachments.uploading > 0 ||
+                                  (attachments.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.files.isEmpty))
                         .accessibilityLabel("Send")
                     }.padding(.horizontal, 12)
                 }.padding(.vertical, 8)
@@ -213,18 +206,14 @@ struct ChatThreadSheet: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
             // Its message deleted, the thread went with it: nothing left to show.
             .onChange(of: store.thread?.parent.id, initial: true) { old, new in
-                attachments.reset()
                 alsoChannel = false
                 atBottom = false
                 unseen = 0
                 replyingTo = nil
-                // A reply half-written in a thread is kept, per thread, and
-                // is there again when the thread is opened again.
-                draft = new.map { store.draft("thread:\($0)") } ?? ""
                 if old != nil && new == nil && !store.threadLoading { dismiss() }
             }
-            .onChange(of: draft) { _, text in
-                if let id = store.thread?.parent.id { store.setDraft("thread:\(id)", text) }
+            .task(id: store.thread?.parent.id) {
+                if let parent = store.thread?.parent { await attachments.refresh(store: store, channel: parent.channel) }
             }
             .sheet(item: $reactingTo) { m in ChatEmojiPicker { e in Task { await store.react(m, e) } } }
             .sheet(item: $store.threadReference, onDismiss: { referenceButtonFocused = true }) { message in
@@ -233,7 +222,7 @@ struct ChatThreadSheet: View {
             }
         }
         // Everyone's photos and the workspace's emoji, however the sheet was opened.
-        .onDisappear { attachments.reset(); store.closeThread() }
+        .onDisappear { store.closeThread() }
         .environment(\.chatAssets, store.assets)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -241,7 +230,7 @@ struct ChatThreadSheet: View {
 
     private func attach(_ items: [ChatPhotos.Source]) {
         guard let parent = store.thread?.parent else { return }
-        attachments.add(items, store: store, channel: parent.channel, parentId: parent.id)
+        attachments.add(items, store: store, channel: parent.channel)
     }
 
     @ViewBuilder
@@ -811,7 +800,6 @@ struct ChatSentView: View {
     @State private var tab = 0
     @State private var sent: [ChatMessage] = []
     @State private var loaded = false
-    @State private var drafts: [ChatStore.Draft] = []
 
     var body: some View {
         List {
@@ -822,21 +810,23 @@ struct ChatSentView: View {
             .pickerStyle(.segmented)
             .listRowSeparator(.hidden)
             if tab == 0 {
+                let drafts = store.drafts
                 if drafts.isEmpty {
                     ContentUnavailableView("No drafts", systemImage: "square.and.pencil", description: Text("A message you start and leave unsent waits here, in the conversation it was for."))
                         .listRowBackground(Color.clear)
                 }
                 ForEach(drafts) { d in
-                    NavigationLink(value: ChatRoute.conversation(view: d.conversation.view, jump: nil)) {
+                    NavigationLink(value: ChatRoute.conversation(view: d.conversation.view, jump: nil, thread: d.id.parentId)) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(verbatim: Self.place(d.conversation)).font(.caption).foregroundStyle(.secondary)
-                            Text(verbatim: d.text).font(.subheadline).lineLimit(3)
+                            if d.id.parentId != nil { Text("in a thread").font(.caption).foregroundStyle(.secondary) }
+                            if d.hasFiles { Label("Files", systemImage: "paperclip").font(.caption) }
+                            if !d.text.isEmpty { Text(verbatim: d.text).font(.subheadline).lineLimit(3) }
                         }.padding(.vertical, 4)
                     }
                     .swipeActions {
                         Button(role: .destructive) {
-                            store.setDraft(d.conversation.view, "")
-                            drafts = store.drafts
+                            store.composer(d.id.view, parentId: d.id.parentId).reset()
                         } label: { Label("Discard", systemImage: "trash") }
                     }
                 }
@@ -866,11 +856,9 @@ struct ChatSentView: View {
         .navigationTitle("Drafts & sent")
         .refreshable { await load() }
         .task { await load() }
-        .onAppear { drafts = store.drafts }
     }
 
     private func load() async {
-        drafts = store.drafts
         sent = await store.loadSent()
         loaded = true
     }
@@ -1131,38 +1119,122 @@ struct ChatCatchUpView: View {
     }
 }
 
-/// Each composer owns its pending files. Picking and pasting reserve space
-/// in the same draft before any image data is loaded.
-@MainActor
-final class ChatDraftAttachments: ObservableObject {
-    @Published var files: [ChatFile] = []
-    @Published private(set) var uploading = 0
-    @Published private(set) var note: String?
-    private var selection = UUID()
+/// One instance per destination in ChatStore. Leaving a composer doesn't
+/// cancel its uploads. Only uploaded references go to disk, never image data.
+@MainActor @Observable
+final class ChatDraftAttachments {
+    struct Content: Codable {
+        var text = ""
+        var files: [ChatFile] = []
+        var uploaded: [String: Date] = [:]
+        var unavailable: Set<String> = []
+        var isEmpty: Bool { text.isEmpty && files.isEmpty }
+    }
 
+    private(set) var content: Content {
+        didSet {
+            // Renewing a signed URL doesn't change what the person chose to send.
+            if content.isEmpty || oldValue.text != content.text || oldValue.files.map(\.id) != content.files.map(\.id) {
+                revision = UUID()
+                retryId = nil
+            }
+            save?(content)
+        }
+    }
+    private(set) var retryId: String?
+    private(set) var revision = UUID()
+    private(set) var uploading = 0
+    private var selection = UUID()
+    private var feedback: String?
+    private let save: ((Content) -> Void)?
+
+    init(content: Content = Content(), save: ((Content) -> Void)? = nil) {
+        self.content = content
+        self.save = save
+    }
+
+    var text: String {
+        get { content.text }
+        set { if newValue != text { content.text = newValue } }
+    }
+    var files: [ChatFile] {
+        get { content.files }
+        set {
+            var next = content
+            next.files = newValue
+            let ids = Set(newValue.map(\.id))
+            next.uploaded = next.uploaded.filter { ids.contains($0.key) }
+            next.unavailable.formIntersection(ids)
+            for id in ids where next.uploaded[id] == nil { next.uploaded[id] = Date() }
+            content = next
+        }
+    }
+    var isEmpty: Bool { content.isEmpty && uploading == 0 }
     var room: Int { ChatPhotos.room(attached: files.count, uploading: uploading) }
+    var unavailable: Set<String> {
+        // The worker sweeps unclaimed uploads after one day.
+        content.unavailable.union(content.uploaded.compactMap { id, date in
+            Date().timeIntervalSince(date) >= 86_400 ? id : nil
+        })
+    }
+    var note: String? {
+        unavailable.isEmpty ? feedback : String(localized: "A file in this message is no longer there. Attach it again.")
+    }
 
     func reset() {
         selection = UUID()
-        files = []
         uploading = 0
-        note = nil
+        feedback = nil
+        content = Content()
     }
 
-    func add(_ items: [ChatPhotos.Source], store: ChatStore, channel: String, parentId: String? = nil) {
+    func restore(_ previous: Content, ifUnchanged since: UUID, retryId: String? = nil) -> Bool {
+        guard revision == since, isEmpty else { return false }
+        content = previous
+        self.retryId = retryId
+        return true
+    }
+
+    func refresh(store: ChatStore, channel: String) async {
+        guard !files.isEmpty, let origin = store.mediaScope(channel) else { return }
+        let batch = selection
+        let ids = files.map(\.id)
+        guard let fresh = try? await ChatService.freshFileURLs(orgId: origin.orgId, ids: ids, base: origin.base),
+              store.isCurrent(origin), batch == selection else { return }
+        apply(fresh, requested: Set(ids))
+    }
+
+    func apply(_ fresh: [String: ChatService.FreshFile], requested: Set<String>) {
+        var next = content
+        let renewed = files.map { file in
+            guard requested.contains(file.id) else { return file }
+            guard let url = fresh[file.id] else {
+                next.unavailable.insert(file.id)
+                return file
+            }
+            next.unavailable.remove(file.id)
+            return ChatFile(id: file.id, name: file.name, type: file.type, size: file.size,
+                            width: file.width, height: file.height, url: url.url, expiresAt: url.expiresAt)
+        }
+        next.files = renewed
+        content = next
+    }
+
+    func add(_ items: [ChatPhotos.Source], store: ChatStore, channel: String) {
         let taken = Array(items.prefix(room))
-        note = taken.count < items.count ? String(localized: "A message can carry at most 10 files.") : nil
+        feedback = taken.count < items.count ? String(localized: "A message can carry at most 10 files.") : nil
         guard !taken.isEmpty else { return }
         let failure = String(localized: "A file could not be attached. Try again.")
-        guard let origin = store.mediaScope(channel) else { note = failure; return }
+        guard let origin = store.mediaScope(channel) else { feedback = failure; return }
         uploading += taken.count
+        revision = UUID()
         Task { [selection] in
             let uploaded = await ChatPhotos.upload(taken, origin: origin, store: store)
             guard self.selection == selection else { return }
             uploading -= taken.count
-            guard store.isCurrent(origin), parentId == nil || store.thread?.parent.id == parentId else { return }
+            guard store.isCurrent(origin) else { feedback = failure; return }
             files.append(contentsOf: uploaded)
-            if uploaded.count < taken.count { note = failure }
+            if uploaded.count < taken.count { feedback = failure }
         }
     }
 }
@@ -1348,27 +1420,28 @@ struct ChatGuestInviteSheet: View {
 /// it off, and a spinner while more are on their way up.
 struct ChatAttachedStrip: View {
     @ObservedObject var store: ChatStore
-    @Binding var attached: [ChatFile]
-    let uploading: Int
+    let draft: ChatDraftAttachments
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(attached) { f in
+                ForEach(draft.files) { f in
                     ZStack(alignment: .topTrailing) {
-                        if f.isPicture, let url = store.baseURL.flatMap({ f.address(base: $0) }) {
+                        if draft.unavailable.contains(f.id) {
+                            Image(systemName: "exclamationmark.triangle").frame(width: 56, height: 56)
+                        } else if f.isPicture, let url = store.baseURL.flatMap({ f.address(base: $0) }) {
                             AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: { Theme.Colors.surfaceRaised }
                                 .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         } else {
                             Image(systemName: f.type.hasPrefix("video/") ? "film" : "doc").frame(width: 56, height: 56)
                                 .background(Theme.Colors.surfaceRaised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        Button { attached.removeAll { $0.id == f.id } } label: {
+                        Button { draft.files.removeAll { $0.id == f.id } } label: {
                             Image(systemName: "xmark.circle.fill").font(.system(size: 18)).symbolRenderingMode(.palette)
                                 .foregroundStyle(.white, .black.opacity(0.6))
                         }.offset(x: 6, y: -6).accessibilityLabel(Text("Remove \(f.name)"))
                     }
                 }
-                if uploading > 0 { ProgressView().frame(width: 56, height: 56) }
+                if draft.uploading > 0 { ProgressView().frame(width: 56, height: 56) }
             }.padding(.horizontal, 4).padding(.top, 6)
         }
     }

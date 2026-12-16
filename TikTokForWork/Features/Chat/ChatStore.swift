@@ -278,6 +278,7 @@ final class ChatStore: ObservableObject {
         guard next != scope else { return }
         scope = next
         scopeGeneration = UUID()
+        loadDrafts()
         threadNavigation = UUID()
         threadTarget = nil
         referenceNavigation = UUID()
@@ -862,6 +863,8 @@ final class ChatStore: ObservableObject {
         let at: Date?
         let files: [ChatFile]
         let rules: [String]
+        var draftRevision: UUID? = nil
+        var generation: UUID? = nil
     }
     @Published var dataWarning: DataRuleWarning?
     /// Why a message could not be sent at all: a data rule that blocks.
@@ -954,10 +957,27 @@ final class ChatStore: ObservableObject {
     /// A failed one, thrown away.
     func throwAway(_ clientId: String) { if isHeld(clientId) { takeBack(clientId) } }
 
+    /// Capture a tap before the task starts. A second tap, a discarded
+    /// draft or a change of workspace must not submit different content.
+    func sendDraft(_ view: String, parentId: String? = nil, draft: ChatDraftAttachments, revision: UUID,
+                   decide: Bool = false, alsoChannel: Bool = false, replyTo: ChatQuote? = nil, at: Date? = nil,
+                   acknowledged: Bool = false, clientId: String? = nil) async -> Bool {
+        guard draft === composer(view, parentId: parentId), draft.revision == revision,
+              draft.uploading == 0, draft.unavailable.isEmpty else { return false }
+        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !draft.files.isEmpty, at == nil || draft.files.isEmpty else { return false }
+        let id = clientId ?? draft.retryId ?? ChatService.newClientId()
+        let sent = await send(view, text: text, decide: decide, parentId: parentId, alsoChannel: alsoChannel,
+                              replyTo: replyTo, at: at, files: draft.files, acknowledged: acknowledged, clientId: id, draft: draft)
+        return sent || isHeld(id)
+    }
+
     @discardableResult
-    func send(_ view: String, text: String, decide: Bool = false, parentId: String? = nil, alsoChannel: Bool = false, replyTo: ChatQuote? = nil, at: Date? = nil, files: [ChatFile] = [], acknowledged: Bool = false, clientId: String? = nil) async -> Bool {
+    func send(_ view: String, text: String, decide: Bool = false, parentId: String? = nil, alsoChannel: Bool = false, replyTo: ChatQuote? = nil, at: Date? = nil, files: [ChatFile] = [], acknowledged: Bool = false, clientId: String? = nil, draft: ChatDraftAttachments? = nil) async -> Bool {
         guard let orgId, let base, let me = appState?.currentUser?.id else { return false }
-        let scope = self.scope
+        let generation = scopeGeneration
+        let token = SessionStore.sessionToken
+        let retrying = clientId.flatMap { heldSends[$0] } != nil
         // A reply is to something said now; one written for later is not.
         let replyTo = at == nil ? replyTo : nil
         // A scheduled one is not in the conversation until its time.
@@ -969,11 +989,33 @@ final class ChatStore: ObservableObject {
             heldSends[drawn] = held
             drawSending(held)
         }
+        let previous = draft?.content
+        draft?.reset()
+        let cleared = draft?.revision
+
+        // A refusal returns the whole draft or leaves the failed send in
+        // the outbox. Never splice old files into a newer message.
+        func returnToComposer(_ reason: String) -> Bool {
+            let current = generation == scopeGeneration && token == SessionStore.sessionToken
+            if let drawn, heldSends[drawn] == nil { return false }
+            if let draft, let previous, let cleared, current, draft.restore(previous, ifUnchanged: cleared, retryId: drawn) {
+                if let drawn { takeBack(drawn) }
+                return true
+            }
+            if let drawn {
+                if draft != nil || retrying {
+                    heldSends[drawn]?.reason = reason
+                    ChatSends.shared.states[drawn] = .failed(reason)
+                } else { takeBack(drawn) }
+            }
+            return current && draft == nil
+        }
+
         do {
             let sent = try await ChatService.send(orgId: orgId, channel: view, body: text, decide: decide, parentId: parentId, alsoChannel: alsoChannel, replyTo: replyTo?.id, sendAt: at, files: files.map(\.id), acknowledged: acknowledged, clientId: clientId, base: base)
             // Answered after a switch to another workspace or account: it is
             // there, and nothing of it is drawn here.
-            guard scope == self.scope else {
+            guard generation == scopeGeneration, token == SessionStore.sessionToken else {
                 if let drawn { heldSends[drawn] = nil; ChatSends.shared.states[drawn] = nil }
                 return true
             }
@@ -986,13 +1028,12 @@ final class ChatStore: ObservableObject {
             if at == nil { Task { await PushService.shared.requestAuthorizationIfEarned() } }
             return true
         } catch ChatService.Failure.dataRule(let blocked, let rules, _) {
-            if let drawn { takeBack(drawn) }
-            guard scope == self.scope else { return false }
+            guard returnToComposer(String(localized: "That did not work. Try again.")) else { return false }
             let what = rules.map { NSLocalizedString($0, comment: "") }.joined(separator: ", ")
             if blocked {
                 dataBlocked = String(localized: "This can't be sent here: it looks like it contains \(what). Take it out and try again.")
             } else {
-                dataWarning = DataRuleWarning(view: view, text: text, decide: decide, parentId: parentId, alsoChannel: alsoChannel, clientId: clientId, replyTo: replyTo, at: at, files: files, rules: rules)
+                dataWarning = DataRuleWarning(view: view, text: text, decide: decide, parentId: parentId, alsoChannel: alsoChannel, clientId: clientId, replyTo: replyTo, at: at, files: files, rules: rules, draftRevision: draft?.revision, generation: generation)
             }
             return false
         } catch {
@@ -1006,20 +1047,29 @@ final class ChatStore: ObservableObject {
             case ChatService.Failure.notSignedIn: reached = true
             default: reached = false
             }
-            if let drawn {
-                if reached { takeBack(drawn) } else {
-                    ChatSends.shared.states[drawn] = .failed(error.localizedDescription)
-                    heldSends[drawn]?.reason = error.localizedDescription
+            if !reached, let drawn {
+                guard heldSends[drawn] != nil else { return false }
+                ChatSends.shared.states[drawn] = .failed(error.localizedDescription)
+                heldSends[drawn]?.reason = error.localizedDescription
+            } else if returnToComposer(error.localizedDescription) {
+                self.error = error.localizedDescription
+                if case ChatService.Failure.server(409, _) = error, !files.isEmpty {
+                    await draft?.refresh(store: self, channel: view)
                 }
             }
-            if (reached || drawn == nil) && scope == self.scope { self.error = error.localizedDescription }
             return false
         }
     }
 
     /// The warned-about message, sent after all.
     func sendAnyway(_ w: DataRuleWarning) async -> Bool {
+        guard w.generation == scopeGeneration else { return false }
         dataWarning = nil
+        if let revision = w.draftRevision {
+            return await sendDraft(w.view, parentId: w.parentId, draft: composer(w.view, parentId: w.parentId),
+                                   revision: revision, decide: w.decide, alsoChannel: w.alsoChannel, replyTo: w.replyTo,
+                                   at: w.at, acknowledged: true, clientId: w.clientId)
+        }
         return await send(w.view, text: w.text, decide: w.decide, parentId: w.parentId, alsoChannel: w.alsoChannel, replyTo: w.replyTo, at: w.at, files: w.files, acknowledged: true, clientId: w.clientId)
     }
 
@@ -1671,22 +1721,73 @@ final class ChatStore: ObservableObject {
 
     // MARK: Drafts, per conversation, on this device
 
-    func draft(_ view: String) -> String { UserDefaults.standard.string(forKey: "chat.draft.\(orgId ?? "").\(view)") ?? "" }
-    func setDraft(_ view: String, _ text: String) {
-        let key = "chat.draft.\(orgId ?? "").\(view)"
-        if text.isEmpty { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set(text, forKey: key) }
+    struct Destination: Hashable, Codable {
+        let view: String
+        var parentId: String? = nil
     }
-    func hasDraft(_ view: String) -> Bool { !draft(view).isEmpty }
-    /// Every conversation with something still being written in it.
+    private var composers: [Destination: ChatDraftAttachments] = [:]
+    private var draftKey: String { "chat.draft.composers.\(scope)" }
+    private var savedDrafts: [Destination: ChatDraftAttachments.Content] = [:]
+
+    private func loadDrafts() {
+        composers.removeAll()
+        savedDrafts.removeAll()
+        guard !scope.hasPrefix("|"), !scope.hasSuffix("|"),
+              let data = UserDefaults.standard.data(forKey: draftKey),
+              let records = try? JSONDecoder().decode([Destination: ChatDraftAttachments.Content].self, from: data) else { return }
+        savedDrafts = records
+        for destination in records.keys {
+            composers[destination] = makeComposer(destination)
+        }
+    }
+
+    private func makeComposer(_ destination: Destination) -> ChatDraftAttachments {
+        ChatDraftAttachments(content: savedDrafts[destination] ?? .init()) { [weak self, scopeGeneration] content in
+            guard let self, self.scopeGeneration == scopeGeneration,
+                  !self.scope.hasPrefix("|"), !self.scope.hasSuffix("|") else { return }
+            self.savedDrafts[destination] = content.isEmpty ? nil : content
+            if self.savedDrafts.isEmpty { UserDefaults.standard.removeObject(forKey: self.draftKey) }
+            else if let data = try? JSONEncoder().encode(self.savedDrafts) { UserDefaults.standard.set(data, forKey: self.draftKey) }
+        }
+    }
+
+    func composer(_ view: String, parentId: String? = nil) -> ChatDraftAttachments {
+        let destination = Destination(view: view, parentId: parentId)
+        if let draft = composers[destination] { return draft }
+        let draft = makeComposer(destination)
+        composers[destination] = draft
+        // Upgrade the old text-only draft once its conversation is known.
+        if let orgId, !view.isEmpty {
+            let legacy = "chat.draft.\(orgId)." + (parentId.map { "thread:\($0)" } ?? view)
+            if let text = UserDefaults.standard.string(forKey: legacy) {
+                draft.text = text
+                UserDefaults.standard.removeObject(forKey: legacy)
+            }
+        }
+        return draft
+    }
+
+    func draft(_ view: String) -> String { composer(view).text }
+    func setDraft(_ view: String, _ text: String) { composer(view).text = text }
+    func hasDraft(_ view: String) -> Bool { !composer(view).isEmpty }
+
     struct Draft: Identifiable {
         let conversation: ChatConversation
+        let id: Destination
         let text: String
-        var id: String { conversation.view }
+        let hasFiles: Bool
     }
-    var drafts: [Draft] {
-        (channels + groupConversations + people + agentConversations).compactMap { c in
-            let text = draft(c.view)
-            return text.isEmpty ? nil : Draft(conversation: c, text: text)
+    var drafts: [Draft] { drafts(in: channels + groupConversations + people + agentConversations) }
+
+    func drafts(in conversations: [ChatConversation]) -> [Draft] {
+        for c in conversations { _ = composer(c.view) }
+        let grouped = Dictionary(grouping: composers, by: { $0.key.view })
+        return conversations.flatMap { c in
+            (grouped[c.view] ?? []).compactMap { destination, draft -> Draft? in
+                guard !draft.isEmpty else { return nil }
+                return Draft(conversation: c, id: destination, text: draft.text,
+                             hasFiles: !draft.files.isEmpty || draft.uploading > 0)
+            }.sorted { ($0.id.parentId ?? "") < ($1.id.parentId ?? "") }
         }
     }
     /// What you said, newest first.

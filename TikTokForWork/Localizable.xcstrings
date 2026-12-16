@@ -21189,6 +21189,62 @@
         }
       }
     },
+    "A file in this message is no longer there. Attach it again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このメッセージのファイルが見つかりません。もう一度添付してください。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine Datei in dieser Nachricht ist nicht mehr verfügbar. Hänge sie erneut an."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un fichier de ce message n’est plus disponible. Joignez-le à nouveau."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Un archivo de este mensaje ya no está disponible. Vuelve a adjuntarlo."
+          }
+        }
+      }
+    },
+    "Remove the files before running a command.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コマンドを実行する前にファイルを取り除いてください。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Entferne die Dateien, bevor du einen Befehl ausführst."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retirez les fichiers avant d’exécuter une commande."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quita los archivos antes de ejecutar un comando."
+          }
+        }
+      }
+    },
     "A file could not be attached. Try again.": {
       "localizations": {
         "ja": {

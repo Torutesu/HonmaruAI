@@ -34,14 +34,15 @@ struct ConversationView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var store: ChatStore
 
-    @State private var draft = ""
-    /// What was being written when an edit began: back in the box when the
-    /// edit is done or cancelled. An edit's words are never kept as a draft.
-    @State private var keptDraft: String?
-    /// The last send refused or held back (a data rule): its words are back in the box, and
-    /// sending the same words again reuses its id, so a send that in fact
-    /// landed is not posted twice.
-    @State private var unsent: (text: String, clientId: String)?
+    @State private var editText = ""
+    private var attachments: ChatDraftAttachments { store.composer(view) }
+    private var draft: String {
+        get { editing == nil ? attachments.text : editText }
+        nonmutating set {
+            if editing == nil { attachments.text = newValue } else { editText = newValue }
+        }
+    }
+    private var draftBinding: Binding<String> { editing == nil ? Bindable(attachments).text : $editText }
     @State private var focused = false
     @State private var editing: ChatMessage?
     /// An edit on its way to the server, and one the server did not take.
@@ -68,7 +69,6 @@ struct ConversationView: View {
     /// Whether the newest message is in view: there, what arrives is followed.
     @State private var atBottom = true
     @State private var photoItems: [PhotosPickerItem] = []
-    @StateObject private var attachments = ChatDraftAttachments()
     @State private var jamOpen = false
     @State private var forwarding: ChatMessage?
     @State private var newSectionName = ""
@@ -160,8 +160,8 @@ struct ConversationView: View {
             .task(id: "\(appState.currentUser?.id ?? "")|\(appState.currentUser?.teamID ?? "")|\(view)|\(thread ?? "")|\(jump ?? "")") {
                 replyingTo = nil
                 newSince = store.reads[view]
-                draft = store.draft(view)
-                attachments.reset()
+                editing = nil
+                editText = ""
                 async let channelOpened: Void = store.open(view)
                 // Opened from a notification: here now.
                 if store.pendingOpen?.channel == view { store.pendingOpen = nil }
@@ -209,14 +209,13 @@ struct ConversationView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbar }
+        .task(id: ObjectIdentifier(attachments)) { await attachments.refresh(store: store, channel: view) }
         .onChange(of: draft) { old, text in
             // A new line in a quote or a list carries its mark on; a new line
             // on an empty marked line ends it — as on the web.
             if let carried = ChatFormat.continued(old: old, new: text), carried != text { draft = carried; return }
-            if editing == nil { store.setDraft(view, text) }
         }
         .sheet(item: $reactingTo) { m in ChatEmojiPicker { e in Task { await store.react(m, e) } } }
-        .onDisappear { attachments.reset() }
         .sheet(isPresented: $showThread, onDismiss: { store.closeThread() }) { ChatThreadSheet(store: store, onOpenCard: open(card:)) }
         .sheet(isPresented: $showPins) { pinsSheet }
         .sheet(isPresented: $canvasOpen) { ChatCanvasSheet(view: view, title: title).environmentObject(appState) }
@@ -235,7 +234,7 @@ struct ConversationView: View {
         }
         .sheet(isPresented: $customTime) { customTimeSheet }
         .sheet(item: $forwarding) { m in ChatForwardSheet(store: store, message: m) }
-        .modifier(DataRuleAlerts(store: store) { draft = ""; attachments.reset(); unsent = nil })
+        .modifier(DataRuleAlerts(store: store))
         .alert("New section", isPresented: $askingSectionName) {
             TextField("Section name", text: $newSectionName)
             Button("Create") {
@@ -458,7 +457,7 @@ struct ConversationView: View {
                 ChatReplyingBar(quote: quote, nameOf: store.nameOf(ref:)) { replyingTo = nil }
             }
             slashSuggestions
-            ChatMentionSuggestions(store: store, view: view, draft: $draft)
+            ChatMentionSuggestions(store: store, view: view, draft: draftBinding)
             mentionCheck
             composer
         }
@@ -478,7 +477,7 @@ struct ConversationView: View {
         GlassGroup(spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
                 if editing == nil, !attachments.files.isEmpty || attachments.uploading > 0 {
-                    ChatAttachedStrip(store: store, attached: $attachments.files, uploading: attachments.uploading)
+                    ChatAttachedStrip(store: store, draft: attachments)
                 }
                 if editing == nil, let note = attachments.note {
                     Text(note).font(.footnote).foregroundStyle(Theme.Colors.textSecondary)
@@ -515,7 +514,7 @@ struct ConversationView: View {
                             .frame(width: 44, height: 44).glassCircle()
                     }
                     .accessibilityLabel("Formatting")
-                    ChatComposerField(text: $draft, focused: $focused, placeholder: placeholder,
+                    ChatComposerField(text: draftBinding, focused: $focused, placeholder: placeholder,
                                       maxLines: 6, onPasteImages: editing == nil ? attach : nil)
                     // Tap sends; hold for the rest — as a decision, or later.
                     Menu {
@@ -545,7 +544,7 @@ struct ConversationView: View {
     }
 
     private var canSend: Bool {
-        !savingEdit && Self.canSend(text: draft, editing: editing != nil,
+        !savingEdit && (editing != nil || attachments.unavailable.isEmpty) && Self.canSend(text: draft, editing: editing != nil,
                                     hasFiles: !attachments.files.isEmpty, uploading: attachments.uploading)
     }
 
@@ -673,6 +672,10 @@ struct ConversationView: View {
         }
         // A command, not a message.
         if at == nil, text.hasPrefix("/") {
+            guard attachments.files.isEmpty else {
+                notes.append(String(localized: "Remove the files before running a command."))
+                return
+            }
             let parts = text.dropFirst().split(separator: " ", maxSplits: 1).map(String.init)
             let name = parts.first?.lowercased() ?? ""
             let rest = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
@@ -694,28 +697,12 @@ struct ConversationView: View {
             if let note = await store.command(view, name: name, rest: rest) { notes.append(note); clearSent(text) }
             return
         }
-        let files = attachments.files
-        let clientId = unsent?.text == text ? unsent!.clientId : ChatService.newClientId()
-        // Out of the box at once and into the conversation, faded until the
-        // server has it (#212): one tap is one message (#205), and the next
-        // can be written and sent while it goes.
-        draft = ""
-        attachments.reset()
-        let went = await store.send(view, text: text, decide: decide, replyTo: replyQuote, at: at, files: files, clientId: clientId)
-        if went || store.isHeld(clientId) { replyingTo = nil }
-        if went {
-            unsent = nil
-            if let at { notes.append(String(localized: "Scheduled for \(at.formatted(date: .abbreviated, time: .shortened)).")) }
-        } else if store.isHeld(clientId) {
-            // Not reached: it stays in the conversation, failed, with Try again.
-            unsent = nil
-        } else {
-            // Did not go (or waits on a data rule): back as it was, unless
-            // something new has been written meanwhile.
-            unsent = (text, clientId)
-            if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = text }
-            if attachments.files.isEmpty { attachments.files = files }
-        }
+        let current = attachments
+        let quote = replyQuote
+        let went = await store.sendDraft(view, draft: current, revision: current.revision, decide: decide, replyTo: quote, at: at)
+        guard went, attachments === current else { return }
+        if replyingTo?.id == quote?.id { replyingTo = nil }
+        if let at { notes.append(String(localized: "Scheduled for \(at.formatted(date: .abbreviated, time: .shortened)).")) }
     }
 
     /// A scheduled message taken off the schedule — and, to edit it, its
@@ -752,7 +739,6 @@ struct ConversationView: View {
 
     private func beginEdit(_ m: ChatMessage) {
         replyingTo = nil
-        if editing == nil { keptDraft = draft }
         editing = m
         editFailed = false
         draft = m.body
@@ -762,8 +748,7 @@ struct ConversationView: View {
     private func endEdit() {
         editing = nil
         editFailed = false
-        draft = keptDraft ?? store.draft(view)
-        keptDraft = nil
+        editText = ""
     }
 
     /// A link that lets someone in as a guest of this channel and nothing
@@ -933,7 +918,6 @@ enum ChatTimes {
 /// stays small enough to type-check.
 private struct DataRuleAlerts: ViewModifier {
     @ObservedObject var store: ChatStore
-    let onSent: () -> Void
 
     private var warning: Binding<Bool> {
         Binding(get: { store.dataWarning != nil }, set: { if !$0 { store.dataWarning = nil } })
@@ -948,7 +932,7 @@ private struct DataRuleAlerts: ViewModifier {
     func body(content: Content) -> some View {
         content
             .alert("Send this?", isPresented: warning, presenting: store.dataWarning) { (w: ChatStore.DataRuleWarning) in
-                Button("Send anyway") { Task { if await store.sendAnyway(w) { onSent() } } }
+                Button("Send anyway") { Task { _ = await store.sendAnyway(w) } }
                 Button("Go back and edit", role: .cancel) { store.dataWarning = nil }
             } message: { (w: ChatStore.DataRuleWarning) in
                 let what: String = Self.names(w.rules)

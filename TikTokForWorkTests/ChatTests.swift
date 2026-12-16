@@ -704,6 +704,124 @@ final class ChatStoreFailureTests: XCTestCase {
         return (store, app)
     }
 
+    private var photo: ChatFile {
+        ChatFile(id: "one", name: "photo.jpg", type: "image/jpeg", size: 14, width: 4, height: 4, url: "/old")
+    }
+
+    func testUploadedPhotoAndThreadCaptionSurviveReopeningUntilDiscarded() {
+        let (store, app) = offline()
+        let view = "b:general"
+        let channel = store.composer(view)
+        channel.files = [photo]
+        let reply = store.composer(view, parentId: "first")
+        reply.text = "caption"
+        reply.files = [photo]
+        XCTAssertTrue(store.hasDraft(view))
+        XCTAssertTrue(store.composer(view, parentId: "second").isEmpty)
+        XCTAssertTrue(store.composer(view, parentId: "first") === reply)
+        let reopened = ChatStore()
+        reopened.bind(app)
+        let conversation = ChatConversation(kind: .channel, view: view, name: "General")
+        let listed = reopened.drafts(in: [conversation])
+        XCTAssertEqual(listed.map(\.id.parentId), [nil, "first"])
+        XCTAssertEqual(listed.map(\.text), ["", "caption"])
+        XCTAssertTrue(listed.allSatisfy(\.hasFiles))
+        XCTAssertEqual(reopened.composer(view).files, [photo])
+        let restored = reopened.composer(view, parentId: "first")
+        XCTAssertEqual(restored.text, "caption")
+        XCTAssertEqual(restored.files, [photo])
+        restored.files.removeAll()
+        XCTAssertEqual(restored.text, "caption")
+        reopened.composer(view).reset()
+        let again = ChatStore()
+        again.bind(app)
+        XCTAssertFalse(again.hasDraft(view))
+        XCTAssertEqual(again.composer(view, parentId: "first").text, "caption")
+        XCTAssertTrue(again.composer(view, parentId: "first").files.isEmpty)
+        again.composer(view, parentId: "first").reset()
+    }
+
+    func testOldComposerCannotWriteAfterWorkspaceChangeOrSignOut() {
+        let (store, app) = offline()
+        let original = app.currentUser
+        let old = store.composer("b:general")
+        old.files = [photo]
+        app.currentUser = User(id: "offline-reader", name: "Reader", role: "Member", teamID: "other", githubUsername: nil)
+        XCTAssertFalse(store.hasDraft("b:general"))
+        old.text = "late"
+        app.currentUser = original
+        XCTAssertEqual(store.composer("b:general").files, [photo])
+        XCTAssertEqual(store.draft("b:general"), "")
+        let beforeSignOut = store.composer("b:general")
+        app.signOut()
+        beforeSignOut.text = "late"
+        app.currentUser = original
+        XCTAssertFalse(store.hasDraft("b:general"))
+    }
+
+    func testRefusedSendReturnsFilesWithCaptionAndLeavesNoOutboxCopy() async {
+        let (store, app) = offline()
+        let reply = store.composer("b:general", parentId: "first")
+        reply.text = "caption"
+        reply.files = [photo]
+        let result = await store.sendDraft("b:general", parentId: "first", draft: reply, revision: reply.revision)
+        XCTAssertFalse(result)
+        let reopened = ChatStore()
+        reopened.bind(app)
+        let again = reopened.composer("b:general", parentId: "first")
+        XCTAssertEqual(again.files, [photo])
+        XCTAssertEqual(again.text, "caption")
+        XCTAssertTrue(ChatOutbox.load().values.filter { $0.parentId == "first" }.isEmpty)
+        again.reset()
+    }
+
+    func testNewCaptionOrDiscardPreventsLateRestore() {
+        let draft = ChatDraftAttachments()
+        draft.files = [photo]
+        let sent = draft.content
+        draft.reset()
+        let cleared = draft.revision
+        draft.text = "next"
+        XCTAssertFalse(draft.restore(sent, ifUnchanged: cleared))
+        XCTAssertTrue(draft.files.isEmpty)
+        draft.reset()
+        XCTAssertFalse(draft.restore(sent, ifUnchanged: cleared))
+    }
+
+    func testRenewalKeepsMissingFilesVisibleAndBlocksSendUntilRemoved() async {
+        let (store, app) = offline()
+        let draft = store.composer("b:general")
+        draft.text = "caption"
+        draft.files = [photo]
+        draft.apply(["one": .init(url: "/fresh", expiresAt: 500)], requested: ["one"])
+        XCTAssertEqual(draft.files.first?.url, "/fresh")
+        draft.apply([:], requested: ["one"])
+        XCTAssertNotNil(draft.note)
+        XCTAssertEqual(draft.files.count, 1)
+        let sent = await store.sendDraft("b:general", draft: draft, revision: draft.revision)
+        XCTAssertFalse(sent)
+        XCTAssertNil(store.error)
+        draft.files.removeAll()
+        XCTAssertNil(draft.note)
+        XCTAssertEqual(draft.text, "caption")
+        draft.reset()
+        XCTAssertEqual(app.currentUser?.teamID, "org-offline")
+        let stale = ChatDraftAttachments(content: .init(files: [photo], uploaded: ["one": .distantPast]))
+        XCTAssertEqual(stale.unavailable, ["one"])
+    }
+
+    func testDraftCaptionBelongsToItsAuthorEvenInSameWorkspace() {
+        let (store, app) = offline()
+        let view = "b:general"
+        store.setDraft(view, "private caption")
+        let original = app.currentUser
+        app.currentUser = User(id: "another", name: "Another", role: "Member", teamID: "org-offline", githubUsername: nil)
+        XCTAssertEqual(store.draft(view), "")
+        app.currentUser = original
+        XCTAssertEqual(store.draft(view), "private caption")
+        store.setDraft(view, "")
+    }
+
     func testAConversationThatCouldNotBeLoadedIsNotMarkedRead() async {
         let (store, app) = offline()
         await store.open("b:general")
