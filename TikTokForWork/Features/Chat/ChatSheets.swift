@@ -28,7 +28,6 @@ struct ChatThreadSheet: View {
     @State private var alsoChannel = false
     @State private var unsent: (text: String, clientId: String)?
     @State private var reactingTo: ChatMessage?
-    @State private var confirmDelete: ChatMessage?
     /// Photos for the next reply: uploaded as soon as they are picked, as
     /// in the conversation.
     @State private var photoItems: [PhotosPickerItem] = []
@@ -50,6 +49,7 @@ struct ChatThreadSheet: View {
     @State private var quoteJump: String?
     /// The reply the thread was opened at, marked for a moment.
     @State private var highlight: String?
+    @State private var confirmDelete: ChatMessage?
 
     var body: some View {
         NavigationStack {
