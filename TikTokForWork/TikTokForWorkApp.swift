@@ -4,6 +4,11 @@ import UIKit
 /// The only thing UIKit is still needed for: APNs hands the device token to the
 /// app delegate and nowhere else.
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        PushService.shared.installActions()
+        return true
+    }
+
     func application(
         _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
@@ -74,6 +79,13 @@ struct TikTokForWorkApp: App {
                     SplashView(ready: !appState.isBootstrapping) { splashing = false }
                         .zIndex(1)
                 }
+            }
+            .alert("Reply not confirmed", isPresented: Binding(
+                get: { push.pendingRetry != nil },
+                set: { if !$0 { push.pendingRetry = nil } }
+            ), presenting: push.pendingRetry) { id in
+                Button("Try again") { Task { await push.resolveRetry(id, discard: false) } }
+                Button("Discard", role: .destructive) { Task { await push.resolveRetry(id, discard: true) } }
             }
         }
         .onChange(of: scenePhase) { _, phase in

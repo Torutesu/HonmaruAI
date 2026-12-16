@@ -113,12 +113,134 @@ final class PushService: NSObject, ObservableObject {
     /// phone it had just registered — the same token, the same account.
     private var serverWork: Task<Void, Never>?
 
+    private enum Action {
+        static let chat = "HONMARU_CHAT"
+        static let reply = "HONMARU_REPLY"
+        static let failed = "HONMARU_REPLY_FAILED"
+        static let retry = "HONMARU_REPLY_RETRY"
+    }
+
+    private var sending = Set<String>()
+    @Published var pendingRetry: String?
+
+    func resolveRetry(_ id: String, discard: Bool) async {
+        await handleReply(action: discard ? UNNotificationDismissActionIdentifier : Action.retry, retryId: id)
+    }
+
+    /// Install before launch returns. A background action can be the only
+    /// reason the process starts, before AppState bootstraps its services.
+    func installActions() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let reply = UNTextInputNotificationAction(
+            identifier: Action.reply, title: String(localized: "Reply"), options: [.authenticationRequired],
+            textInputButtonTitle: String(localized: "Send"), textInputPlaceholder: String(localized: "Message")
+        )
+        let retry = UNNotificationAction(identifier: Action.retry, title: String(localized: "Try again"),
+                                         options: [.authenticationRequired])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: Action.chat, actions: [reply], intentIdentifiers: []),
+            UNNotificationCategory(identifier: Action.failed, actions: [retry], intentIdentifiers: [], options: [.customDismissAction]),
+        ])
+    }
+
+    private func replyFailure(retryId: String? = nil) async {
+        let content = UNMutableNotificationContent()
+        content.sound = .default
+        if let retryId {
+            content.body = String(localized: "Reply not confirmed. Expand to try again.")
+            content.categoryIdentifier = Action.failed
+            content.userInfo = ["retryId": retryId]
+        } else {
+            content.body = String(localized: "Reply not sent. Check your account and workspace in Honmaru.")
+        }
+        let request = UNNotificationRequest(identifier: retryId ?? UUID().uuidString, content: content, trigger: nil)
+        do { try await UNUserNotificationCenter.current().add(request) }
+        catch { pendingRetry = retryId }
+    }
+
+    private func handleReply(_ response: UNNotificationResponse) async {
+        let content = response.notification.request.content
+        let info = content.userInfo
+        if content.categoryIdentifier == Action.failed, let id = info["retryId"] as? String {
+            if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+                pendingRetry = id
+            } else {
+                await handleReply(action: response.actionIdentifier, retryId: id)
+            }
+        } else if content.categoryIdentifier == Action.chat, response.actionIdentifier == Action.reply,
+                  let input = response as? UNTextInputNotificationResponse {
+            await handleReply(action: Action.reply, input: NotificationReply(info, text: input.userText))
+        }
+    }
+
+    private func handleReply(action: String, retryId: String? = nil, input: NotificationReply? = nil) async {
+        guard let token = SessionStore.sessionToken, !token.isEmpty,
+              let account = SessionStore.accountID, let org = SessionStore.orgId,
+              let base = BackendURL.httpBase(from: AppConfig.relayURL),
+              SessionStore.aiConsentSession == SessionStore.consentMark(forSessionToken: token) else {
+            if action != UNNotificationDismissActionIdentifier { await replyFailure() }
+            return
+        }
+
+        // The existing chat draft cleanup removes these on sign-out. Keep
+        // text out of notification previews and bind retries to one sign-in.
+        let defaults = UserDefaults.standard
+        let prefix = "chat.draft.notification." + SessionStore.consentMark(forSessionToken: token) + "."
+        let draft: NotificationReply?
+        if let retryId {
+            let key = prefix + retryId
+            if action == UNNotificationDismissActionIdentifier {
+                defaults.removeObject(forKey: key)
+                return
+            }
+            guard action == Action.retry,
+                  let data = defaults.data(forKey: key) else { await replyFailure(); return }
+            draft = try? JSONDecoder().decode(NotificationReply.self, from: data)
+        } else {
+            draft = input
+        }
+        guard let draft, draft.matches(account: account, workspace: org) else { await replyFailure(); return }
+        let id = draft.clientId
+        guard sending.insert(id).inserted else { return }
+        defer { sending.remove(id) }
+        let key = prefix + id
+        defaults.set(try? JSONEncoder().encode(draft), forKey: key)
+
+        // Revalidate the captured credential, then post with that exact
+        // credential. Never switch to a new login or present a reauth sheet.
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 8
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let me = try await EmailAuthService.restore(token: token, baseURL: base, session: session)
+            guard me.userID == account, me.login == SessionStore.currentUserID,
+                  SessionStore.sessionToken == token, SessionStore.accountID == account,
+                  SessionStore.orgId == org else { throw EmailAuthService.Failure.invalidSession }
+            var request = URLRequest(url: base.appendingPathComponent("channels/messages"))
+            request.httpMethod = "POST"
+            request.setValue(token, forHTTPHeaderField: "x-session-token")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(draft.payload)
+            let (data, result) = try await session.data(for: request)
+            struct Receipt: Decodable {
+                struct Message: Decodable { let id: String }
+                let message: Message
+            }
+            guard let http = result as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  !(try JSONDecoder().decode(Receipt.self, from: data)).message.id.isEmpty else {
+                throw EmailAuthService.Failure.unreachable
+            }
+            defaults.removeObject(forKey: key)
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+        } catch {
+            await replyFailure(retryId: defaults.data(forKey: key) == nil ? nil : id)
+        }
+    }
+
     func configure(backendBaseURL: URL?) {
         self.backendBaseURL = backendBaseURL
-        // The delegate is set either way: a build without push still has to
-        // present a local notification sensibly if one is ever posted, and
-        // setting it costs nothing.
-        UNUserNotificationCenter.current().delegate = self
         Task { await refreshAuthorization() }
     }
 
@@ -336,6 +458,14 @@ extension PushService: UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        if response.actionIdentifier == Action.reply || response.actionIdentifier == Action.retry ||
+            response.notification.request.content.categoryIdentifier == Action.failed {
+            Task { @MainActor in
+                defer { completionHandler() }
+                await self.handleReply(response)
+            }
+            return
+        }
         let info = response.notification.request.content.userInfo
         // A message's notification carries its place, not a card: opening
         // the feed for it left you on Home with nothing to show. A card's
