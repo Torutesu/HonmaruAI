@@ -249,6 +249,7 @@ struct ConversationView: View {
             }
             Button("Cancel", role: .cancel) { newSectionName = "" }
         }
+        .environment(\.chatDataRuleAlerts, forwarding == nil && !showThread)
         .fullScreenCover(isPresented: $jamOpen) {
             ChatJamSheet(view: view, title: title, base: store.baseURL, orgId: appState.currentUser?.teamID)
         }
@@ -956,18 +957,25 @@ enum ChatTimes {
     }
 }
 
+// Only the sheet sending the message should handle a warning. A forward
+// confirmed from there must leave the conversation draft intact.
+extension EnvironmentValues {
+    @Entry var chatDataRuleAlerts = true
+}
+
 /// What the workspace's data rules say about a message: a warning the person
 /// may send through, or a block. Its own modifier, so the conversation's body
 /// stays small enough to type-check.
-private struct DataRuleAlerts: ViewModifier {
+struct DataRuleAlerts: ViewModifier {
     @ObservedObject var store: ChatStore
+    @Environment(\.chatDataRuleAlerts) private var active
     let onSent: () -> Void
 
     private var warning: Binding<Bool> {
-        Binding(get: { store.dataWarning != nil }, set: { if !$0 { store.dataWarning = nil } })
+        Binding(get: { active && store.dataWarning != nil }, set: { if !$0 { store.dataWarning = nil } })
     }
     private var blocked: Binding<Bool> {
-        Binding(get: { store.dataBlocked != nil }, set: { if !$0 { store.dataBlocked = nil } })
+        Binding(get: { active && store.dataBlocked != nil }, set: { if !$0 { store.dataBlocked = nil } })
     }
     private static func names(_ rules: [String]) -> String {
         rules.map { NSLocalizedString($0, comment: "") }.joined(separator: ", ")
