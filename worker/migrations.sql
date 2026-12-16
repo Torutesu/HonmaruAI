@@ -708,3 +708,4 @@ CREATE INDEX IF NOT EXISTS hx_workflow_remote_mcp_tool_grants_lookup ON hx_workf
 -- #KY-015: Smithery Agent grants belong to one membership generation; legacy rows fail closed until re-granted.
 ALTER TABLE hx_agent_app_grants ADD COLUMN membership_since TEXT;
 ALTER TABLE ai_teammate_runs ADD COLUMN source_message_id TEXT;
+ALTER TABLE channel_messages ADD COLUMN keep_replies INTEGER NOT NULL DEFAULT 0;

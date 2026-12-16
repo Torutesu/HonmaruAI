@@ -65,10 +65,10 @@ export function linksIn(rows, members) {
   return out;
 }
 
-// Partially deleted threads must not expose surviving replies.
+// Only single-message deletion retains replies. An interrupted bulk deletion does not.
 const LIVE = `m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS (
   SELECT 1 FROM channel_messages root WHERE root.org_id=m.org_id AND root.channel=m.channel
-    AND root.id=m.parent_id AND root.parent_id IS NULL AND root.deleted_at IS NULL))`;
+    AND root.id=m.parent_id AND root.parent_id IS NULL AND (root.deleted_at IS NULL OR root.keep_replies = 1)))`;
 
 /// Page by source message so a photo, document and link stay together.
 /// A page can be empty after URL validation. Its cursor still advances.

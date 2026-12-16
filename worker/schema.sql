@@ -635,9 +635,9 @@ CREATE TABLE IF NOT EXISTS channel_messages (
   body          TEXT NOT NULL,
   card_id       TEXT,
   created_at    TEXT NOT NULL,
-  /* Slack's verbs on a message: edited in place, deleted (unsent: the row
-     stays with its words gone, its thread is deleted with it, and no page
-     of history shows it), a reply in a thread under another, pinned. */
+  /* Only an explicit single-message deletion leaves a readable thread.
+     An interrupted bulk deletion must never expose remaining replies. */
+  keep_replies  INTEGER NOT NULL DEFAULT 0,
   edited_at     TEXT,
   deleted_at    TEXT,
   parent_id     TEXT,

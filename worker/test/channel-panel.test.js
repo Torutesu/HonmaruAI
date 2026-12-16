@@ -338,3 +338,14 @@ test("shared items page through live roots and replies within the reader's conve
   expect((await page({}, outsider)).ok).toBe(false);
   expect((await page({ channel: "b:other" })).ok).toBe(false);
 });
+
+test("the gallery keeps files and links in retained replies but drops the deleted starter", async () => {
+  const channel = "b:cafe", time = "2026-09-23T10:00:00.000Z";
+  const root = await say(channel, "toru", "https://deleted.test", time);
+  const reply = await say(channel, "mika", "https://kept.test", time, { parentId: root });
+  await env.DB.prepare("INSERT INTO message_files(id,org_id,channel,message_id,uploader,name,type,size,created_at) VALUES('kept',?1,?2,?3,'mika','photo.jpg','image/jpeg',100,?4)")
+    .bind(ORG, channel, reply, time).run();
+  await env.DB.prepare("UPDATE channel_messages SET deleted_at=?1, keep_replies=1 WHERE org_id=?2 AND id=?3").bind(time, ORG, root).run();
+  const page = await (await get("/channels/details?" + q({ orgId: ORG, channel, shared: "1" }), mika)).json();
+  expect(page.items).toEqual([expect.objectContaining({ id: reply, parentId: root, links: ["https://kept.test"], files: [expect.objectContaining({ id: "kept" })] })]);
+});
