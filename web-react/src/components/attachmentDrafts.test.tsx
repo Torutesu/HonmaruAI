@@ -28,7 +28,7 @@ it('routes late uploads back to their draft and blocks expired attachments', asy
   expect(up.ids).toEqual([])
   act(() => ui.update(<Box id="alice:a"/>))
   expect(up.ids).toEqual(['f'])
-  act(() => vi.advanceTimersByTime(86400000))
+  act(() => { vi.advanceTimersByTime(86400000) })
   expect(up.ids).toEqual([])
   expect(up.items[0].state).toBe('failed')
   act(() => ui.unmount())

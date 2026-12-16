@@ -213,3 +213,12 @@ it('keeps a deleted starter live and on reopen until the final reply goes', asyn
   cache.change({ ...parent, replyCount: 0 })
   expect(cache.get('b:a', 'root')).toBeUndefined()
 })
+it('uses a saved channel only after verifying the closed thread on reload', async () => {
+  const { closedThreadView } = await import('./threadMessageCache')
+  const root = { ...message('root'), deleted:true, replyCount:1 }
+  const read = vi.fn(async () => ({...snapshot(),parent:root}))
+  expect(await closedThreadView('root','b:a',read)).toBe('b:a')
+  expect(await closedThreadView('other','b:a',read)).toBeNull()
+  expect(await closedThreadView('root','b:a',async () => 'denied')).toBeNull()
+  expect(await closedThreadView('root','b:a',async () => ({...snapshot(),parent:{...root,replyCount:0}}))).toBeNull()
+})

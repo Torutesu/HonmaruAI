@@ -31,7 +31,7 @@ import { resolveDraftSuggestion } from '../utils/draftSuggestion'
 import { AppView } from '../screens/Harness'
 import { harnessApi, type AppConversation } from '../utils/harness'
 import { HarnessRoomResources } from './HarnessRoomResources'
-import type { ThreadSnapshot } from '../utils/threadMessageCache'
+import { closedThreadView, type ThreadSnapshot } from '../utils/threadMessageCache'
 import { channelMessageCache, mergeLatestMessages } from '../utils/channelMessageCache'
 import { reconcileMessage } from '../utils/messageState'
 import { ReadGuard } from '../utils/readGuard'
@@ -93,6 +93,7 @@ import { ProfileCard } from './ProfileCard'
 import { isOnline, statusShown, awayShown, nextExpiry, localTime } from '../utils/people'
 import { Sheet, SheetRow, MessageSheet, PeoplePicker, ForwardSheet, longPress } from './Sheet'
 import { PhoneDestinationComposer } from './PhoneDestinationComposer'
+import { copyImage, forwardMessage } from '../utils/forward'
 import { clipboardFiles, useUploads, PendingUploads, MessageFiles } from './Attachments'
 import { configureMediaUrls } from '../utils/mediaUrls'
 import { perfSample, serverTotal, configurePerfSamples } from '../utils/perfSamples'
@@ -2530,7 +2531,8 @@ export const ClassicList: React.FC<Props> = ({
     const { tempId, channel, parentId, body, files } = out
     drop(tempId, channel, parentId)
     const after = (was: string) => (was.trim() ? `${was.replace(/\s+$/, '')}\n${body}` : body)
-    if (draftView.current === channel) { setDraft(after); uploads.restore(files) }
+    uploads.restore(files)
+    if (draftView.current === channel) { setDraft(after) }
     else {
       try { localStorage.setItem(draftKey(channel), after(localStorage.getItem(draftKey(channel)) || '')) } catch { /* not kept */ }
       setDrafts((prev) => (prev[channel] ? prev : { ...prev, [channel]: true }))
@@ -3079,10 +3081,10 @@ export const ClassicList: React.FC<Props> = ({
   const threadDraftOf = useRef<string | null>(null)
   const pendingAppDraft = useRef<{id:string;body:string}|null>(null)
   const threadParentId = thread?.parent.id || null
-  const threadOwner = useRef(draftPrefix)
+  const threadDraftOwner = useRef(draftPrefix)
   useLayoutEffect(() => {
-    if (threadDraftOf.current === threadParentId && threadOwner.current === draftPrefix) return
-    threadOwner.current = draftPrefix
+    if (threadDraftOf.current === threadParentId && threadDraftOwner.current === draftPrefix) return
+    threadDraftOwner.current = draftPrefix
     threadDraftOf.current = threadParentId
     let kept = ''
     let suggestion=threadParentId?readThreadSuggestion(threadParentId):''
@@ -3202,21 +3204,17 @@ export const ClassicList: React.FC<Props> = ({
     // On a phone, back to the list, where it now shows as unread.
     if (!wide) choose(null)
   }
-  /// Forward into another conversation. From a closed one only a link goes.
-  const isClosed = (view: string) => view.startsWith('dm:') || view.startsWith('g:') || view.startsWith('ag:') || Boolean(everything.find((x) => x.view === view)?.private)
-  const forwardTo = async (from: string, m: ChannelMessage, to: string, comment: string) => {
-    const link = `${location.origin}${location.pathname}${hashForMessage(m.id, api.orgId)}`
-    const src = everything.find((x) => x.view === from)
+  // Only a known public channel may default to sharing the message.
+  const isClosed = (view: string) => !everything.some(x => x.view === view && x.kind === 'channel' && x.private === false)
+  const forwardTo = async (from: string, m: ChannelMessage, to: string, comment: string, showMessage: boolean) => {
+    const src = everything.find(x => x.view === from)
     const who = m.kind === 'ai' ? t('Your AI') : (m.authorName || t('a teammate'))
-    const quoted = m.body ? m.body.slice(0, 600).split('\n').map((l) => `> ${l}`).join('\n') : '> 📎'
-    const body = isClosed(from)
-      ? [comment, link].filter(Boolean).join('\n')
-      : [comment, quoted, `— ${who}${src?.kind === 'channel' ? `, #${src.name}` : ''}`, link].filter(Boolean).join('\n')
-    const res = await fetch(`${api.httpBase}/channels/messages`, {
-      method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' },
-      body: JSON.stringify({ orgId: api.orgId, channel: to, body }),
-    }).catch(() => null)
-    if (!res?.ok) { setProblem(t('That did not send. Try again.')); return false }
+    try {
+      await forwardMessage(api, m, to, comment, src?.kind === 'channel' ? `${who}, #${src.name}` : who, showMessage)
+    } catch {
+      setProblem(t('That did not send. Try again.'))
+      return false
+    }
     const dest = everything.find((x) => x.view === to)
     setToast(t('Forwarded to {name}', { name: dest ? (dest.kind === 'channel' ? `#${dest.name}` : dest.name) : '' }))
     void loadMessages(to)
@@ -3371,6 +3369,7 @@ export const ClassicList: React.FC<Props> = ({
     if (!res?.ok) return { gone: false, error: (typeof data.message === 'string' && data.message) || t('That did not work. Try again.') }
     if (data.message && typeof data.message === 'object') replaceMessage(channel, data.message as ChannelMessage)
     if (data.parent) replaceMessage(channel, data.parent)
+    void loadThreads()
     return { gone: true }
   }
   const confirmDelete = async () => {
@@ -3665,6 +3664,11 @@ export const ClassicList: React.FC<Props> = ({
   // Leaving a conversation closes what was open on it.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { setEditing(null); setThread(null); setPins(null); setPickerFor(null); setReplyingTo(null); setMsgMenu(null); setReactAt(null) }, [current?.key])
+  const lastThreadKey = JSON.stringify(['thread-view', api.httpBase, api.orgId, userId])
+  useEffect(() => {
+    if (!harness || !thread?.parent.id) return
+    try { sessionStorage.setItem(lastThreadKey, JSON.stringify([thread.parent.id, thread.channel])) } catch { /* optional hint */ }
+  }, [harness, lastThreadKey, thread?.parent.id, thread?.channel])
   // A thread link resolves only within the signed-in workspace. Manual navigation
   // invalidates the request, including when the directory is still loading.
   useEffect(()=>{
@@ -3678,7 +3682,14 @@ export const ClassicList: React.FC<Props> = ({
     const fallback=()=>{if(currentRequest()){linkedIntent.current++;pendingLinkedThread.current=null;linkedRoute.current=null;setToast(t('That message is not somewhere you can read.'));history.replaceState(history.state,'','#/list');window.dispatchEvent(new HashChangeEvent('hashchange'))}controller.abort()}
     const timer=setTimeout(fallback,10000)
     const query=new URLSearchParams({orgId:api.orgId,messageId:linkedThreadId})
-    void fetch(`${api.httpBase}/channels/locate?${query}`,{headers:authHeaders,signal:controller.signal}).then(response=>response.ok?response.json():null).then(where=>{
+    void fetch(`${api.httpBase}/channels/locate?${query}`,{headers:authHeaders,signal:controller.signal}).then(async response => {
+      if (response.ok) return response.json()
+      if (response.status !== 404 || !currentRequest()) return null
+      const [id, channel] = JSON.parse(sessionStorage.getItem(lastThreadKey) || '[]')
+      if (id !== linkedThreadId || typeof channel !== 'string') return null
+      const view = await closedThreadView(id, channel, loadThread)
+      return view ? { view, id } : null
+    }).then(where=>{
       if(!currentRequest())return
       if(!where?.view || !where?.id){fallback();return}
       pendingLinkedThread.current={view:where.view,id:where.parentId||where.id};setTick(n=>n+1)
@@ -3736,6 +3747,7 @@ export const ClassicList: React.FC<Props> = ({
     const on = (e: Event) => {
       const m = (e as CustomEvent<ChannelMessage>).detail
       const toMe = Boolean(m?.replyTo?.authorRef && m.replyTo.authorRef === membersRef.current.find((x) => x.mine)?.ref)
+      if (m?.deleted) { void loadThreads(); return }
       if (!m || m.mine || (!m.parentId && !toMe && !/[@＠]/.test(m.body || ''))) return
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => { void loadActivity(); if (m.parentId) void loadThreads() }, 800)
@@ -4681,6 +4693,7 @@ export const ClassicList: React.FC<Props> = ({
     clipped: clip.some((x) => x.id === m.id),
     onUnread: m.mine ? undefined : () => void markUnread(channel, m),
     onForward: m.kind === 'message' || m.kind === 'ai' ? () => setForwarding({ channel, m }) : undefined,
+    onCopyImage: file => { void copyImage(api, file).catch(() => setProblem(t('Could not copy image.'))) },
     onCopyLink: () => copyLink(m),
   })
   // Nothing to do to a message only held here: the server has no such id.
@@ -4922,10 +4935,12 @@ export const ClassicList: React.FC<Props> = ({
               </button>
               {[x.parent, ...x.replies].map((m, i) => (
                 <div key={m.id} className={`slk-thread-line${i === 0 ? ' first' : ''}`}>
-                  <span className="slk-thread-face" aria-hidden="true">{avatarFor(m.kind === 'ai' ? 'ai' : '', faceOfMessage(m))}</span>
+                  {m.authorRef && !m.mine && m.kind === 'message'
+                    ? <button type="button" className="slk-thread-face slk-face-button" aria-label={t('Profile of {name}', { name: who(m) })} onClick={e => openPopout(m.authorRef!, e.currentTarget, who(m))}>{avatarFor('', faceOfMessage(m))}</button>
+                    : <span className="slk-thread-face" aria-hidden="true">{avatarFor(m.kind === 'ai' ? 'ai' : '', faceOfMessage(m))}</span>}
                   <span className="slk-thread-text">
                     <span className="slk-act-line"><b>{who(m)}</b><span className="slk-act-when">{when(m.createdAt)}</span></span>
-                    <span className="slk-text">{(() => { const b = shownBody(m).text; return rich(b.length > 400 ? `${b.slice(0, 400)}…` : b) })()}</span>
+                    <span className="slk-text">{m.deleted ? t('This message was deleted.') : (() => { const b = shownBody(m).text; return rich(b.length > 400 ? `${b.slice(0, 400)}…` : b) })()}</span>
                   </span>
                   {i === 0 && x.replyCount > x.replies.length && (
                     <button type="button" className="slk-thread-more" onClick={open}>{t('{n} more replies', { n: x.replyCount - x.replies.length })}</button>
@@ -4933,7 +4948,7 @@ export const ClassicList: React.FC<Props> = ({
                 </div>
               ))}
               <div className="slk-act-actions">
-                <button type="button" className="cl-nudge" onClick={open} data-open-thread="1">{t('Reply')}</button>
+                <button type="button" className="cl-nudge" onClick={open} data-open-thread="1">{x.parent.deleted ? t('View thread') : t('Reply')}</button>
               </div>
             </article>
           )
@@ -4952,6 +4967,7 @@ export const ClassicList: React.FC<Props> = ({
   })
   const discardDraft = (v: string) => {
     try { localStorage.removeItem(draftKey(v)) } catch { /* nothing kept */ }
+    uploads.clear(draftKey(v))
     if (draftId === v) setDraft('')
     setDrafts((prev) => { const next = { ...prev }; delete next[v]; return next })
   }
@@ -6240,11 +6256,13 @@ export const ClassicList: React.FC<Props> = ({
       })()}
       {forwarding && (
         <ForwardSheet
+          key={JSON.stringify([api.orgId, userId, forwarding.m.id, isClosed(forwarding.channel)])}
+          base={api.httpBase}
           message={forwarding.m}
           closed={isClosed(forwarding.channel)}
           places={everything.filter((x) => x.view && x.kind !== 'app' && x.kind !== 'agent' && x.view !== forwarding.channel).map((x) => ({ view: x.view!, name: x.name, kind: x.kind as 'channel' | 'person' | 'group', private: x.private }))}
           onClose={() => setForwarding(null)}
-          onSend={(to, comment) => forwardTo(forwarding.channel, forwarding.m, to, comment)}
+          onSend={(to, comment, show) => forwardTo(forwarding.channel, forwarding.m, to, comment, show)}
         />
       )}
       {harness&&settings&&current?.managed&&current.view&&<RoomSettings key={`${api.httpBase}:${api.orgId}:${api.sessionToken}:${current.view}`} api={api} view={current.view} onClose={()=>setSettings(false)} onSaved={()=>{setChannelsTick(n=>n+1);window.dispatchEvent(new Event('honmaru:reload-businesses'))}}/>}
@@ -6430,8 +6448,6 @@ export const ClassicList: React.FC<Props> = ({
                 <div className="cl-delete-files"><Icon name="paperclip" size={12} /> {(m.files || []).map((f) => f.name).join(', ')}</div>
               )}
             </div>
-            {/* A phone has no ⇧ to hold. */}
-            {wide && !others && <p className="dlg-hint">{t('Tip: hold Shift when you delete to skip this question.')}</p>}
             {error && <p className="dlg-error" role="alert">{error}</p>}
           </Dialog>
         )

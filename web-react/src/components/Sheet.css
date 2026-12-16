@@ -98,3 +98,6 @@
 .msheet-quote { margin: 0 12px 10px; padding: 6px 10px; border-left: 3px solid var(--sh-line); color: var(--sh-dim); font-size: 13.5px; white-space: pre-wrap; max-height: 96px; overflow: hidden; }
 .msheet-place-icon { width: 34px; height: 34px; border-radius: 8px; background: var(--sh-field); display: grid; place-items: center; flex: none; color: var(--sh-dim); }
 .msheet-comment { margin-top: 8px; }
+
+.msheet-share { display: flex; flex-wrap: wrap; gap: 12px; border: 0; padding: 6px 12px; }
+.msheet-files { max-height: 24vh; overflow: auto; margin: 0 12px 10px; }

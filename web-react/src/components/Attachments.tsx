@@ -191,7 +191,7 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
             method: 'POST', headers: { 'x-session-token': api.sessionToken, 'content-type': ready.type }, body: ready.body,
           })
           const data = await res.json().catch(() => ({}))
-          if (!res.ok) throw new Error(data.message || '')
+          if (!res.ok || !data.file?.id) throw new Error(data.message || '')
           setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'done', file: data.file, deadline: Date.now() + UPLOAD_LIFETIME } : x)))
         } catch (e) {
           setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'failed' } : x)))
@@ -221,9 +221,11 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
       return prev.filter((x) => x.key !== key)
     })
   }, [setItems])
-  const clear = useCallback(() => {
-    setItems((prev) => { for (const i of prev) if (i.preview) URL.revokeObjectURL(i.preview); return [] })
-  }, [setItems])
+  const clear = useCallback((key = scope) => {
+    for (const i of drafts.current.get(key) || []) if (i.preview) URL.revokeObjectURL(i.preview)
+    drafts.current.delete(key)
+    refresh()
+  }, [scope])
   const ids = items.filter((i) => i.state === 'done' && i.file).map((i) => i.file!.id)
   const busy = items.some((i) => i.state === 'up')
   const invalid = () => items.some(i => i.state === 'failed' || (i.deadline != null && i.deadline <= Date.now()))

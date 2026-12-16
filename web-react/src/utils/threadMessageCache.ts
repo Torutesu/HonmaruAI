@@ -130,3 +130,14 @@ export class ThreadMessageCache {
     return request.promise
   }
 }
+
+// Locate omits deleted messages. A saved channel is only a hint for a
+// fresh, authenticated thread read, never permission to display its cache.
+export async function closedThreadView(id: string, channel: string | null,
+  read: (channel: string, id: string, force: boolean) => Promise<ThreadResult>) {
+  if (!channel) return null
+  const result = await read(channel, id, true)
+  if (!result || typeof result === 'string') return null
+  const { parent } = result
+  return parent.id === id && parent.channel === channel && parent.deleted && parent.replyCount ? channel : null
+}

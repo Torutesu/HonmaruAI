@@ -290,3 +290,9 @@ describe('a laptop’s ways into a message’s menu', () => {
     expect(messageMenuTriggers(undefined)).toEqual({})
   })
 })
+
+it('offers image copy instead of blank text and keeps edit and forward in threads', () => {
+  const entries = messageMenuEntries({body:'  ', files:[{ id:'pic', name:'p.jpg', type:'image/jpeg', size:1, url:'' }]},
+    { t, inThread:true, onCopyImage:noop, onEdit:noop, onForward:noop })
+  expect(shape(entries)).toEqual(['edit','forward','—','copy-image'])
+})
