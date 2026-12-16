@@ -867,6 +867,13 @@ final class ChatPasteTests: XCTestCase {
         XCTAssertTrue(photo.jpeg.starts(with: [0xff, 0xd8]))
     }
 
+    func testTextEditIgnoresDraftFilesAndPendingUploads() {
+        XCTAssertTrue(ConversationView.canSend(text: "Correction", editing: true, hasFiles: true, uploading: 1))
+        XCTAssertFalse(ConversationView.canSend(text: "  ", editing: true, hasFiles: true, uploading: 0))
+        XCTAssertFalse(ConversationView.canSend(text: "Draft", editing: false, hasFiles: true, uploading: 1))
+        XCTAssertTrue(ConversationView.canSend(text: "", editing: false, hasFiles: true, uploading: 0))
+    }
+
     func testFullDraftRefusesPasteUntilThereIsRoom() {
         let draft = ChatDraftAttachments()
         draft.files = (0..<ChatPhotos.maxPerMessage).map {

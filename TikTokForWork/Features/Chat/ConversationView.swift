@@ -477,16 +477,16 @@ struct ConversationView: View {
     private var composer: some View {
         GlassGroup(spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                if !attachments.files.isEmpty || attachments.uploading > 0 {
+                if editing == nil, !attachments.files.isEmpty || attachments.uploading > 0 {
                     ChatAttachedStrip(store: store, attached: $attachments.files, uploading: attachments.uploading)
                 }
-                if let note = attachments.note {
+                if editing == nil, let note = attachments.note {
                     Text(note).font(.footnote).foregroundStyle(Theme.Colors.textSecondary)
                 }
                 HStack(alignment: .bottom, spacing: 8) {
                     // Photos and videos from the camera roll, uploaded as soon as they are picked:
                     // no more, all told, than one message carries.
-                    let photoRoom = attachments.room
+                    let photoRoom = editing == nil ? attachments.room : 0
                     PhotosPicker(selection: $photoItems, maxSelectionCount: max(photoRoom, 1), matching: .any(of: [.images, .videos])) {
                         Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(photoRoom == 0 ? Theme.Colors.textTertiary : Theme.Colors.textSecondary)
@@ -545,10 +545,19 @@ struct ConversationView: View {
     }
 
     private var canSend: Bool {
-        attachments.uploading == 0 && !savingEdit && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!attachments.files.isEmpty && editing == nil))
+        !savingEdit && Self.canSend(text: draft, editing: editing != nil,
+                                    hasFiles: !attachments.files.isEmpty, uploading: attachments.uploading)
+    }
+
+    static func canSend(text: String, editing: Bool, hasFiles: Bool, uploading: Int) -> Bool {
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if editing { return hasText }
+        return uploading == 0 && (hasText || hasFiles)
     }
 
     private func attach(_ items: [ChatPhotos.Source]) {
+        // A picker or paste callback can arrive after an edit starts.
+        guard editing == nil else { return }
         attachments.add(items, store: store, channel: view)
     }
 
@@ -643,13 +652,8 @@ struct ConversationView: View {
 
     private func submit(decide: Bool = false, at: Date? = nil) async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || (!attachments.files.isEmpty && editing == nil) else { return }
-        if at != nil && !attachments.files.isEmpty {
-            notes.append(String(localized: "A scheduled message cannot carry files yet."))
-            return
-        }
+        guard canSend else { return }
         if let editing {
-            guard !savingEdit else { return }
             savingEdit = true
             editFailed = false
             let saved = await store.edit(editing, to: text)
@@ -661,6 +665,10 @@ struct ConversationView: View {
             // Saved as it stands: done. Words written while it went stay,
             // still an edit, for one more save.
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { endEdit() }
+            return
+        }
+        if at != nil && !attachments.files.isEmpty {
+            notes.append(String(localized: "A scheduled message cannot carry files yet."))
             return
         }
         // A command, not a message.
