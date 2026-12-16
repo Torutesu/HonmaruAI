@@ -21,7 +21,7 @@ struct ChatThreadsView: View {
                 Button {
                     Task { await store.openThread(item.parent); await store.markThreadRead(item) }
                     open = true
-                } label: { row(item) }
+                } label: { row(item).contentShape(Rectangle()) }
                 .buttonStyle(.plain)
             }
         }
