@@ -93,7 +93,7 @@ import { ProfileCard } from './ProfileCard'
 import { isOnline, statusShown, awayShown, nextExpiry, localTime } from '../utils/people'
 import { Sheet, SheetRow, MessageSheet, PeoplePicker, ForwardSheet, longPress } from './Sheet'
 import { PhoneDestinationComposer } from './PhoneDestinationComposer'
-import { useUploads, PendingUploads, MessageFiles } from './Attachments'
+import { clipboardFiles, useUploads, PendingUploads, MessageFiles } from './Attachments'
 import { configureMediaUrls } from '../utils/mediaUrls'
 import { perfSample, serverTotal, configurePerfSamples } from '../utils/perfSamples'
 import { playSound, setOpenView, rememberLevels, rememberLevel, startRing, stopRing } from '../utils/sound'
@@ -1738,8 +1738,15 @@ export const ClassicList: React.FC<Props> = ({
   // The same inside a thread: the reply in it the next one answers, quoted.
   const [threadReplying, setThreadReplying] = useState<{ parentId: string; quote: ReplyQuote } | null>(null)
   // Files going up with the next message: the conversation's, and a thread's.
-  const uploads = useUploads(api, setProblem)
-  const threadUploads = useUploads(api, setProblem)
+  const [thread, setThreadPane] = useState<(ThreadSnapshot & { channel: string; loading?: boolean; failed?: boolean; loadingOlder?: boolean; olderFailed?: boolean }) | null>(null)
+  const draftPrefix = `draft:${api.orgId}:user:${encodeURIComponent(userId)}:`
+  const draftKey = (v: string) => draftPrefix + v
+  const uploads = useUploads(api, setProblem, draftKey(current?.view || ''))
+  const threadUploads = useUploads(api, setProblem, draftKey(`thread:${thread?.parent.id || ''}`))
+  const camera = useRef<HTMLInputElement>(null)
+  const threadCamera = useRef<HTMLInputElement>(null)
+  const hasCamera = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches && 'capture' in document.createElement('input')
+
   const [dropping, setDropping] = useState(false)
   const [threadDropping, setThreadDropping] = useState(false)
   const attachInput = useRef<HTMLInputElement>(null)
@@ -2295,6 +2302,7 @@ export const ClassicList: React.FC<Props> = ({
     if (parentId && thread?.parent.deleted) return
     let body = (parentId ? threadDraft : draft).trim()
     const up = parentId ? threadUploads : uploads
+    if (up.invalid()) { setProblem(t('Remove failed or expired files and attach them again.')); return }
     if (!body && !up.ids.length) return
     if (up.busy) { setProblem(t('Wait for the files to finish uploading.')); return }
     if (harness && resourceBuild?.channel === channel && !parentId) {
@@ -2588,10 +2596,9 @@ export const ClassicList: React.FC<Props> = ({
 
   // ---- Time and gathering: drafts, scheduled sends, Later, clips, notes ----
   // A draft per conversation, kept in this browser, as in any chat client.
-  const draftKey = (v: string) => `draft:${api.orgId}:${v}`
   const [drafts, setDrafts] = useState<Record<string, boolean>>(() => {
     const out: Record<string, boolean> = {}
-    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i) || ''; if (k.startsWith(`draft:${api.orgId}:`) && localStorage.getItem(k)) out[k.slice(`draft:${api.orgId}:`.length)] = true } } catch { /* none kept */ }
+    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i) || ''; if (k.startsWith(draftPrefix) && localStorage.getItem(k)) out[k.slice(draftPrefix.length)] = true } } catch { /* none kept */ }
     return out
   })
   // Where a draft is kept: the conversation's channel, or — for Your AI,
@@ -2611,7 +2618,7 @@ export const ClassicList: React.FC<Props> = ({
     try { kept = draftId ? localStorage.getItem(draftKey(draftId)) || '' : '' } catch {}
     setDraft(kept)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftId])
+  }, [draftId, draftPrefix])
   useEffect(() => {
     const v = draftView.current
     if (!v || v !== draftId) return
@@ -2762,7 +2769,6 @@ export const ClassicList: React.FC<Props> = ({
   // `loading` while its replies are being read (the count the conversation
   // showed stands meanwhile, never a "0 replies"); `failed` when they could
   // not be (#216).
-  const [thread, setThreadPane] = useState<(ThreadSnapshot & { channel: string; loading?: boolean; failed?: boolean; loadingOlder?: boolean; olderFailed?: boolean }) | null>(null)
   // Each thread asked for counts one up, and so does closing the pane: an
   // answer that comes back after a newer ask, or after the pane was closed
   // (another conversation, another workspace), is not drawn and reads nothing.
@@ -3073,8 +3079,10 @@ export const ClassicList: React.FC<Props> = ({
   const threadDraftOf = useRef<string | null>(null)
   const pendingAppDraft = useRef<{id:string;body:string}|null>(null)
   const threadParentId = thread?.parent.id || null
+  const threadOwner = useRef(draftPrefix)
   useLayoutEffect(() => {
-    if (threadDraftOf.current === threadParentId) return
+    if (threadDraftOf.current === threadParentId && threadOwner.current === draftPrefix) return
+    threadOwner.current = draftPrefix
     threadDraftOf.current = threadParentId
     let kept = ''
     let suggestion=threadParentId?readThreadSuggestion(threadParentId):''
@@ -3089,7 +3097,7 @@ export const ClassicList: React.FC<Props> = ({
     setThreadSuggestion(suggestion)
     setThreadAlso(false)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadParentId])
+  }, [threadParentId, draftPrefix])
   useEffect(() => {
     const id = threadDraftOf.current
     if (!id || id !== threadParentId) return
@@ -3656,7 +3664,7 @@ export const ClassicList: React.FC<Props> = ({
   }
   // Leaving a conversation closes what was open on it.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { setEditing(null); setThread(null); setPins(null); setPickerFor(null); setReplyingTo(null); setMsgMenu(null); setReactAt(null); uploads.clear() }, [current?.key])
+  useEffect(() => { setEditing(null); setThread(null); setPins(null); setPickerFor(null); setReplyingTo(null); setMsgMenu(null); setReactAt(null) }, [current?.key])
   // A thread link resolves only within the signed-in workspace. Manual navigation
   // invalidates the request, including when the directory is still loading.
   useEffect(()=>{
@@ -3696,7 +3704,7 @@ export const ClassicList: React.FC<Props> = ({
     return()=>{clearTimeout(timer);if(sourceIntent.current===intent){sourceIntent.current++;pendingSource.current=null;sourceRoute.current=null}}
   },[harness,sourceAppId,sourceAppSection,sourceAppDraft,resourceClient,api.orgId])
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { threadUploads.clear(); setThreadReplying(null) }, [thread?.parent.id])
+  useEffect(() => { setThreadReplying(null) }, [thread?.parent.id])
   useEffect(() => {
     const j = pendingJump.current
     if (!j || !current || current.view !== j.view) return
@@ -4624,6 +4632,7 @@ export const ClassicList: React.FC<Props> = ({
         <form className="slk-edit" onSubmit={(e) => { e.preventDefault(); void saveEdit(channel) }}>
           <textarea
             className="slk-input"
+            onPaste={e => { if (clipboardFiles(e.clipboardData).length) { e.preventDefault(); e.stopPropagation(); setProblem(t('Edits can only change text.')) } }}
             value={editing.text}
             autoFocus
             rows={Math.min(8, editing.text.split('\n').length + 1)}
@@ -5234,7 +5243,7 @@ export const ClassicList: React.FC<Props> = ({
             }}/>
             <textarea
               ref={threadComposer}
-              onPaste={(e) => { const files = [...e.clipboardData.files]; if (files.length) { e.preventDefault(); threadUploads.add(files, thread.channel) } }}
+              onPaste={(e) => { const files = clipboardFiles(e.clipboardData); if (files.length) { e.preventDefault(); threadUploads.add(files, thread.channel) } }}
               className={`slk-input${threadHl.active ? ' has-mentions' : ''}`}
               value={threadDraft}
               rows={1}
@@ -5265,8 +5274,11 @@ export const ClassicList: React.FC<Props> = ({
             <div className="slk-composer-bar">
               {!harness && <button type="button" className="slk-attach-btn" onClick={() => threadAttachInput.current?.click()} aria-label={t('Attach files')} title={t('Attach files')}><Icon name="paperclip" size={17} /></button>}
               <ComposerEmojiButton target={threadComposer} value={threadDraft} set={setThreadDraft} />
+              {hasCamera && <input ref={threadCamera} type="file" hidden accept="image/*" capture="environment" onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) threadUploads.add([file], thread.channel) }} />}
+              {hasCamera && !harness && <button type="button" className="slk-attach-btn" aria-label={t('Camera')} onClick={() => threadCamera.current?.click()}><Icon name="camera" size={17}/></button>}
               <input ref={threadAttachInput} type="file" multiple hidden onChange={(e) => { const files = [...(e.target.files || [])]; e.target.value = ''; if (files.length) threadUploads.add(files, thread.channel) }} />
               {harness ? <HarnessComposerMenu key={`thread-menu:${api.orgId}:${userId}:${thread.parent.id}`} onAttach={()=>threadAttachInput.current?.click()}
+                onCamera={hasCamera ? () => threadCamera.current?.click() : undefined}
                 onMention={()=>{const el=threadComposer.current;const a=el?.selectionStart??threadDraft.length,b=el?.selectionEnd??a;setThreadDraft(threadDraft.slice(0,a)+'@'+threadDraft.slice(b));requestAnimationFrame(()=>{el?.focus();el?.setSelectionRange(a+1,a+1);threadMention.track()})}}
                 onConnections={onOpenScreen?()=>onOpenScreen('tools'):undefined}
                 extraActions={<button type="button" role="menuitemcheckbox" tabIndex={-1} aria-checked={threadAlso} onClick={()=>setThreadAlso(value=>!value)}><Icon name={threadAlso?'check':'message'} size={16}/>{t('Also send to the conversation')}</button>}>
@@ -5834,7 +5846,7 @@ export const ClassicList: React.FC<Props> = ({
             {draftHl.layer}
             <textarea
               ref={composer}
-              onPaste={(e) => { const files = [...e.clipboardData.files]; if (files.length) { e.preventDefault(); uploads.add(files, thread.view!) } }}
+              onPaste={(e) => { const files = clipboardFiles(e.clipboardData); if (files.length) { e.preventDefault(); uploads.add(files, thread.view!) } }}
               className={`slk-input${draftHl.active ? ' has-mentions' : ''}`}
               value={draft}
               rows={1}
@@ -5884,8 +5896,11 @@ export const ClassicList: React.FC<Props> = ({
             <div className="slk-composer-bar">
               {!harness && <button type="button" className="slk-attach-btn" onClick={() => attachInput.current?.click()} aria-label={t('Attach files')} title={t('Attach files')}><Icon name="paperclip" size={17} /></button>}
               <ComposerEmojiButton target={composer} value={draft} set={setDraft} />
+              {hasCamera && <input ref={camera} type="file" hidden accept="image/*" capture="environment" onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) uploads.add([file], thread.view!) }} />}
+              {hasCamera && !harness && <button type="button" className="slk-attach-btn" aria-label={t('Camera')} onClick={() => camera.current?.click()}><Icon name="camera" size={17}/></button>}
               <input ref={attachInput} type="file" multiple hidden data-attach="1" onChange={(e) => { const files = [...(e.target.files || [])]; e.target.value = ''; if (files.length) uploads.add(files, thread.view!) }} />
               {harness ? <HarnessComposerMenu key={`menu:${api.orgId}:${userId}:${thread.view}`} onAttach={() => attachInput.current?.click()}
+                onCamera={hasCamera ? () => camera.current?.click() : undefined}
                 onMention={() => { const el=composer.current; const a=el?.selectionStart ?? draft.length, b=el?.selectionEnd ?? a; setDraft(draft.slice(0,a)+'@'+draft.slice(b)); requestAnimationFrame(()=>{el?.focus();el?.setSelectionRange(a+1,a+1);mention.track()}) }}
                 onConnections={onOpenScreen ? () => onOpenScreen('tools') : undefined}
                 onDecision={() => void send(thread.view!,true)} onSchedule={() => setScheduleOpen(true)}
@@ -6166,7 +6181,7 @@ export const ClassicList: React.FC<Props> = ({
       <main className={`slk-main${dropping ? ' slk-dropping' : ''}`}
         onDragOver={(e) => { if (current?.view && current.kind !== 'app' && !special && e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDropping(true) } }}
         onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false) }}
-        onDrop={(e) => { setDropping(false); if (current?.view && current.kind !== 'app' && e.dataTransfer.files.length) { e.preventDefault(); uploads.add([...e.dataTransfer.files], current.view) } }}>
+        onDrop={(e) => { setDropping(false); if (editing && e.dataTransfer.files.length) { e.preventDefault(); setProblem(t('Edits can only change text.')); return } if (current?.view && current.kind !== 'app' && e.dataTransfer.files.length) { e.preventDefault(); uploads.add([...e.dataTransfer.files], current.view) } }}>
         {activityOpen ? activityView() : laterOpen ? laterView() : threadsOpen ? threadsView() : sentOpen ? sentView() : current ? conversation(current) : (
           <div className="slk-none">{harness ? <div className="hx-chat-empty"><Icon name="message" size={32} /><h2>{t('Start a conversation')}</h2><p>{t('Choose a room or start a new message.')}</p><button onClick={() => setStarting('menu')}>{t('New message')}</button></div> : <p>{t('Pick a conversation.')}</p>}</div>
         )}
@@ -6254,13 +6269,13 @@ export const ClassicList: React.FC<Props> = ({
           onChoose={(destination, draftText) => {
             try {
               const key = destination.threadId
-                ? `draft:${api.orgId}:thread:${destination.threadId}`
-                : `draft:${api.orgId}:${destination.view}`
+                ? threadDraftKey(destination.threadId)
+                : draftKey(destination.view)
               if (draftText.trim()) localStorage.setItem(key, draftText)
             } catch { /* drafts remain local when storage is available */ }
             // Choosing the room already open does not change draftId, so the
             // draft restoration effect will not run in that case.
-            if (draftText.trim()) setDraft(draftText)
+            if (draftText.trim() && !destination.threadId && destination.view === draftId) setDraft(draftText)
             setPhoneDraftComposer(false)
             choose(destination.key)
             if (destination.threadId) {
@@ -6522,7 +6537,7 @@ export const ClassicList: React.FC<Props> = ({
           // Files dropped on the thread are the reply's, not the conversation's.
           onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.stopPropagation(); setThreadDropping(true) } }}
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setThreadDropping(false) }}
-          onDrop={(e) => { setThreadDropping(false); if (e.dataTransfer.files.length) { e.preventDefault(); e.stopPropagation(); if (!thread.parent.deleted) threadUploads.add([...e.dataTransfer.files], thread.channel) } }}>
+          onDrop={(e) => { setThreadDropping(false); if (e.dataTransfer.files.length) { e.preventDefault(); e.stopPropagation(); if (editing) setProblem(t('Edits can only change text.')); else if (!thread.parent.deleted) threadUploads.add([...e.dataTransfer.files], thread.channel) } }}>
           {wide && !harness && !sourceThreadApp && <PaneResizer pane={threadPane} label={t('Resize thread')} title={t('Drag to resize · double-click to reset')} onWidth={keepThreadWidth} onReset={() => keepThreadWidth(null)} />}
           {harness ? <HarnessThreadHeader key={`${api.orgId}:${api.sessionToken}:${thread.parent.id}`} api={api} onSearchSelect={message=>requestAnimationFrame(()=>goToQuotedInThread(thread.parent.id,message.id))} references={{open:side?.kind==='references',onToggle:()=>setSide(previous=>previous?.kind==='references'?null:{kind:'references'})}} pin={{error:threadPins.error,onRetry:()=>void threadPins.refresh(),pinned:threadPins.pins.some(pin=>pin.id===thread.parent.id),disabled:!threadPins.loaded||threadPins.busy||!!thread.parent.deleted,onToggle:()=>void threadPins.toggle(thread.parent.id)}} channel={thread.channel} parent={thread.parent} room={current?.name||'ルーム'} onClose={()=>setThread(null)} onParent={parent=>{setThread(previous=>previous?.parent.id===parent.id?{...previous,parent}:previous);void threadPins.refresh()}}/> : <header className="slk-pane-head">
             <button className="slk-back pane" onClick={() => setThread(null)} aria-label={t('Back')}><Icon name="chevron-left" size={20} /></button>

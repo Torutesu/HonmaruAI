@@ -1567,6 +1567,8 @@ const table: Record<string, string> = {
   '(edited)': '（編集済み）',
   'That did not work. Try again.': 'うまくいきませんでした。もう一度お試しください。',
   'Delete this message? Existing replies will stay visible. No new replies can be added.': 'このメッセージを削除しますか？既存の返信は引き続き表示されます。新しい返信はできません。',
+  'Remove failed or expired files and attach them again.': '失敗または期限切れのファイルを削除して、再度添付してください。',
+  'Edits can only change text.': '編集できるのはテキストのみです。',
   'This thread is closed.': 'このスレッドは閉じられています。',
   'Delete this message? This cannot be undone.': 'このメッセージを削除しますか？元に戻せません。',
   'Pinned messages': 'ピン留めされたメッセージ',

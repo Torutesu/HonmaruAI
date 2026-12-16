@@ -25,6 +25,7 @@ export const MAX_BYTES = 25 * 1024 * 1024
 
 export interface Upload {
   key: string
+  deadline?: number
   name: string
   type: string
   size: number
@@ -132,16 +133,45 @@ export function sizeLabel(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
 }
 
-/// What is going up for one composer.
-export function useUploads(api: { httpBase: string; orgId: string; sessionToken: string }, onProblem: (text: string) => void) {
+export function clipboardFiles(data: DataTransfer): File[] {
+  if (data.files?.length) return Array.from(data.files)
+  return Array.from(data.items || []).flatMap(item => {
+    const file = item.kind === 'file' && item.getAsFile()
+    return file ? [file] : []
+  })
+}
+
+// Keep object URLs in this mounted chat only. An upload finishing after a
+// switch still writes to the draft that started it. The Worker sweeps
+// unclaimed uploads after 24 hours, independently of signed preview URLs.
+const UPLOAD_LIFETIME = 86400000
+export function useUploads(api: { httpBase: string; orgId: string; sessionToken: string }, onProblem: (text: string) => void, scope: string) {
   const t = useT()
-  const [items, setItems] = useState<Upload[]>([])
-  const itemsRef = useRef(items)
-  itemsRef.current = items
-  useEffect(() => () => { for (const i of itemsRef.current) if (i.preview) URL.revokeObjectURL(i.preview) }, [])
+  const drafts = useRef(new Map<string, Upload[]>())
+  const [, refresh] = React.useReducer(n => n + 1, 0)
+  const items = drafts.current.get(scope) || []
+  const setItems = useCallback((change: (items: Upload[]) => Upload[]) => {
+    const next = change(drafts.current.get(scope) || [])
+    if (next.length) drafts.current.set(scope, next)
+    else drafts.current.delete(scope)
+    refresh()
+  }, [scope])
+  useEffect(() => () => {
+    for (const list of drafts.current.values()) for (const i of list) if (i.preview) URL.revokeObjectURL(i.preview)
+    drafts.current.clear()
+  }, [])
+  const deadline = Math.min(...items.map(i => i.deadline ?? Infinity))
+  useEffect(() => {
+    if (!Number.isFinite(deadline)) return
+    const timer = setTimeout(() => {
+      setItems(list => list.map(i => i.deadline && i.deadline <= Date.now()
+        ? { ...i, state: 'failed', file: undefined, deadline: undefined } : i))
+    }, Math.max(0, deadline - Date.now()))
+    return () => clearTimeout(timer)
+  }, [deadline, setItems])
 
   const add = useCallback((files: File[], channel: string) => {
-    const room = MAX_FILES - itemsRef.current.length
+    const room = MAX_FILES - (drafts.current.get(scope)?.length || 0)
     if (files.length > room) onProblem(t('Up to {n} files in one message.', { n: MAX_FILES }))
     for (const f of files.slice(0, Math.max(0, room))) {
       // A photo over the limit may still go once it is redrawn smaller.
@@ -162,27 +192,27 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
           })
           const data = await res.json().catch(() => ({}))
           if (!res.ok) throw new Error(data.message || '')
-          setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'done', file: data.file } : x)))
+          setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'done', file: data.file, deadline: Date.now() + UPLOAD_LIFETIME } : x)))
         } catch (e) {
           setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'failed' } : x)))
           onProblem((e as Error).message || t('{name} did not upload. Try again.', { name: up.name }))
         }
       })()
     }
-  }, [api.httpBase, api.orgId, api.sessionToken, onProblem, t])
+  }, [api.httpBase, api.orgId, api.sessionToken, onProblem, t, scope, setItems])
 
   /// Files already up, back in the box: a message that did not go, being
   /// written again. Nothing to upload — they are named as they are — and,
   /// as for any file added, no more than a message can carry.
   const restore = useCallback((files: FileRef[]) => {
-    const room = MAX_FILES - itemsRef.current.length
+    const room = MAX_FILES - (drafts.current.get(scope)?.length || 0)
     if (files.length > room) onProblem(t('Up to {n} files in one message.', { n: MAX_FILES }))
     const back = files.slice(0, Math.max(0, room)).map((f): Upload => ({
       key: `${Date.now()}-${Math.random().toString(36).slice(2)}`, name: f.name, type: f.type, size: f.size,
-      preview: mediaKind(f.type, f.name) === 'image' ? fileSrc(api.httpBase, f.url) : null, state: 'done', file: f,
+      preview: mediaKind(f.type, f.name) === 'image' ? fileSrc(api.httpBase, f.url) : null, state: 'done', file: f, deadline: Date.now() + UPLOAD_LIFETIME,
     }))
     if (back.length) setItems((prev) => [...prev, ...back])
-  }, [api.httpBase, onProblem, t])
+  }, [api.httpBase, onProblem, t, scope, setItems])
 
   const remove = useCallback((key: string) => {
     setItems((prev) => {
@@ -190,13 +220,14 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
       if (gone?.preview) URL.revokeObjectURL(gone.preview)
       return prev.filter((x) => x.key !== key)
     })
-  }, [])
+  }, [setItems])
   const clear = useCallback(() => {
     setItems((prev) => { for (const i of prev) if (i.preview) URL.revokeObjectURL(i.preview); return [] })
-  }, [])
+  }, [setItems])
   const ids = items.filter((i) => i.state === 'done' && i.file).map((i) => i.file!.id)
   const busy = items.some((i) => i.state === 'up')
-  return { items, add, restore, remove, clear, ids, busy }
+  const invalid = () => items.some(i => i.state === 'failed' || (i.deadline != null && i.deadline <= Date.now()))
+  return { items, add, restore, remove, clear, ids, busy, invalid }
 }
 
 /// What is going up, over the words, each with a way to take it back.

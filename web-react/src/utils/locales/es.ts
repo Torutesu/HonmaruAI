@@ -978,6 +978,8 @@ const table: Record<string, string> = {
   '(edited)': '(editado)',
   'That did not work. Try again.': 'No funcionó. Inténtalo de nuevo.',
   'Delete this message? Existing replies will stay visible. No new replies can be added.': '¿Eliminar este mensaje? Las respuestas seguirán visibles. No se podrán añadir más respuestas.',
+  'Remove failed or expired files and attach them again.': 'Elimina los archivos fallidos o caducados y vuelve a adjuntarlos.',
+  'Edits can only change text.': 'Solo puedes editar el texto.',
   'This thread is closed.': 'Este hilo está cerrado.',
   'Delete this message? This cannot be undone.': '¿Eliminar este mensaje? No se puede deshacer.',
   'Pinned messages': 'Mensajes fijados',
