@@ -21189,6 +21189,34 @@
         }
       }
     },
+    "A file could not be attached. Try again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを添付できませんでした。もう一度お試しください。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine Datei konnte nicht angehängt werden. Versuch es noch einmal."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de joindre un fichier. Réessayez."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo adjuntar un archivo. Inténtalo de nuevo."
+          }
+        }
+      }
+    },
     "The video could not be attached. Try again.": {
       "localizations": {
         "ja": {

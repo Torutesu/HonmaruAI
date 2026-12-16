@@ -16,15 +16,9 @@ struct ChatThreadSheet: View {
     @State private var alsoChannel = false
     @State private var unsent: (text: String, clientId: String)?
     @State private var reactingTo: ChatMessage?
-    /// Photos for the next reply: uploaded as soon as they are picked, as
-    /// in the conversation.
     @State private var photoItems: [PhotosPickerItem] = []
-    @State private var attached: [ChatFile] = []
-    @State private var uploading = 0
-    @State private var mediaSelection = UUID()
-    /// Photos were picked past what one reply carries, and left out.
-    @State private var photoLimitNote = false
-    @FocusState private var focused: Bool
+    @StateObject private var attachments = ChatDraftAttachments()
+    @State private var focused = false
     @AccessibilityFocusState private var referenceButtonFocused: Bool
     /// Whether the newest reply is in view. There, what arrives is scrolled
     /// to; up in the earlier replies, the place is kept and what arrived is
@@ -152,11 +146,11 @@ struct ChatThreadSheet: View {
                     .tint(Theme.Colors.accent).controlSize(.small)
                     .padding(.horizontal, 16)
                     .accessibilityIdentifier("alsoSendToChannel")
-                    if !attached.isEmpty || uploading > 0 {
-                        ChatAttachedStrip(store: store, attached: $attached, uploading: uploading).padding(.horizontal, 12)
+                    if !attachments.files.isEmpty || attachments.uploading > 0 {
+                        ChatAttachedStrip(store: store, attached: $attachments.files, uploading: attachments.uploading).padding(.horizontal, 12)
                     }
-                    if photoLimitNote {
-                        Text("A message can carry at most 10 files.")
+                    if let note = attachments.note {
+                        Text(note)
                             .font(.footnote).foregroundStyle(Theme.Colors.textSecondary)
                             .padding(.horizontal, 16)
                     }
@@ -165,7 +159,7 @@ struct ChatThreadSheet: View {
                         ChatMentionSuggestions(store: store, view: channel, draft: $draft)
                     }
                     HStack(alignment: .bottom, spacing: 8) {
-                        let photoRoom = ChatPhotos.room(attached: attached.count, uploading: uploading)
+                        let photoRoom = attachments.room
                         PhotosPicker(selection: $photoItems, maxSelectionCount: max(photoRoom, 1), matching: .any(of: [.images, .videos])) {
                             Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(photoRoom == 0 ? Theme.Colors.textTertiary : Theme.Colors.textSecondary)
@@ -174,31 +168,18 @@ struct ChatThreadSheet: View {
                         .disabled(photoRoom == 0)
                         .accessibilityLabel("Add photos or videos")
                         .onChange(of: photoItems) { _, items in
-                            guard !items.isEmpty, let channel = store.thread?.parent.channel else { return }
+                            guard !items.isEmpty else { return }
                             photoItems = []
-                            let taken = Array(items.prefix(ChatPhotos.room(attached: attached.count, uploading: uploading)))
-                            photoLimitNote = taken.count < items.count
-                            guard !taken.isEmpty else { return }
-                            // Their places are kept from now, before the first has gone up.
-                            uploading += taken.count
-                            guard let origin = store.mediaScope(channel), let parentId = store.thread?.parent.id else { uploading -= taken.count; return }
-                            let selection = mediaSelection
-                            Task {
-                                let files = await ChatPhotos.upload(taken, origin: origin, store: store)
-                                guard store.isCurrent(origin), mediaSelection == selection, store.thread?.parent.id == parentId else { return }
-                                attached.append(contentsOf: files)
-                                uploading = max(0, uploading - taken.count)
-                            }
+                            attach(items.map(ChatPhotos.Source.picked))
                         }
-                        TextField("Reply… — @AI to ask the AI", text: $draft, axis: .vertical)
-                            .lineLimit(1...5).focused($focused)
-                            .padding(.horizontal, 16).padding(.vertical, 11)
-                            .glassPanel(cornerRadius: 22, interactive: true)
+                        ChatComposerField(text: $draft, focused: $focused,
+                                          placeholder: String(localized: "Reply… — @AI to ask the AI"),
+                                          maxLines: 5, onPasteImages: store.thread == nil ? nil : attach)
                         Button {
                             guard let t = store.thread else { return }
                             let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let files = attached
-                            guard !text.isEmpty || !files.isEmpty, uploading == 0 else { return }
+                            let files = attachments.files
+                            guard !text.isEmpty || !files.isEmpty, attachments.uploading == 0 else { return }
                             let both = alsoChannel
                             let quote = replyQuote
                             let clientId = unsent?.text == text ? unsent!.clientId : ChatService.newClientId()
@@ -206,8 +187,7 @@ struct ChatThreadSheet: View {
                             // until the server has it: one tap is one reply.
                             draft = ""
                             alsoChannel = false
-                            attached = []
-                            photoLimitNote = false
+                            attachments.reset()
                             Task {
                                 let went = await store.send(t.parent.channel, text: text, parentId: t.parent.id, alsoChannel: both, replyTo: quote, files: files, clientId: clientId)
                                 if went || store.isHeld(clientId) {
@@ -217,14 +197,14 @@ struct ChatThreadSheet: View {
                                 else {
                                     unsent = (text, clientId)
                                     if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = text; alsoChannel = both }
-                                    if attached.isEmpty { attached = files }
+                                    if attachments.files.isEmpty { attachments.files = files }
                                 }
                             }
                         } label: {
                             Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
                                 .frame(width: 44, height: 44).glassCircle(tint: Theme.Colors.accent)
                         }
-                        .disabled(uploading > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attached.isEmpty))
+                        .disabled(attachments.uploading > 0 || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.files.isEmpty))
                         .accessibilityLabel("Send")
                     }.padding(.horizontal, 12)
                 }.padding(.vertical, 8)
@@ -233,7 +213,7 @@ struct ChatThreadSheet: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
             // Its message deleted, the thread went with it: nothing left to show.
             .onChange(of: store.thread?.parent.id, initial: true) { old, new in
-                mediaSelection = UUID(); attached = []; uploading = 0
+                attachments.reset()
                 alsoChannel = false
                 atBottom = false
                 unseen = 0
@@ -253,10 +233,15 @@ struct ChatThreadSheet: View {
             }
         }
         // Everyone's photos and the workspace's emoji, however the sheet was opened.
-        .onDisappear { mediaSelection = UUID(); attached = []; uploading = 0; store.closeThread() }
+        .onDisappear { attachments.reset(); store.closeThread() }
         .environment(\.chatAssets, store.assets)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+
+    private func attach(_ items: [ChatPhotos.Source]) {
+        guard let parent = store.thread?.parent else { return }
+        attachments.add(items, store: store, channel: parent.channel, parentId: parent.id)
     }
 
     @ViewBuilder
@@ -1146,7 +1131,43 @@ struct ChatCatchUpView: View {
     }
 }
 
-/// Pictures and videos picked from the camera roll, made JPEGs and mp4s (a
+/// Each composer owns its pending files. Picking and pasting reserve space
+/// in the same draft before any image data is loaded.
+@MainActor
+final class ChatDraftAttachments: ObservableObject {
+    @Published var files: [ChatFile] = []
+    @Published private(set) var uploading = 0
+    @Published private(set) var note: String?
+    private var selection = UUID()
+
+    var room: Int { ChatPhotos.room(attached: files.count, uploading: uploading) }
+
+    func reset() {
+        selection = UUID()
+        files = []
+        uploading = 0
+        note = nil
+    }
+
+    func add(_ items: [ChatPhotos.Source], store: ChatStore, channel: String, parentId: String? = nil) {
+        let taken = Array(items.prefix(room))
+        note = taken.count < items.count ? String(localized: "A message can carry at most 10 files.") : nil
+        guard !taken.isEmpty else { return }
+        let failure = String(localized: "A file could not be attached. Try again.")
+        guard let origin = store.mediaScope(channel) else { note = failure; return }
+        uploading += taken.count
+        Task { [selection] in
+            let uploaded = await ChatPhotos.upload(taken, origin: origin, store: store)
+            guard self.selection == selection else { return }
+            uploading -= taken.count
+            guard store.isCurrent(origin), parentId == nil || store.thread?.parent.id == parentId else { return }
+            files.append(contentsOf: uploaded)
+            if uploaded.count < taken.count { note = failure }
+        }
+    }
+}
+
+/// Pasted pictures and camera roll media, made JPEGs and mp4s (a
 /// HEIC or an HEVC .mov would not show everywhere) and uploaded to the
 /// conversation they are for.
 enum ChatPhotos {
@@ -1216,17 +1237,40 @@ enum ChatPhotos {
         item.supportedContentTypes.contains { $0.conforms(to: .movie) }
     }
 
-    /// Picked photos and videos, each made ready and uploaded at the same
+    enum Source {
+        case picked(PhotosPickerItem)
+        case pasted(NSItemProvider)
+
+        func imageData() async -> Data? {
+            switch self {
+            case .picked(let item):
+                return try? await item.loadTransferable(type: Data.self)
+            case .pasted(let provider):
+                // Some apps only vend concrete formats, even when they advertise an image.
+                for type in provider.registeredContentTypes(conformingTo: .image) {
+                    let data: Data? = await withCheckedContinuation { continuation in
+                        provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
+                            continuation.resume(returning: data)
+                        }
+                    }
+                    if let data { return data }
+                }
+                return nil
+            }
+        }
+    }
+
+    /// Picked or pasted media, each made ready and uploaded at the same
     /// time rather than one after another; the files come back in the order
     /// picked.
     @MainActor
-    static func upload(_ items: [PhotosPickerItem], origin: ChatStore.MediaScope, store: ChatStore) async -> [ChatFile] {
+    static func upload(_ items: [Source], origin: ChatStore.MediaScope, store: ChatStore) async -> [ChatFile] {
         let stamp = Int(Date().timeIntervalSince1970)
         return await withTaskGroup(of: (Int, ChatFile?).self) { group in
             for (i, item) in items.enumerated() {
                 group.addTask { @MainActor in
                     guard store.isCurrent(origin) else { return (i, nil) }
-                    if ChatPhotos.isVideo(item) {
+                    if case .picked(let item) = item, ChatPhotos.isVideo(item) {
                         guard let picked = try? await item.loadTransferable(type: PickedVideo.self) else { return (i, nil) }
                         defer { try? FileManager.default.removeItem(at: picked.url) }
                         guard let video = await ChatPhotos.preparedVideo(picked.url) else {
@@ -1236,7 +1280,7 @@ enum ChatPhotos {
                         let name = "video-\(stamp)-\(i + 1).mp4"
                         return (i, await store.upload(origin, data: video.mp4, type: "video/mp4", name: name, width: video.width, height: video.height))
                     }
-                    guard let data = try? await item.loadTransferable(type: Data.self) else { return (i, nil) }
+                    guard let data = await item.imageData() else { return (i, nil) }
                     let ready = await Task.detached(priority: .userInitiated) { ChatPhotos.prepared(data) }.value
                     guard let photo = ready else { return (i, nil) }
                     let name = "photo-\(stamp)-\(i + 1).jpg"
@@ -1300,7 +1344,7 @@ struct ChatGuestInviteSheet: View {
     }
 }
 
-/// What is attached to the reply about to be sent: each with a way to take
+/// What is attached to the message about to be sent: each with a way to take
 /// it off, and a spinner while more are on their way up.
 struct ChatAttachedStrip: View {
     @ObservedObject var store: ChatStore

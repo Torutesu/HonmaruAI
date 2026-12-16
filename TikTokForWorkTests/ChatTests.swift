@@ -1,5 +1,7 @@
 import XCTest
 import UIKit
+import SwiftUI
+import UniformTypeIdentifiers
 import AVFoundation
 @testable import TikTokForWork
 
@@ -820,5 +822,63 @@ final class ChatThreadReferenceResponseTests: XCTestCase {
         let deletedData = try JSONEncoder().encode(ChatThread(parent: parent, replies: [reply]))
         let deleted = try JSONDecoder().decode(ChatThreadReferenceResponse.self, from: deletedData)
         XCTAssertThrowsError(try deleted.message(channel: parent.channel, parentId: parent.id, messageId: reply.id))
+    }
+}
+
+@MainActor
+final class ChatPasteTests: XCTestCase {
+    func testPasteAttachesImagesInOrderAndLeavesTheSelectionAlone() throws {
+        let board = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: board.name) }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).image { _ in }
+        board.items = [
+            ["public.png": try XCTUnwrap(image.pngData()), "public.utf8-plain-text": "image description"],
+            ["public.utf8-plain-text": "not an image"],
+            ["public.jpeg": try XCTUnwrap(image.jpegData(compressionQuality: 0.8))],
+        ]
+        let input = ChatComposerField.Input()
+        input.imagePasteboard = board
+        input.text = "Keep this draft"
+        let selection = NSRange(location: 5, length: 4)
+        input.selectedRange = selection
+        var attachments: [ChatPhotos.Source] = []
+        input.field = ChatComposerField(text: .constant(input.text), focused: .constant(false),
+                                        placeholder: "Message", maxLines: 6) { attachments += $0 }
+
+        XCTAssertTrue(input.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+        input.paste(nil)
+        XCTAssertEqual(input.text, "Keep this draft")
+        XCTAssertEqual(input.selectedRange, selection)
+        let types = attachments.compactMap { source -> String? in
+            guard case .pasted(let provider) = source else { return nil }
+            return provider.registeredContentTypes(conformingTo: .image).first?.identifier
+        }
+        XCTAssertEqual(types, ["public.png", "public.jpeg"])
+    }
+
+    func testPastedPhotoUsesTheSamePreparationAsAPickedPhoto() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 48, height: 32)).image { _ in }
+        let provider = NSItemProvider(object: image)
+        let data = await ChatPhotos.Source.pasted(provider).imageData()
+        let bytes = try XCTUnwrap(data)
+        let photo = try XCTUnwrap(ChatPhotos.prepared(bytes))
+        XCTAssertEqual(photo.width, image.cgImage?.width)
+        XCTAssertEqual(photo.height, image.cgImage?.height)
+        XCTAssertTrue(photo.jpeg.starts(with: [0xff, 0xd8]))
+    }
+
+    func testFullDraftRefusesPasteUntilThereIsRoom() {
+        let draft = ChatDraftAttachments()
+        draft.files = (0..<ChatPhotos.maxPerMessage).map {
+            ChatFile(id: "file-\($0)", name: "photo.jpg", type: "image/jpeg", size: 64,
+                     width: 16, height: 16, url: "/photo.jpg")
+        }
+        draft.add([.pasted(NSItemProvider())], store: ChatStore(), channel: "b:general")
+        XCTAssertEqual(draft.files.count, ChatPhotos.maxPerMessage)
+        XCTAssertEqual(draft.uploading, 0)
+        XCTAssertEqual(draft.note, String(localized: "A message can carry at most 10 files."))
+        draft.reset()
+        XCTAssertEqual(draft.room, ChatPhotos.maxPerMessage)
+        XCTAssertNil(draft.note)
     }
 }
