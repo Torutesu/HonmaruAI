@@ -32,7 +32,6 @@
 		1A2532D8889B0D727DB6EF21 /* CardCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BFF89D04DFAAFE20441432B /* CardCacheTests.swift */; };
 		1A34DABBC765DB9FF9EDDB89 /* AgentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9435184CE8060003D9B0C6AF /* AgentTests.swift */; };
 		1A477AD70AB40CD5EB3788E3 /* AIDataConsentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C964D283D969331B172678F /* AIDataConsentTests.swift */; };
-		894C8693B3B349E398A2A441 /* NotificationReplyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2CD4DA1F7F74C15B33444AB /* NotificationReplyTests.swift */; };
 		1BED92C8DFF3BD6FDF5EC502 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7EBD5BBFE95D3A28660521C4 /* PrivacyInfo.xcprivacy */; };
 		1C9605FE899A8B2E0BE19F0A /* SourceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 838F4B78CCA3E4A42A832324 /* SourceSheet.swift */; };
 		1E437E344E1BEB3EFC1B461B /* PendingCardDelivery.swift in Sources */ = {isa = PBXBuildFile; fileRef = B18BCA6C0CA59A42C1D51579 /* PendingCardDelivery.swift */; };
@@ -97,6 +96,7 @@
 		85C8837FBAB810E1AADED42D /* DecisionScopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55695A6EFCF1645C1598B523 /* DecisionScopeTests.swift */; };
 		883115BA58A0EC1AA8D5F308 /* CardVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB9800C7B0C8EBD9F798562A /* CardVideoView.swift */; };
 		890DC7776BFB95161547A003 /* DecisionCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F1C39E5BEABD558A524E5BC /* DecisionCard.swift */; };
+		894C8693B3B349E398A2A441 /* NotificationReplyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2CD4DA1F7F74C15B33444AB /* NotificationReplyTests.swift */; };
 		8AEB726901646095EB4C89A2 /* AppReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03CC4474DB10EA727F182053 /* AppReadsTests.swift */; };
 		8E003443A83B4F928D14486E /* AppLanguageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D212E0F18FAB1F269B7E1386 /* AppLanguageTests.swift */; };
 		8F4BC52EA073A545855ED0A7 /* AppLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F32E31C7E0C5B7195586234 /* AppLanguage.swift */; };
