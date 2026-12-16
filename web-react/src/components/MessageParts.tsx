@@ -462,7 +462,7 @@ export const MessageActions: React.FC<MessageMenuActions & {
             {messageMenuEntries(message, { ...actions, t }).map((e, i) => (e.kind === 'sep'
               ? <div key={i} className="slk-menu-sep" />
               : e.kind === 'item' && (
-                <button key={i} type="button" role="menuitem" className={e.danger ? 'danger' : undefined} data-menu={e.data} onClick={(ev) => { setMenu(false); if (e.data === 'delete') actions.onDelete?.(ev.shiftKey); else e.onSelect?.() }}>
+                <button key={i} type="button" role="menuitem" className={e.danger ? 'danger' : undefined} data-menu={e.data} onClick={() => { setMenu(false); e.onSelect?.() }}>
                   {e.label}{e.hint && <kbd>{e.hint}</kbd>}
                 </button>
               )))}

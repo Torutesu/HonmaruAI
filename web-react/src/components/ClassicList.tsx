@@ -59,7 +59,7 @@ import { askingAboutData } from '../utils/authGuard'
 import { draftToClear, withoutDraft } from '../utils/drafts'
 import { getLocale } from '../utils/locale'
 import { datedTime, fullTime } from '../utils/ago'
-import { deleteWarning, messageIdOf, messageKeyAction, othersReplied, previewText, skipsDeleteConfirm } from '../utils/messageKeys'
+import { deleteWarning, messageIdOf, messageKeyAction, previewText } from '../utils/messageKeys'
 import { displayName, properName } from '../utils/names'
 import { Icon } from './Icon'
 import { BrandLogo, isBrand } from './BrandLogo'
@@ -81,7 +81,7 @@ import { RecurringAutomationOffer } from './RecurringAutomationOffer'
 import { MessageActions, CardActions, Reactions, EmojiPicker, EmojiPickerAt, EmojiGlyph, ComposerEmojiButton, FormatBar, bulletOnSpace, continueBlock, renderRich, LinkCards, SlashMenu, SchedulePicker, parseScheduleCommand, TypingLine, ReplyQuoteLine, ThreadReplyLine, ReplyingBar, UnsentNote } from './MessageParts'
 import { heard as heardTyping, said, expire, nextExpiry as nextTypingExpiry, typistsIn, typedIn, stoppedIn, sendTyping } from '../utils/typing'
 import type { Typist, TypingEvent, Outgoing as TypingOut, Place, Signal } from '../utils/typing'
-import { quoteOf, refreshQuotes, withoutThread, displayedQuote, replySources, ReferenceReads, missingReplySource } from '../utils/replies'
+import { quoteOf, refreshQuotes, displayedQuote, replySources, ReferenceReads, missingReplySource } from '../utils/replies'
 import { ChannelJournal, ChannelDetails, JamButton, JamBar } from './ChannelPanes'
 import type { DetailsTab, JournalCite, NotifyLevel } from './ChannelPanes'
 import { JamCall } from '../utils/jam'
@@ -2084,11 +2084,7 @@ export const ClassicList: React.FC<Props> = ({
       setMessages((prev) => {
         const list = prev[m.channel]
         if (!list) return prev
-        // Deleted is gone — its thread with it, replies sent to the
-        // conversation too included — never a "was deleted" line; a reply
-        // quoting it says so instead, and one quoting an edit quotes the
-        // new words.
-        if (m.deleted) return { ...prev, [m.channel]: refreshQuotes(withoutThread(list, m.id), msg) }
+        if (m.deleted && !m.replyCount) return { ...prev, [m.channel]: refreshQuotes(list.filter(x => x.id !== m.id), msg) }
         // Our own, back before the answer to the send, takes the place of
         // the copy on its way rather than showing twice.
         const held = echoOf(list, msg)
@@ -2097,7 +2093,7 @@ export const ClassicList: React.FC<Props> = ({
         return { ...prev, [m.channel]: refreshQuotes(arrive(list, msg), msg) }
       })
       setReplyingTo((prev) => (prev?.quote.id === m.id ? { ...prev, quote: quoteOf(msg) } : prev))
-      setThread((prev) => (prev && prev.parent.id === m.id ? (m.deleted ? null : { ...prev, parent: { ...reconcileMessage(prev.parent, msg), canRenameThread: prev.parent.canRenameThread } }) : prev))
+      setThread((prev) => (prev && prev.parent.id === m.id ? (m.deleted && !m.replyCount ? null : { ...prev, parent: { ...reconcileMessage(prev.parent, msg), canRenameThread: msg.deleted ? false : prev.parent.canRenameThread } }) : prev))
       setActivity((prev) => receiveChannelActivity(prev, msg))
       if (m.kind === 'ai') {
         setThinking((prev) => ({ ...prev, [m.channel]: false }))
@@ -2296,6 +2292,7 @@ export const ClassicList: React.FC<Props> = ({
   const inLine = useRef(new Map<string, Promise<unknown>>())
 
   const send = async (channel: string, decide: boolean, parentId?: string, sendAt?: string) => {
+    if (parentId && thread?.parent.deleted) return
     let body = (parentId ? threadDraft : draft).trim()
     const up = parentId ? threadUploads : uploads
     if (!body && !up.ids.length) return
@@ -3246,7 +3243,7 @@ export const ClassicList: React.FC<Props> = ({
       return { ...prev, [channel]: refreshQuotes(list.map((x) => (x.id === msg.id ? reconcileMessage(x, msg) : x)), msg) }
     })
     setReplyingTo((prev) => (prev?.quote.id === msg.id ? { ...prev, quote: quoteOf(msg) } : prev))
-    setThread((prev) => (prev && prev.parent.id === msg.id ? { ...prev, parent: { ...reconcileMessage(prev.parent, msg), canRenameThread: prev.parent.canRenameThread } } : prev))
+    setThread((prev) => (prev && prev.parent.id === msg.id ? msg.deleted && !msg.replyCount ? null : { ...prev, parent: { ...reconcileMessage(prev.parent, msg), canRenameThread: msg.deleted ? false : prev.parent.canRenameThread } } : prev))
     setPins((prev) => {
       if (!prev) return prev
       const next = reconcileMessage(prev.find(x => x.id === msg.id), msg)
@@ -3325,12 +3322,7 @@ export const ClassicList: React.FC<Props> = ({
   /// The message an edit is open on. Begun on one of yours still on its way,
   /// it stays open on the server's copy that took its place.
   const editingThis = (m: ChannelMessage) => Boolean(editing && (editing.id === m.id || editing.id === drawnAs.current.get(m.id)))
-  /// Delete a message, after asking in the app — not the browser's own box,
-  /// unstyled and in the browser's language. ⇧ skips the question, as in
-  /// Discord; somebody else's words in the thread go only when you say so
-  /// outright, so that one is always asked. `others`: the server found
-  /// replies from others that this page did not know of.
-  const [deleting, setDeleting] = useState<null | { channel: string; m: ChannelMessage; others?: boolean; busy?: boolean; error?: string | null }>(null)
+  const [deleting, setDeleting] = useState<null | { channel: string; m: ChannelMessage; busy?: boolean; error?: string | null }>(null)
   /// The question was answered and the server is deleting: it can no longer
   /// be taken back. A ref, for Esc — the dialog keeps the onClose it opened
   /// with — and for a second click before the button is drawn disabled.
@@ -3340,60 +3332,37 @@ export const ClassicList: React.FC<Props> = ({
   /// before it answers is not a second delete: the server would say "No
   /// such message" of one that went as asked, and focus would be let go.
   const unsending = useRef(new Set<string>())
-  const remove = (channel: string, m: ChannelMessage, skipConfirm = false) => {
+  const remove = (channel: string, m: ChannelMessage) => {
     // Picked by a key before the server answered the send: deleted once it
     // has landed, under the id the server gave it — or, never landed, given up.
     if (isTemp(m)) {
-      void landedId(m.id).then((id) => { if (id) remove(channel, { ...m, id }, skipConfirm); else discard(m) })
+      void landedId(m.id).then((id) => { if (id) remove(channel, { ...m, id }); else discard(m) })
       return
     }
     if (unsending.current.has(m.id)) return
-    if (!skipsDeleteConfirm(skipConfirm, m, myRef)) { setDeleting({ channel, m }); return }
-    // Nobody was asked, so nobody said others' replies may go: the server
-    // is asked without them, and when it finds some the question is asked
-    // after all — with the warning that names them.
-    void unsend(channel, m, false).then((r) => {
-      // (Never over a question already open about another message.)
-      if (r.others) { setDeleting((cur) => cur ?? { channel, m, others: true }); return }
-      if (r.gone) return
-      // Still here: focus stays on it rather than waiting for it to go.
-      dropKeyReturn('delete')
-      if (r.error) setProblem(r.error)
-    })
+    setDeleting({ channel, m })
   }
-  /// Ask the server to delete it. `withThread` lets other people's replies
-  /// go with it, and is only said once the question that names them was
-  /// answered: without it the server refuses (`others`) rather than take
-  /// them. It is the server that knows who replied — replyRefs leaves out
-  /// anyone who has since left, and is behind when a live event was missed.
-  const unsend = async (channel: string, m: ChannelMessage, withThread: boolean): Promise<{ gone: boolean; others?: boolean; error?: string }> => {
+  const unsend = async (channel: string, m: ChannelMessage): Promise<{ gone: boolean; error?: string }> => {
     if (unsending.current.has(m.id)) return { gone: false }
     unsending.current.add(m.id)
     setProblem(null)
     let res: Response | null = null
-    let data: { message?: unknown; code?: string } = {}
+    let data: { message?: unknown; parent?: ChannelMessage } = {}
     try {
-      res = await fetch(`${api.httpBase}/channels/messages`, {
+      res = await fetch(`${api.httpBase}/channels/messages/single`, {
         method: 'DELETE',
         headers: { ...authHeaders, 'content-type': 'application/json' },
-        body: JSON.stringify({ orgId: api.orgId, channel, messageId: m.id, withThread }),
+        body: JSON.stringify({ orgId: api.orgId, channel, messageId: m.id }),
       })
       data = await res.json().catch(() => ({}))
     } catch {
       res = null
     }
     unsending.current.delete(m.id)
-    if (res?.status === 409 && data.code === 'thread_has_replies') return { gone: false, others: true }
     setEditing((cur) => (cur?.id === m.id ? null : cur))
     if (!res?.ok) return { gone: false, error: (typeof data.message === 'string' && data.message) || t('That did not work. Try again.') }
     if (data.message && typeof data.message === 'object') replaceMessage(channel, data.message as ChannelMessage)
-    messageCache.threads.change({ ...m, channel, deleted: true })
-    // Gone here at once, and its thread with it.
-    if (m.alsoChannel) setMessages((prev) => (prev[channel] ? { ...prev, [channel]: prev[channel].filter((x) => x.id !== m.id) } : prev))
-    if (!m.parentId) {
-      setMessages((prev) => (prev[channel] ? { ...prev, [channel]: withoutThread(prev[channel], m.id) } : prev))
-      setThread((prev) => (prev && prev.parent.id === m.id ? null : prev))
-    }
+    if (data.parent) replaceMessage(channel, data.parent)
     return { gone: true }
   }
   const confirmDelete = async () => {
@@ -3401,16 +3370,11 @@ export const ClassicList: React.FC<Props> = ({
     const { channel, m } = deleting
     deleteBusy.current = true
     setDeleting({ ...deleting, busy: true, error: null })
-    // Their replies go only when the question on show named them.
-    const r = await unsend(channel, m, Boolean(deleting.others) || othersReplied(m, myRef))
+    const r = await unsend(channel, m)
     deleteBusy.current = false
-    // Only the question that was answered is closed, or told what went
-    // wrong — it stays open to say so, and to be answered again. Others
-    // replied and it had not said so: nothing went, and now it does.
     setDeleting((cur) => {
       if (cur?.m.id !== m.id) return cur
       if (r.gone) return null
-      if (r.others) return { ...cur, busy: false, others: true, error: t('Others replied in this thread, so nothing was deleted. Delete again to delete their replies too.') }
       return { ...cur, busy: false, error: r.error || t('That did not work. Try again.') }
     })
     // The buttons are live again, and focus left them when they were not:
@@ -4697,11 +4661,11 @@ export const ClassicList: React.FC<Props> = ({
   /// it, a phone's long press and a right-click all offer exactly this.
   const actionsFor = (channel: string, m: ChannelMessage, inThread: boolean): MessageMenuActions => ({
     inThread,
-    onQuote: !inThread ? () => startReply(channel, m) : m.parentId ? () => startThreadReply(m) : undefined,
+    onQuote: !inThread ? () => startReply(channel, m) : m.parentId && !thread?.parent.deleted ? () => startThreadReply(m) : undefined,
     onReply: () => void openThread(channel, m),
     onPin: () => togglePin(channel, m),
     onEdit: m.mine && m.kind === 'message' ? () => setEditing({ id: m.id, text: m.body }) : undefined,
-    onDelete: m.mine && m.kind === 'message' ? (skipConfirm?: boolean) => remove(channel, m, skipConfirm) : undefined,
+    onDelete: m.mine && m.kind === 'message' ? () => remove(channel, m) : undefined,
     onDecide: !m.cardId && m.kind === 'message' && !inThread ? () => void decideMessage(channel, m) : undefined,
     onLater: (at) => void saveLater(channel, m, at),
     onClip: () => toggleClip(channel, m),
@@ -4822,7 +4786,7 @@ export const ClassicList: React.FC<Props> = ({
       requestAnimationFrame(() => row.querySelector<HTMLElement>('.slk-picker .slk-picker-emoji')?.focus())
     } else if (action === 'delete') {
       keyReturn.current = { kind: 'delete', row, near: all[at + 1] || all[at - 1] || null }
-      remove(channel, m, e.shiftKey)
+      remove(channel, m)
     }
   }
   /// A link to one message that opens it for anyone who can read it — the
@@ -5253,6 +5217,7 @@ export const ClassicList: React.FC<Props> = ({
             {harness && <AgentRunStatus api={api} channel={thread.channel} messages={[thread.parent, ...thread.replies]}/>}
           </FollowingLog>
           <TypingLine names={typingHere(thread.channel, thread.parent.id)} />
+          {thread.parent.deleted ? <p className="slk-empty">{t('This thread is closed.')}</p> :
           <form className="slk-composer thread" onKeyDown={e=>{if(harness&&attachmentShortcut(e)){e.preventDefault();threadAttachInput.current?.click()}}} onSubmit={(e) => { e.preventDefault(); void send(thread.channel, false, thread.parent.id) }}>
             {threadReplying?.parentId === thread.parent.id && (
               <ReplyingBar quote={displayQuote(threadReplying.quote, thread.channel)} name={quoteName(threadReplying.quote)} textId="slk-thread-replying-text" onCancel={() => { setThreadReplying(null); threadComposer.current?.focus() }} />
@@ -5321,7 +5286,7 @@ export const ClassicList: React.FC<Props> = ({
                 <Icon name="send" size={16} />
               </button>
             </div>
-          </form>
+          </form>}
     </>
   )
   /// How many people a conversation has: a public channel is everyone.
@@ -6422,12 +6387,11 @@ export const ClassicList: React.FC<Props> = ({
       )}
       {deleting && (() => {
         const { m, busy, error } = deleting
-        const others = Boolean(deleting.others) || othersReplied(m, myRef)
         const face = faceOfMessage(m)
         return (
           <Dialog
             title={t('Delete message')}
-            lede={t(deleteWarning(m, myRef, others))}
+            lede={t(deleteWarning(m))}
             describedBy="cl-delete-preview"
             className="cl-delete-dialog"
             onClose={cancelDelete}
@@ -6558,7 +6522,7 @@ export const ClassicList: React.FC<Props> = ({
           // Files dropped on the thread are the reply's, not the conversation's.
           onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.stopPropagation(); setThreadDropping(true) } }}
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setThreadDropping(false) }}
-          onDrop={(e) => { setThreadDropping(false); if (e.dataTransfer.files.length) { e.preventDefault(); e.stopPropagation(); threadUploads.add([...e.dataTransfer.files], thread.channel) } }}>
+          onDrop={(e) => { setThreadDropping(false); if (e.dataTransfer.files.length) { e.preventDefault(); e.stopPropagation(); if (!thread.parent.deleted) threadUploads.add([...e.dataTransfer.files], thread.channel) } }}>
           {wide && !harness && !sourceThreadApp && <PaneResizer pane={threadPane} label={t('Resize thread')} title={t('Drag to resize · double-click to reset')} onWidth={keepThreadWidth} onReset={() => keepThreadWidth(null)} />}
           {harness ? <HarnessThreadHeader key={`${api.orgId}:${api.sessionToken}:${thread.parent.id}`} api={api} onSearchSelect={message=>requestAnimationFrame(()=>goToQuotedInThread(thread.parent.id,message.id))} references={{open:side?.kind==='references',onToggle:()=>setSide(previous=>previous?.kind==='references'?null:{kind:'references'})}} pin={{error:threadPins.error,onRetry:()=>void threadPins.refresh(),pinned:threadPins.pins.some(pin=>pin.id===thread.parent.id),disabled:!threadPins.loaded||threadPins.busy||!!thread.parent.deleted,onToggle:()=>void threadPins.toggle(thread.parent.id)}} channel={thread.channel} parent={thread.parent} room={current?.name||'ルーム'} onClose={()=>setThread(null)} onParent={parent=>{setThread(previous=>previous?.parent.id===parent.id?{...previous,parent}:previous);void threadPins.refresh()}}/> : <header className="slk-pane-head">
             <button className="slk-back pane" onClick={() => setThread(null)} aria-label={t('Back')}><Icon name="chevron-left" size={20} /></button>

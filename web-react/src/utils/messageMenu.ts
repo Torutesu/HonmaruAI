@@ -21,9 +21,7 @@ export interface MessageMenuActions {
   onReply?: () => void
   onPin?: () => void
   onEdit?: () => void
-  /// `skipConfirm`: ⇧ was held on Delete — delete without asking, as in
-  /// Discord. The caller still asks when others' replies would go too.
-  onDelete?: (skipConfirm?: boolean) => void
+  onDelete?: () => void
   onDecide?: () => void
   /// Save for later; with a time, come back as a card then.
   onLater?: (remindAt: string | null) => void

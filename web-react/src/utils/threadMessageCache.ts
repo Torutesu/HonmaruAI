@@ -13,7 +13,7 @@ const keyOf = (channel: string, parentId: string) => JSON.stringify([channel, pa
 function changed(snapshot: ThreadSnapshot, message: ChannelMessage): ThreadSnapshot | undefined {
   if (!message.parentId) {
     const parent = reconcileMessage(snapshot.parent, message)
-    return parent.deleted ? undefined : { ...snapshot, parent: { ...parent, canRenameThread: snapshot.parent.canRenameThread } }
+    return parent.deleted && !parent.replyCount ? undefined : { ...snapshot, parent: { ...parent, canRenameThread: parent.deleted ? false : snapshot.parent.canRenameThread } }
   }
   const previous = snapshot.replies.find(row => row.id === message.id)
   const current = reconcileMessage(previous, message)
@@ -95,7 +95,7 @@ export class ThreadMessageCache {
           try { response = await fetchThread(cursor) } catch { return lifetime === this.lifetime ? failed() : 'obsolete' }
           if (lifetime !== this.lifetime) return 'obsolete'
           if (generation !== this.generation) break
-          if ([401, 403, 404, 410].includes(response.status) || response.data?.parent?.deleted) { this.entries.delete(key); return 'denied' }
+          if ([401, 403, 404, 410].includes(response.status) || (response.data?.parent?.deleted && !response.data.parent.replyCount)) { this.entries.delete(key); return 'denied' }
           const data = response.data
           if (response.status < 200 || response.status >= 300 || !data?.parent || data.parent.id !== parentId || data.parent.channel !== channel) return failed()
           if (data.replies != null && !Array.isArray(data.replies)) return failed()
