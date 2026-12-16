@@ -19,7 +19,6 @@ struct ChatThreadSheet: View {
     /// "Also send to the conversation": for the next reply only.
     @State private var alsoChannel = false
     @State private var reactingTo: ChatMessage?
-    @State private var photoItems: [PhotosPickerItem] = []
     @State private var focused = false
     @AccessibilityFocusState private var referenceButtonFocused: Bool
     /// Whether the newest reply is in view. There, what arrives is scrolled
@@ -161,18 +160,11 @@ struct ChatThreadSheet: View {
                         ChatMentionSuggestions(store: store, view: channel, draft: Bindable(attachments).text)
                     }
                     HStack(alignment: .bottom, spacing: 8) {
-                        let photoRoom = attachments.room
-                        PhotosPicker(selection: $photoItems, maxSelectionCount: max(photoRoom, 1), matching: .any(of: [.images, .videos])) {
-                            Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(photoRoom == 0 ? Theme.Colors.textTertiary : Theme.Colors.textSecondary)
-                                .frame(width: 44, height: 44).glassCircle()
-                        }
-                        .disabled(photoRoom == 0)
-                        .accessibilityLabel("Add photos or videos")
-                        .onChange(of: photoItems) { _, items in
-                            guard !items.isEmpty else { return }
-                            photoItems = []
-                            attach(items.map(ChatPhotos.Source.picked))
+                        if let parent = store.thread?.parent {
+                            ChatAttachmentMenu(store: store, channel: parent.channel, draft: attachments, enabled: true) {
+                                store.thread?.parent.id == parent.id && attachments === $0
+                            }
+                            .id(ObjectIdentifier(attachments))
                         }
                         ChatComposerField(text: Bindable(attachments).text, focused: $focused,
                                           placeholder: String(localized: "Reply… — @AI to ask the AI"),
@@ -1119,6 +1111,185 @@ struct ChatCatchUpView: View {
     }
 }
 
+/// Each presentation belongs to the draft and session that opened it.
+struct ChatAttachmentMenu: View {
+    let store: ChatStore
+    let channel: String
+    let draft: ChatDraftAttachments
+    let enabled: Bool
+    let isCurrentDraft: (ChatDraftAttachments) -> Bool
+
+    @State private var origin: ChatStore.MediaScope?
+    @State private var selection: UUID?
+    @State private var photos = false
+    @State private var items: [PhotosPickerItem] = []
+    @State private var files = false
+    @State private var camera = false
+    @State private var requesting = false
+
+    private var available: Bool { enabled && draft.room > 0 && !requesting }
+
+    var body: some View {
+        Menu {
+            Button { if begin() { photos = true } } label: {
+                Label("Add photos or videos", systemImage: "photo.on.rectangle")
+            }
+            Button { if begin() { files = true } } label: {
+                Label("Files", systemImage: "folder")
+            }
+            Button { openCamera() } label: {
+                Label("Camera", systemImage: "camera")
+            }
+        } label: {
+            Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(available ? Theme.Colors.textSecondary : Theme.Colors.textTertiary)
+                .frame(width: 44, height: 44).glassCircle()
+        }
+        .disabled(!available)
+        .accessibilityLabel("Add attachment")
+        .photosPicker(isPresented: $photos, selection: $items, maxSelectionCount: max(draft.room, 1),
+                      matching: .any(of: [.images, .videos]))
+        .onChange(of: items) { _, picked in
+            guard !picked.isEmpty else { return }
+            items = []
+            attach(picked.map(ChatPhotos.Source.picked))
+        }
+        .fileImporter(isPresented: $files, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+            guard current else { return }
+            switch result {
+            case .success(let urls): attach(urls.map(ChatPhotos.Source.document))
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled { draft.feedback = Self.failure }
+            }
+        }
+        .fullScreenCover(isPresented: $camera) {
+            ChatCamera { result in
+                camera = false
+                guard current else { return }
+                switch result {
+                case .photo(let image): attach([.captured(image)])
+                case .failed: draft.feedback = Self.failure
+                case .cancelled: break
+                }
+            }.ignoresSafeArea()
+        }
+    }
+
+    private static let failure = String(localized: "A file could not be attached. Try again.")
+
+    private func begin() -> Bool {
+        guard available, isCurrentDraft(draft) else { return false }
+        guard let scope = store.mediaScope(channel) else { draft.feedback = Self.failure; return false }
+        origin = scope
+        selection = draft.selection
+        return true
+    }
+
+    private var current: Bool {
+        guard let origin, origin.channel == channel, store.isCurrent(origin) else { return false }
+        return enabled && selection == draft.selection && isCurrentDraft(draft)
+    }
+
+    private func attach(_ sources: [ChatPhotos.Source]) {
+        guard current else { return }
+        draft.add(sources, store: store, channel: channel)
+    }
+
+    private func openCamera() {
+        guard begin() else { return }
+        guard cameraAvailable else { return }
+        requesting = true
+        Task { @MainActor in
+            defer { requesting = false }
+            let allowed = await AVCaptureDevice.requestAccess(for: .video)
+            guard current, draft.room > 0 else { return }
+            guard allowed else {
+                draft.feedback = String(localized: "Allow camera access in Settings to take a photo.")
+                return
+            }
+            if cameraAvailable { camera = true }
+        }
+    }
+
+    private var cameraAvailable: Bool {
+        guard UIImagePickerController.isSourceTypeAvailable(.camera),
+              UIImagePickerController.availableMediaTypes(for: .camera)?.contains(UTType.image.identifier) == true else {
+            draft.feedback = String(localized: "Camera unavailable on this device.")
+            return false
+        }
+        return true
+    }
+}
+
+private struct ChatCamera: UIViewControllerRepresentable {
+    enum Outcome { case photo(UIImage), cancelled, failed }
+    let finish: (Outcome) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(finish) }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = [UTType.image.identifier]
+        picker.cameraCaptureMode = .photo
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let finish: (Outcome) -> Void
+        init(_ finish: @escaping (Outcome) -> Void) { self.finish = finish }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { finish(.cancelled) }
+
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            guard let image = info[.originalImage] as? UIImage else { finish(.failed); return }
+            finish(.photo(image))
+        }
+    }
+}
+
+struct ChatDocument {
+    enum ReadError: Error { case invalid, tooLarge }
+    let name: String
+    let type: String
+    let data: Data
+
+    static func read(_ url: URL) throws -> ChatDocument {
+        guard url.isFileURL else { throw ReadError.invalid }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        // Coordination lets iCloud and other providers materialize the file before we open it.
+        var error: NSError?
+        var result: Result<ChatDocument, Error> = .failure(ReadError.invalid)
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &error) { local in
+            result = Result {
+                let info = try local.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentTypeKey])
+                guard info.isRegularFile == true else { throw ReadError.invalid }
+                guard (info.fileSize ?? 0) <= ChatPhotos.maxBytes else { throw ReadError.tooLarge }
+                let file = try FileHandle(forReadingFrom: local)
+                defer { try? file.close() }
+                var bytes = Data()
+                while let chunk = try file.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                    guard bytes.count + chunk.count <= ChatPhotos.maxBytes else { throw ReadError.tooLarge }
+                    bytes.append(chunk)
+                }
+                guard !bytes.isEmpty else { throw ReadError.invalid }
+                let mime = info.contentType?.preferredMIMEType
+                    ?? UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+                    ?? "application/octet-stream"
+                return ChatDocument(name: url.lastPathComponent, type: mime, data: bytes)
+            }
+        }
+        if let error { throw error }
+        return try result.get()
+    }
+}
+
 /// One instance per destination in ChatStore. Leaving a composer doesn't
 /// cancel its uploads. Only uploaded references go to disk, never image data.
 @MainActor @Observable
@@ -1144,8 +1315,8 @@ final class ChatDraftAttachments {
     private(set) var retryId: String?
     private(set) var revision = UUID()
     private(set) var uploading = 0
-    private var selection = UUID()
-    private var feedback: String?
+    fileprivate private(set) var selection = UUID()
+    fileprivate var feedback: String?
     private let save: ((Content) -> Void)?
 
     init(content: Content = Content(), save: ((Content) -> Void)? = nil) {
@@ -1239,9 +1410,7 @@ final class ChatDraftAttachments {
     }
 }
 
-/// Pasted pictures and camera roll media, made JPEGs and mp4s (a
-/// HEIC or an HEVC .mov would not show everywhere) and uploaded to the
-/// conversation they are for.
+/// Convert photos and videos for playback across devices. Documents keep their original bytes.
 enum ChatPhotos {
     /// How many files one message carries; the Worker refuses a send with more.
     static let maxPerMessage = 10
@@ -1312,11 +1481,16 @@ enum ChatPhotos {
     enum Source {
         case picked(PhotosPickerItem)
         case pasted(NSItemProvider)
+        case document(URL)
+        case captured(UIImage)
 
         func imageData() async -> Data? {
             switch self {
             case .picked(let item):
                 return try? await item.loadTransferable(type: Data.self)
+            case .document: return nil
+            case .captured(let image):
+                return await Task.detached(priority: .userInitiated) { image.jpegData(compressionQuality: 0.95) }.value
             case .pasted(let provider):
                 // Some apps only vend concrete formats, even when they advertise an image.
                 for type in provider.registeredContentTypes(conformingTo: .image) {
@@ -1342,6 +1516,15 @@ enum ChatPhotos {
             for (i, item) in items.enumerated() {
                 group.addTask { @MainActor in
                     guard store.isCurrent(origin) else { return (i, nil) }
+                    if case .document(let url) = item {
+                        do {
+                            let file = try await Task.detached(priority: .userInitiated) { try ChatDocument.read(url) }.value
+                            return (i, await store.upload(origin, data: file.data, type: file.type, name: file.name))
+                        } catch ChatDocument.ReadError.tooLarge {
+                            if store.isCurrent(origin) { store.error = String(localized: "A file can be at most 25 MB.") }
+                            return (i, nil)
+                        } catch { return (i, nil) }
+                    }
                     if case .picked(let item) = item, ChatPhotos.isVideo(item) {
                         guard let picked = try? await item.loadTransferable(type: PickedVideo.self) else { return (i, nil) }
                         defer { try? FileManager.default.removeItem(at: picked.url) }
@@ -1354,7 +1537,7 @@ enum ChatPhotos {
                     }
                     guard let data = await item.imageData() else { return (i, nil) }
                     let ready = await Task.detached(priority: .userInitiated) { ChatPhotos.prepared(data) }.value
-                    guard let photo = ready else { return (i, nil) }
+                    guard let photo = ready, photo.jpeg.count <= maxBytes else { return (i, nil) }
                     let name = "photo-\(stamp)-\(i + 1).jpg"
                     return (i, await store.upload(origin, data: photo.jpeg, type: "image/jpeg", name: name, width: photo.width, height: photo.height))
                 }

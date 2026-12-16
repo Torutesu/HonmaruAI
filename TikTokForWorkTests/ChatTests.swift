@@ -974,6 +974,38 @@ final class ChatPasteTests: XCTestCase {
         XCTAssertEqual(types, ["public.png", "public.jpeg"])
     }
 
+    func testDocumentAttachmentPreservesPDFAndRejectsInvalidFiles() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("Résumé 1.pdf")
+        let bytes = Data("%PDF-1.7".utf8)
+        try bytes.write(to: url)
+        let document = try ChatDocument.read(url)
+        XCTAssertEqual(document.name, "Résumé 1.pdf")
+        XCTAssertEqual(document.type, "application/pdf")
+        XCTAssertEqual(document.data, bytes)
+        XCTAssertThrowsError(try ChatDocument.read(folder))
+        try Data().write(to: url)
+        XCTAssertThrowsError(try ChatDocument.read(url))
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(ChatPhotos.maxBytes + 1))
+        try handle.close()
+        XCTAssertThrowsError(try ChatDocument.read(url)) {
+            XCTAssertEqual($0 as? ChatDocument.ReadError, .tooLarge)
+        }
+    }
+
+    func testCameraCaptureUsesChatPhotoPreparation() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 48, height: 32)).image { _ in }
+        let data = await ChatPhotos.Source.captured(image).imageData()
+        let bytes = try XCTUnwrap(data)
+        let photo = try XCTUnwrap(ChatPhotos.prepared(bytes))
+        XCTAssertEqual(photo.width, image.cgImage?.width)
+        XCTAssertEqual(photo.height, image.cgImage?.height)
+        XCTAssertTrue(photo.jpeg.starts(with: [0xff, 0xd8]))
+    }
+
     func testPastedPhotoUsesTheSamePreparationAsAPickedPhoto() async throws {
         let image = UIGraphicsImageRenderer(size: CGSize(width: 48, height: 32)).image { _ in }
         let provider = NSItemProvider(object: image)

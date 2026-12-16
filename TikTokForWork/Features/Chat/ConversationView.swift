@@ -1,4 +1,3 @@
-import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -68,7 +67,6 @@ struct ConversationView: View {
     @State private var highlight: String?
     /// Whether the newest message is in view: there, what arrives is followed.
     @State private var atBottom = true
-    @State private var photoItems: [PhotosPickerItem] = []
     @State private var jamOpen = false
     @State private var forwarding: ChatMessage?
     @State private var newSectionName = ""
@@ -483,21 +481,10 @@ struct ConversationView: View {
                     Text(note).font(.footnote).foregroundStyle(Theme.Colors.textSecondary)
                 }
                 HStack(alignment: .bottom, spacing: 8) {
-                    // Photos and videos from the camera roll, uploaded as soon as they are picked:
-                    // no more, all told, than one message carries.
-                    let photoRoom = editing == nil ? attachments.room : 0
-                    PhotosPicker(selection: $photoItems, maxSelectionCount: max(photoRoom, 1), matching: .any(of: [.images, .videos])) {
-                        Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(photoRoom == 0 ? Theme.Colors.textTertiary : Theme.Colors.textSecondary)
-                            .frame(width: 44, height: 44).glassCircle()
+                    ChatAttachmentMenu(store: store, channel: view, draft: attachments, enabled: editing == nil) {
+                        editing == nil && attachments === $0
                     }
-                    .disabled(photoRoom == 0)
-                    .accessibilityLabel("Add photos or videos")
-                    .onChange(of: photoItems) { _, items in
-                        guard !items.isEmpty else { return }
-                        photoItems = []
-                        attach(items.map(ChatPhotos.Source.picked))
-                    }
+                    .id(ObjectIdentifier(attachments))
                     // Quote, list, numbered list, bold and the rest, as on the web.
                     Menu {
                         Button { draft = ChatFormat.toggleLine(draft, mark: "> ") } label: { Label("Quote", systemImage: "text.quote") }
