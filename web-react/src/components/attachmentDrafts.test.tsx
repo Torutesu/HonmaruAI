@@ -33,3 +33,31 @@ it('routes late uploads back to their draft and blocks expired attachments', asy
   expect(up.items[0].state).toBe('failed')
   act(() => ui.unmount())
 })
+
+it('restores uploaded files across reloads without retaining URLs or credentials', () => {
+  const kept = new Map<string, string>()
+  vi.stubGlobal('localStorage', { getItem: (k: string) => k === 'sessionToken' ? 'session-secret' : kept.get(k) || null,
+    setItem: (k: string, v: string) => kept.set(k, v), removeItem: (k: string) => kept.delete(k) })
+  let up!: ReturnType<typeof useUploads>
+  function Box({ id }: { id: string }) {
+    up = useUploads({ httpBase: 'https://api.test', orgId: 'org', sessionToken: 'session-secret' }, vi.fn(), id)
+    return null
+  }
+  let ui!: ReturnType<typeof create>
+  const open = (id: string) => act(() => { ui = create(<Box id={id}/>) })
+  open('alice:thread')
+  const id = 'f_' + '1'.repeat(24)
+  act(() => up.restore([{ id, name: 'photo.png', type: 'image/png', size: 3, url: '/files/photo?s=secret' }]))
+  act(() => ui.unmount())
+  expect(JSON.stringify([...kept])).not.toContain('secret')
+  open('bob:thread')
+  expect(up.ids).toEqual([])
+  act(() => ui.update(<Box id="alice:thread"/>))
+  expect(up.ids).toEqual([id])
+  expect(up.items[0].name).toBe('photo.png')
+  act(() => up.clear())
+  act(() => ui.unmount())
+  open('alice:thread')
+  expect(up.ids).toEqual([])
+  act(() => ui.unmount())
+})

@@ -9,7 +9,7 @@ import './Attachments.css'
 import { composing } from '../utils/keys'
 import {documentKind} from '../utils/documentPreview'
 const DocumentPreview=lazy(()=>import('./DocumentPreview'))
-import { fileSrc, useFileUrls } from '../utils/mediaUrls'
+import { addressOf, fileSrc, useFileUrls } from '../utils/mediaUrls'
 import { watchAttachmentVideo, toggleVideoFullscreen } from '../utils/attachmentVideo'
 
 // Files and pictures: going up from the composer, and shown in a message.
@@ -145,17 +145,64 @@ export function clipboardFiles(data: DataTransfer): File[] {
 // switch still writes to the draft that started it. The Worker sweeps
 // unclaimed uploads after 24 hours, independently of signed preview URLs.
 const UPLOAD_LIFETIME = 86400000
+// Use the same sign-out cleanup as draft text. Keep references, never
+// the session token, local image bytes, object URLs or signed download addresses. An interrupted
+// upload remains visible as failed so a caption cannot go out by itself.
+function rememberUploads(base: string, token: string, scope: string, items: Upload[]) {
+  const key = 'draft:files:' + JSON.stringify([base, scope])
+  try {
+    if (!token || localStorage.getItem('sessionToken') !== token) return
+    if (!items.length) { localStorage.removeItem(key); return }
+    localStorage.setItem(key, JSON.stringify(items.map(i => ({
+      name: i.name, type: i.type, size: i.size, key: i.key,
+      id: i.state === 'done' ? i.file?.id : undefined, deadline: i.deadline,
+    }))))
+  } catch { /* Storage disabled or full. Navigation still works. */ }
+}
+
+function recalledUploads(base: string, scope: string): Upload[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem('draft:files:' + JSON.stringify([base, scope])) || '[]')
+    if (!Array.isArray(saved) || saved.length > MAX_FILES) return []
+    return saved.map(({ key, name, type, size, id, deadline }): Upload => {
+      if (typeof key !== 'string' || typeof name !== 'string' || typeof type !== 'string' || !Number.isFinite(size)) throw Error()
+      const item = { key, name, type, size, preview: null }
+      if (typeof id !== 'string' || !/^f_[0-9a-f]{24}$/.test(id) || !Number.isFinite(deadline)
+          || deadline <= Date.now() || deadline > Date.now() + UPLOAD_LIFETIME) return { ...item, state: 'failed' }
+      return { ...item, state: 'done', deadline, file: { id, name, type, size, url: '', expiresAt: 1 } }
+    })
+  } catch { return [] }
+}
+
 export function useUploads(api: { httpBase: string; orgId: string; sessionToken: string }, onProblem: (text: string) => void, scope: string) {
   const t = useT()
   const drafts = useRef(new Map<string, Upload[]>())
   const [, refresh] = React.useReducer(n => n + 1, 0)
+  const { httpBase: base, sessionToken: token } = api
+  React.useLayoutEffect(() => {
+    if (drafts.current.has(scope)) return
+    const kept = recalledUploads(base, scope)
+    if (kept.length) { drafts.current.set(scope, kept); refresh() }
+  }, [base, scope])
   const items = drafts.current.get(scope) || []
+  const restored = items.flatMap(i => i.file && !i.file.url ? [i.file] : [])
+  useFileUrls(base, restored)
+  const shown = restored.length ? items.map(i => {
+    if (!i.file || i.file.url) return i
+    const address = addressOf(i.file)
+    if (!address.url) return i
+    return { ...i, file: { ...i.file, ...address }, preview: mediaKind(i.type, i.name) === 'image' ? fileSrc(base, address.url) : null }
+  }) : items
   const setItems = useCallback((change: (items: Upload[]) => Upload[]) => {
-    const next = change(drafts.current.get(scope) || [])
+    const previous = drafts.current.get(scope) || []
+    const next = change(previous)
+    // A late network callback after unmount or removal no longer owns a draft.
+    if (!previous.length && !next.length) return
+    rememberUploads(base, token, scope, next)
     if (next.length) drafts.current.set(scope, next)
     else drafts.current.delete(scope)
     refresh()
-  }, [scope])
+  }, [base, token, scope])
   useEffect(() => () => {
     for (const list of drafts.current.values()) for (const i of list) if (i.preview) URL.revokeObjectURL(i.preview)
     drafts.current.clear()
@@ -224,12 +271,13 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
   const clear = useCallback((key = scope) => {
     for (const i of drafts.current.get(key) || []) if (i.preview) URL.revokeObjectURL(i.preview)
     drafts.current.delete(key)
+    rememberUploads(base, token, key, [])
     refresh()
-  }, [scope])
+  }, [base, token, scope])
   const ids = items.filter((i) => i.state === 'done' && i.file).map((i) => i.file!.id)
   const busy = items.some((i) => i.state === 'up')
   const invalid = () => items.some(i => i.state === 'failed' || (i.deadline != null && i.deadline <= Date.now()))
-  return { items, add, restore, remove, clear, ids, busy, invalid }
+  return { items: shown, add, restore, remove, clear, ids, busy, invalid }
 }
 
 /// What is going up, over the words, each with a way to take it back.
