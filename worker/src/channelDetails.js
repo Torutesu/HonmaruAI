@@ -1,3 +1,4 @@
+import { filesFor, toFile } from "./files.js";
 import { describeSchedule } from "./schedule.js";
 import { serverText } from "./serverCopy.js";
 
@@ -8,7 +9,7 @@ import { serverText } from "./serverCopy.js";
 export const MAX_DESCRIPTION = 500;
 
 // Links, as a person pastes them: up to the first space or closing bracket.
-const LINK = /https?:\/\/[^\s<>"'）」)\]]+/g;
+const LINK = /https?:\/\/[^\s<>"'）」)\]]+/gi;
 
 /// What a business channel is, from its row; a direct conversation has none.
 export async function channelRow(db, orgId, key) {
@@ -44,7 +45,13 @@ export function linksIn(rows, members) {
       if (seen.has(clean)) continue;
       seen.add(clean);
       let host = "";
-      try { host = new URL(clean).host.replace(/^www\./, ""); } catch { continue; }
+      try {
+        const parsed = new URL(clean);
+        // Signed download addresses belong in the renewable preview only.
+        if (parsed.username || parsed.password ||
+            (parsed.searchParams.has("s") && (parsed.searchParams.has("e") || parsed.searchParams.has("w")))) continue;
+        host = parsed.host.replace(/^www\./, "");
+      } catch { continue; }
       const author = row.kind === "ai" ? null : members.find((m) => m.login === row.author_login);
       out.push({
         url: clean,
@@ -58,6 +65,40 @@ export function linksIn(rows, members) {
   return out;
 }
 
+// Partially deleted threads must not expose surviving replies.
+const LIVE = `m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS (
+  SELECT 1 FROM channel_messages root WHERE root.org_id=m.org_id AND root.channel=m.channel
+    AND root.id=m.parent_id AND root.parent_id IS NULL AND root.deleted_at IS NULL))`;
+
+/// Page by source message so a photo, document and link stay together.
+/// A page can be empty after URL validation. Its cursor still advances.
+export async function sharedItems(db, orgId, key, members, { limit, before }) {
+  const { results } = await db.prepare(`
+    SELECT m.rowid AS position, m.id, m.parent_id, m.created_at, m.author_login, m.kind, m.body
+    FROM channel_messages m
+    WHERE m.org_id=?1 AND m.channel=?2 AND ${LIVE}
+      AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%' OR EXISTS (
+        SELECT 1 FROM message_files f WHERE f.org_id=m.org_id AND f.channel=m.channel AND f.message_id=m.id))
+      ${before ? "AND (m.created_at, m.rowid) < (?4, ?5)" : ""}
+    ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3
+  `).bind(orgId, key, limit + 1, ...(before || [])).all();
+  const rows = results.slice(0, limit);
+  const files = await filesFor(db, orgId, rows.map(row => row.id));
+  const items = await Promise.all(rows.map(async row => {
+    const own = (files.get(row.id) || []).filter(file => file.channel === key);
+    return {
+      id: row.id, parentId: row.parent_id, at: row.created_at,
+      authorName: row.kind === "ai" ? null : members.find(m => m.login === row.author_login)?.name ?? null,
+      files: await Promise.all(own.map(file => toFile(db, file))),
+      links: linksIn([row], members).map(link => link.url),
+    };
+  }));
+  const last = rows.at(-1);
+  const nextCursor = results.length > limit
+    ? btoa(JSON.stringify([last.created_at, last.position])).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : null;
+  return { items: items.filter(item => item.files.length || item.links.length), nextCursor };
+}
+
 /// Everything the details panel shows. `resolved` is the channel as
 /// resolveChannel returned it; `viewer` the person looking.
 export async function channelDetails(db, orgId, { resolved, viewer, members, locale = "en" }) {
@@ -65,8 +106,8 @@ export async function channelDetails(db, orgId, { resolved, viewer, members, loc
   const [row, linkRows, routineRows, agentRows, firstRow] = await Promise.all([
     channelRow(db, orgId, key),
     db.prepare(
-      `SELECT id, author_login, kind, body, created_at FROM channel_messages
-        WHERE org_id = ?1 AND channel = ?2 AND deleted_at IS NULL AND body LIKE '%http%'
+      `SELECT id, author_login, kind, body, created_at FROM channel_messages m
+        WHERE m.org_id = ?1 AND m.channel = ?2 AND ${LIVE} AND body LIKE '%http%'
         ORDER BY created_at DESC LIMIT 200`
     ).bind(orgId, key).all(),
     db.prepare(

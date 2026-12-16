@@ -204,3 +204,118 @@ private struct AttachmentQuickLook: UIViewControllerRepresentable {
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { url as NSURL }
     }
 }
+
+/// One row per source. Keep gallery pages separate from the conversation's
+/// read position and its cache of top-level messages.
+struct ChatSharedItems: View {
+    struct Item: Decodable, Identifiable {
+        let id: String
+        let parentId: String?
+        let authorName: String?
+        let at: String
+        let files: [ChatFile]
+        let links: [String]
+    }
+
+    private struct Page: Decodable {
+        let items: [Item]
+        let nextCursor: String?
+    }
+
+    let channel: String
+    let orgId: String
+    let base: URL
+    let onSource: (Item) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [Item] = []
+    @State private var cursor: String?
+    @State private var loading = true
+    @State private var failed = false
+    @State private var request = 0
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(verbatim: item.authorName ?? String(localized: "Your AI"))
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if let date = ChatDates.parse(item.at) {
+                                Text(date, style: .date).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        ChatAttachments(files: item.files)
+                        ForEach(item.links, id: \.self) { link in
+                            if let url = URL(string: link), ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
+                                Link(destination: url) {
+                                    Label { Text(verbatim: link).lineLimit(2) } icon: { Image(systemName: "link") }
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        Button("Go to the message") { onSource(item); dismiss() }
+                            .font(.footnote).buttonStyle(.borderless)
+                    }
+                    .padding(.vertical, 6)
+                }
+                if loading {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if failed {
+                    Text("Could not load shared items.")
+                    Button("Try again") { reload() }
+                } else if cursor != nil {
+                    Button("Load more") { reload() }
+                }
+            }
+            .overlay {
+                if items.isEmpty && !loading && !failed && cursor == nil {
+                    ContentUnavailableView("Nothing shared yet", systemImage: "photo.on.rectangle")
+                }
+            }
+            .navigationTitle("Photos, files and links")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+            .task(id: request) { await load() }
+            .onReceive(NotificationCenter.default.publisher(for: .chatMembersChanged)) { _ in restart() }
+            .onReceive(NotificationCenter.default.publisher(for: .chatMessageEvent)) { note in
+                struct Envelope: Decodable { let message: ChatMessage }
+                guard let data = note.object as? Data,
+                      let message = try? JSONDecoder().decode(Envelope.self, from: data).message,
+                      message.channel == channel, message.isDeleted || message.editedAt != nil,
+                      loading || items.contains(where: { $0.id == message.id || $0.parentId == message.id }) else { return }
+                restart()
+            }
+        }
+    }
+
+    private func restart() {
+        items = []
+        cursor = nil
+        reload()
+    }
+
+    private func reload() {
+        loading = true
+        request += 1
+    }
+
+    private func load() async {
+        var query = ["orgId": orgId, "channel": channel, "shared": "1", "limit": "24"]
+        query["before"] = cursor
+        do {
+            let page = try await ChatService.call("GET", "/channels/details", base: base, query: query, as: Page.self)
+            guard !Task.isCancelled else { return }
+            items += page.items
+            cursor = page.nextCursor
+            failed = false
+        } catch {
+            guard !Task.isCancelled else { return }
+            items = []
+            cursor = nil
+            failed = true
+        }
+        loading = false
+    }
+}

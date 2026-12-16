@@ -6349,6 +6349,7 @@ export const ClassicList: React.FC<Props> = ({
               <SheetRow icon="file" label={t('Canvas')} onClick={close(() => openSide({ kind: 'canvas' }))} data="canvas" />
               <SheetRow icon="book" label={t('Context')} onClick={close(() => openSide({ kind: 'journal' }))} data="context" />
               {th.kind === 'channel' && th.slug && onOpenRecord && <SheetRow icon="record" label={t('Record (Markdown)')} onClick={close(() => onOpenRecord())} data="record" />}
+              <SheetRow icon="paperclip" label={t('Photos, files and links')} onClick={close(() => openSide({ kind: 'details', tab: 'attachments' }))} data="attachments" />
               <SheetRow icon="pin" label={t('Pinned messages')} onClick={close(() => void loadPins(th.view!))} data="pins" />
               {th.kind === 'channel' && <SheetRow icon="repeat" label={t('Automations')} hint={String(automationCount[th.view!] ?? 0)} onClick={close(() => openSide({ kind: 'details', tab: 'automations' }))} data="automations" />}
               {th.kind === 'channel' && th.slug && <SheetRow icon="settings" label={t('Channel settings')} onClick={close(() => { forgetWanted(); setSettings(true); setRenaming(null) })} data="settings" />}
@@ -6609,7 +6610,11 @@ export const ClassicList: React.FC<Props> = ({
               onInvite={(managed) => ((current.private || managed) ? setAddingTo(current.view!) : inviteGuest(current))}
               onProfile={(ref) => void openProfile(ref)}
               onlineRefs={onlineRefs}
-              onJump={(id) => void goToCite(current.view!, { id, parentId: null, at: '' })}
+              onJump={(id, parentId) => {
+                setSide(null)
+                pendingJump.current = { view: current.view!, id, parentId: parentId ?? id }
+                setTick(n => n + 1)
+              }}
               onCounts={(n) => setAutomationCount((prev) => ({ ...prev, [current.view!]: n.automations }))}
               onClose={() => setSide(null)}
             />
