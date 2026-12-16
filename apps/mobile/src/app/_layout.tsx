@@ -39,6 +39,7 @@ function Screens() {
       <Stack.Protected guard={Boolean(token)}>
         <Stack.Screen name="workspace" options={{ title: 'Workspace' }} />
         <Stack.Screen name="index" options={{ title: 'Channels' }} />
+        <Stack.Screen name="share" options={{ title: 'Share to Honmaru' }} />
         <Stack.Screen name="c/[channel]" options={{ title: '' }} />
       </Stack.Protected>
       <Stack.Protected guard={!token}>

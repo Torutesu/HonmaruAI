@@ -8,6 +8,7 @@ import { linkPath, parseAppLink } from '@honmaru/core'
 
 export function redirectSystemPath({ path }: { path: string; initial: boolean }): string {
   try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) && new URL(path).hostname === 'expo-sharing') return '/share'
     const link = parseAppLink(path)
     return link ? linkPath(link) : path
   } catch {

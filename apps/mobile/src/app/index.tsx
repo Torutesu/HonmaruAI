@@ -1,4 +1,4 @@
-// The workspace's channels, with unread counts from its Durable Object.
+import type { Directory } from '../lib/chat'
 
 import { Link, useFocusEffect } from 'expo-router'
 import { useCallback, useRef, useState } from 'react'
@@ -11,7 +11,8 @@ export default function Channels() {
   const { api, orgId, signOut } = useSession()
   const requestId = useRef(0)
   const [channels, setChannels] = useState<Business[]>([])
-  const [unread, setUnread] = useState<Record<string, number>>({})
+  const [unread, setUnread] = useState<Record<string, boolean>>({})
+  const [previous, setPrevious] = useState<Record<string, number>>({})
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -29,15 +30,23 @@ export default function Channels() {
   const load = useCallback(async () => {
     if (!orgId) return
     const request = ++requestId.current
-    setChannels([]); setUnread({})
+    setChannels([]); setUnread({}); setPrevious({})
     setLoading(true); setError(null)
     try {
       const { businesses } = await api.businesses(orgId)
       if (request !== requestId.current) return
       setChannels(businesses)
-      const counts = await api.unread(orgId, businesses.map((b) => `b:${b.slug}`)).catch(() => ({ channels: [] }))
+      // Only an opted-in workspace can have history in the earlier store.
+      void api.unread(orgId, businesses.map(b => 'b:' + b.slug)).then(counts => {
+        if (request !== requestId.current) return
+        // A room without messages may still have a draft on this phone.
+        const previousCounts = Object.fromEntries(businesses.map(b => ['b:' + b.slug, 0]))
+        for (const c of counts.channels) previousCounts[c.channel] = c.unread
+        setPrevious(previousCounts)
+      }).catch(() => {})
+      const directory = await api.request<Directory>('/channels', { query: { orgId } })
       if (request !== requestId.current) return
-      setUnread(Object.fromEntries(counts.channels.map((c) => [c.channel, c.unread])))
+      setUnread(Object.fromEntries(directory.activity.map(c => [c.channel, c.lastBy !== 'me' && c.lastAt > (directory.reads[c.channel] || '')])))
     } catch (err) {
       if (request !== requestId.current) return
       setError(err instanceof Error ? err.message : String(err))
@@ -65,12 +74,19 @@ export default function Channels() {
         const key = `b:${item.slug}`
         const n = unread[key] || 0
         return (
-          <Link href={{ pathname: '/c/[channel]', params: { channel: key, name: item.name } }} asChild>
-            <Pressable style={styles.row}>
-              <Text style={[styles.name, n ? styles.unread : null]}>{item.private ? '🔒 ' : '# '}{item.name}</Text>
-              {n ? <View style={styles.badge}><Text style={styles.badgeText}>{n > 99 ? '99+' : n}</Text></View> : null}
-            </Pressable>
-          </Link>
+          <View>
+            <Link href={{ pathname: '/c/[channel]', params: { channel: key, name: item.name, org: orgId || undefined } }} asChild>
+              <Pressable style={styles.row}>
+                <Text style={[styles.name, n ? styles.unread : null]}>{item.private ? '🔒 ' : '# '}{item.name}</Text>
+                {n ? <View style={styles.badge}><Text style={styles.badgeText}>•</Text></View> : null}
+              </Pressable>
+            </Link>
+            {previous[key] !== undefined && <Link href={{ pathname: '/c/[channel]', params: { channel: key, name: item.name, org: orgId || undefined, earlier: '1' } }} asChild>
+              <Pressable style={styles.previous}>
+                <Text style={styles.link}>Earlier workspace chat{previous[key] ? ' · ' + previous[key] + ' unread' : ''}</Text>
+              </Pressable>
+            </Link>}
+          </View>
         )
       }}
     />
@@ -78,6 +94,7 @@ export default function Channels() {
 }
 
 const styles = StyleSheet.create({
+  previous: { alignSelf: 'flex-start', paddingHorizontal: 16, paddingBottom: 12 },
   row: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 14 },
   name: { flex: 1, fontSize: 17 },
   unread: { fontWeight: '700' },

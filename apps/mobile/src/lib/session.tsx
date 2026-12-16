@@ -95,6 +95,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         // The server no longer knows this session: signed out.
         client.setToken(null)
         setToken(null); setMe(null); setOrgId(null)
+        await clearDrafts()
         await SecureStore.deleteItemAsync(TOKEN_KEY)
         return
       }
