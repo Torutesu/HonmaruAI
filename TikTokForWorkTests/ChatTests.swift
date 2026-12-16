@@ -184,6 +184,27 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(ChatStore.messageIds(["m:abc", "r:abc:1x", "m:def", "local-1"]), ["abc", "def"])
     }
 
+    @MainActor
+    func testDeletedStarterKeepsOpenThreadUntilLastReplyGoes() {
+        let store = ChatStore()
+        var root = ChatMessage(id: "root", channel: "b:cafe", kind: "message", body: "secret", mine: true, createdAt: "1")
+        var reply = ChatMessage(id: "reply", channel: root.channel, kind: "message", body: "answer", mine: false, createdAt: "2")
+        reply.parentId = root.id
+        store.thread = ChatThread(parent: root, replies: [reply])
+        let stale = root
+        root.body = ""
+        root.deleted = true
+        root.replyCount = 1
+        store.upsert(root)
+        store.upsert(stale)
+        XCTAssertEqual(store.thread?.parent.isDeleted, true)
+        XCTAssertEqual(store.thread?.parent.body, "")
+        XCTAssertEqual(store.thread?.replies.map(\.body), ["answer"])
+        root.replyCount = 0
+        store.upsert(root)
+        XCTAssertNil(store.thread)
+    }
+
     /// A deleted thread's replies sent to the conversation too leave it with
     /// the thread; another thread's stay.
     func testADeletedThreadTakesItsRepliesFromTheConversation() throws {
@@ -713,6 +734,36 @@ final class ChatStoreFailureTests: XCTestCase {
     private func mine(_ id: String, _ body: String) throws -> ChatMessage {
         let json = #"{"id":"\#(id)","channel":"b:general","kind":"message","body":"\#(body)","mine":true,"createdAt":"2026-10-01T09:00:00.000Z"}"#
         return try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
+    }
+
+    func testDeletedStarterStaysRedactedWhenReopenedOffline() async throws {
+        let (store, app) = offline()
+        let root = try mine("root", "secret")
+        await store.open(root.channel)
+        var reply = try mine("reply", "answer")
+        reply.parentId = root.id
+        reply.alsoChannel = true
+        reply.threadParent = ChatQuote(of: root)
+        store.upsert(root)
+        store.upsert(reply)
+        store.thread = ChatThread(parent: root, replies: [reply])
+        store.closeThread()
+        var deleted = root
+        deleted.body = ""
+        deleted.deleted = true
+        deleted.replyCount = 1
+        store.upsert(deleted)
+        XCTAssertEqual(store.messages[root.channel]?.map(\.body), ["", "answer"])
+        XCTAssertEqual(store.messages[root.channel]?.last?.threadParent?.deleted, true)
+        await store.openThread(root)
+        XCTAssertEqual(store.thread?.parent.body, "")
+        XCTAssertEqual(store.thread?.replies.map(\.body), ["answer"])
+        deleted.replyCount = 0
+        store.upsert(deleted)
+        await store.openThread(root)
+        XCTAssertNil(store.thread)
+        XCTAssertEqual(store.messages[root.channel]?.count, 0)
+        XCTAssertEqual(app.currentUser?.teamID, "org-offline")
     }
 
     func testAnEditTheServerDidNotTakeIsNotReportedSaved() async throws {

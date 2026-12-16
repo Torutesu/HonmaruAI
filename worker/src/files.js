@@ -118,11 +118,11 @@ function sameText(a, b) {
   return diff === 0;
 }
 
-// A reply cannot outlive its root, including an interrupted thread deletion.
+// A reply survives only an explicit single-message deletion of its starter.
 const LIVE_FILE_SOURCE = `EXISTS (SELECT 1 FROM channel_messages source
   WHERE source.org_id = f.org_id AND source.channel = f.channel AND source.id = f.message_id AND source.deleted_at IS NULL
     AND (source.parent_id IS NULL OR EXISTS (SELECT 1 FROM channel_messages root
-      WHERE root.org_id = source.org_id AND root.channel = source.channel AND root.id = source.parent_id AND root.deleted_at IS NULL)))`;
+      WHERE root.org_id = source.org_id AND root.channel = source.channel AND root.id = source.parent_id AND root.parent_id IS NULL AND (root.deleted_at IS NULL OR root.keep_replies = 1))))`;
 
 // ---- Rows ----
 

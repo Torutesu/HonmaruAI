@@ -64,7 +64,7 @@ struct ChatThreadsView: View {
             ChatAvatar(name: author(m), isAI: m.isAI, size: first ? 26 : 20, url: store.assets.avatar(of: m))
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: author(m)).font(.footnote.weight(.bold))
-                Text(verbatim: m.body.isEmpty ? "📎" : m.body).font(.subheadline).lineLimit(first ? 4 : 2)
+                Text(verbatim: m.isDeleted ? String(localized: "This message was deleted.") : (m.body.isEmpty ? "📎" : m.body)).font(.subheadline).lineLimit(first ? 4 : 2)
             }
         }
         .padding(.leading, first ? 0 : 14)

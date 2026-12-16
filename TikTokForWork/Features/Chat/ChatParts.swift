@@ -996,7 +996,7 @@ struct ChatMessageRow: View {
                         HStack(spacing: 4) {
                             Image(systemName: "bubble.left.and.bubble.right").font(.caption2)
                             if quote.deleted {
-                                Text("Replied to a thread that was deleted").font(.caption.italic())
+                                Text("This message was deleted.").font(.caption.italic())
                             } else {
                                 Text("Replied to a thread:").font(.caption.weight(.semibold))
                                 Text(verbatim: quote.excerpt).font(.caption).lineLimit(1)
@@ -1004,7 +1004,7 @@ struct ChatMessageRow: View {
                         }
                         .foregroundStyle(Theme.Colors.textSecondary)
                     }
-                    .buttonStyle(.plain).disabled(quote.deleted)
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("threadReplyLine")
                 }
                 // An inline reply: the line it answers, above whose it is.

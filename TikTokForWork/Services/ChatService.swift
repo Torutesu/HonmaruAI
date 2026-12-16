@@ -89,6 +89,7 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     /// Written by an agent the team made ("@hayao"), not by a person.
     var isAgent: Bool { kind == "agent" }
     var isDeleted: Bool { deleted == true }
+    var removedFromHistory: Bool { isDeleted && (parentId != nil || (replyCount ?? 0) == 0) }
     var date: Date { ChatDates.parse(createdAt) ?? .distantPast }
 }
 
@@ -333,7 +334,7 @@ struct SignedInSession: Codable, Identifiable, Hashable {
 struct ChatThreadItem: Codable, Identifiable, Hashable {
     var parent: ChatMessage
     var replies: [ChatMessage]
-    let replyCount: Int
+    var replyCount: Int
     let lastReplyAt: String
     var unread: Bool
     var id: String { parent.id }
@@ -762,9 +763,14 @@ enum ChatService {
         try await call("PUT", "/channels/messages", base: base, body: ["orgId": orgId, "channel": channel, "messageId": messageId, "body": body], as: Sent.self).message
     }
 
-    static func delete(orgId: String, channel: String, messageId: String, base: URL) async throws -> ChatMessage? {
-        // The confirmation already said a thread goes with it.
-        try await call("DELETE", "/channels/messages", base: base, body: ["orgId": orgId, "channel": channel, "messageId": messageId, "withThread": true], as: Sent.self).message
+    struct Deletion: Decodable {
+        let message: ChatMessage
+        let parent: ChatMessage?
+    }
+
+    static func delete(orgId: String, channel: String, messageId: String, base: URL) async throws -> Deletion {
+        try await call("DELETE", "/channels/messages/single", base: base,
+                       body: ["orgId": orgId, "channel": channel, "messageId": messageId], as: Deletion.self)
     }
 
     static func react(orgId: String, channel: String, messageId: String, emoji: String, base: URL) async throws -> ChatMessage? {
