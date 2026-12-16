@@ -232,7 +232,9 @@ struct ConversationView: View {
         }
         .sheet(isPresented: $customTime) { customTimeSheet }
         .sheet(item: $forwarding) { m in ChatForwardSheet(store: store, message: m) }
-        .modifier(DataRuleAlerts(store: store))
+        .modifier(DataRuleAlerts(store: store) {
+            if attachments.isEmpty { replyingTo = nil }
+        })
         .alert("New section", isPresented: $askingSectionName) {
             TextField("Section name", text: $newSectionName)
             Button("Create") {
@@ -905,6 +907,7 @@ enum ChatTimes {
 /// stays small enough to type-check.
 private struct DataRuleAlerts: ViewModifier {
     @ObservedObject var store: ChatStore
+    let onSent: () -> Void
 
     private var warning: Binding<Bool> {
         Binding(get: { store.dataWarning != nil }, set: { if !$0 { store.dataWarning = nil } })
@@ -919,7 +922,7 @@ private struct DataRuleAlerts: ViewModifier {
     func body(content: Content) -> some View {
         content
             .alert("Send this?", isPresented: warning, presenting: store.dataWarning) { (w: ChatStore.DataRuleWarning) in
-                Button("Send anyway") { Task { _ = await store.sendAnyway(w) } }
+                Button("Send anyway") { Task { if await store.sendAnyway(w) { onSent() } } }
                 Button("Go back and edit", role: .cancel) { store.dataWarning = nil }
             } message: { (w: ChatStore.DataRuleWarning) in
                 let what: String = Self.names(w.rules)
