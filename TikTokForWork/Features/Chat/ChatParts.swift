@@ -984,6 +984,8 @@ struct ChatMessageRow: View {
                 Button { if let ref = message.authorRef, !message.mine { onProfile(ref) } } label: {
                     ChatAvatar(name: message.mine ? assets.myName ?? author : author, isAI: message.isAI, agentEmoji: message.isAgent ? (message.agent?.glyph ?? "🤖") : nil, url: message.isAgent ? message.agent?.avatarUrl : assets.avatar(of: message))
                 }.buttonStyle(.plain).disabled(message.authorRef == nil || message.mine)
+                    .accessibilityLabel(Text(verbatim: author))
+                    .accessibilityIdentifier("chat.avatar.\(message.id)")
             }
             VStack(alignment: .leading, spacing: 4) {
                 if message.pinned == true {

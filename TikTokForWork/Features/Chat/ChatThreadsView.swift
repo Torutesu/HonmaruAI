@@ -6,6 +6,7 @@ import SwiftUI
 struct ChatThreadsView: View {
     @ObservedObject var store: ChatStore
     @State private var open = false
+    @State private var directMessage: String?
 
     var body: some View {
         List {
@@ -38,7 +39,9 @@ struct ChatThreadsView: View {
         .task { await store.loadThreads() }
         .sheet(isPresented: $open, onDismiss: { Task { await store.loadThreads() } }) {
             ChatThreadSheet(store: store, onOpenCard: { _ in })
+                .environment(\.openTeammateDM, { directMessage = "dm:\($0)" })
         }
+        .navigationDestination(item: $directMessage) { channel in ConversationView(view: channel, store: store) }
     }
 
     private func row(_ item: ChatThreadItem) -> some View {

@@ -715,6 +715,25 @@ final class ChatStoreFailureTests: XCTestCase {
         return try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
     }
 
+    func testAnEditTheServerDidNotTakeIsNotReportedSaved() async throws {
+        let (store, app) = offline()
+        let m = try mine("m1", "before")
+        let saved = await store.edit(m, to: "after")
+        XCTAssertFalse(saved, "A failed save must leave the edit open")
+        XCTAssertEqual(app.currentUser?.teamID, "org-offline")
+    }
+
+    func testSwitchingWorkspaceLeavesNothingOfTheLastOneShowing() async {
+        let (store, app) = offline()
+        await store.open("b:general")
+        XCTAssertNotNil(store.error)
+        store.pendingOpen = PushService.MessageTarget(["kind": "message", "orgId": "org-offline", "channel": "b:general", "messageId": "m1"])
+        app.currentUser?.teamID = "org-other"
+        XCTAssertNil(store.error)
+        XCTAssertNil(store.pendingOpen)
+        XCTAssertTrue(store.messages.isEmpty)
+    }
+
     func testForwardWaitsForALinkEvenWithAPhotoAndNote() async throws {
         let (store, app) = offline()
         var message = try mine("m1", "")
@@ -768,23 +787,34 @@ final class ChatStoreFailureTests: XCTestCase {
         XCTAssertTrue(store.isClosed("g:group"))
     }
 
-    func testAnEditTheServerDidNotTakeIsNotReportedSaved() async throws {
-        let (store, app) = offline()
-        let m = try mine("m1", "before")
-        let saved = await store.edit(m, to: "after")
-        XCTAssertFalse(saved, "A failed save must leave the edit open")
-        XCTAssertEqual(app.currentUser?.teamID, "org-offline")
+    func testImageAndTextActionsOnlyCopyWhatIsThere() throws {
+        var photo = try mine("m1", "   ")
+        let image = ChatFile(id: "1", name: "one.png", type: "image/png", size: 12, width: 2, height: 2, url: "/one")
+        let document = ChatFile(id: "2", name: "one.pdf", type: "application/pdf", size: 9, width: nil, height: nil, url: "/two")
+        photo.files = [document, image]
+        XCTAssertNil(photo.copyableText)
+        XCTAssertEqual(photo.copyableImages, [image])
+        photo.body = " See this "
+        XCTAssertEqual(photo.copyableText, " See this ")
+        photo.deleted = true
+        XCTAssertNil(photo.copyableText)
+        XCTAssertTrue(photo.copyableImages.isEmpty)
     }
 
-    func testSwitchingWorkspaceLeavesNothingOfTheLastOneShowing() async {
-        let (store, app) = offline()
-        await store.open("b:general")
-        XCTAssertNotNil(store.error)
-        store.pendingOpen = PushService.MessageTarget(["kind": "message", "orgId": "org-offline", "channel": "b:general", "messageId": "m1"])
-        app.currentUser?.teamID = "org-other"
-        XCTAssertNil(store.error)
-        XCTAssertNil(store.pendingOpen)
-        XCTAssertTrue(store.messages.isEmpty)
+    func testOnlyMySentMessagesCanBeEditedInAThread() throws {
+        var mine = try mine("m1", "Text")
+        mine.parentId = "parent"
+        XCTAssertTrue(mine.canEditText)
+        mine.mine = false
+        XCTAssertFalse(mine.canEditText)
+        mine.mine = true
+        mine.kind = "ai"
+        XCTAssertFalse(mine.canEditText)
+        mine.kind = "message"
+        mine.deleted = true
+        XCTAssertFalse(mine.canEditText)
+        let pending = try self.mine("tmp-1", "Text")
+        XCTAssertFalse(pending.canEditText)
     }
 
     func testAMessageThatCannotBeReachedIsReportedNotFound() async {
