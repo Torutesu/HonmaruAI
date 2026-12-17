@@ -110,7 +110,9 @@ struct ChatThreadSheet: View {
                 }
             }
             .onChange(of: store.thread.map { store.thinking[$0.parent.channel] != nil } ?? false) { _, _ in
-                if atBottom { withAnimation { proxy.scrollTo(Self.bottom, anchor: .bottom) } }
+                // Unanimated, as for a reply: the new row can otherwise end
+                // up behind the composer.
+                if atBottom { proxy.scrollTo(Self.bottom, anchor: .bottom) }
             }
             .onChange(of: atBottom) { _, now in if now { unseen = 0 } }
             // What arrives while the newest reply is in view is read.
@@ -1840,7 +1842,9 @@ private struct ReadsOpenThread: ViewModifier {
             .onChange(of: store.threadReferenceLoading) { _, _ in read() }
             .onChange(of: store.thread?.parent.id) { _, _ in read() }
             .onChange(of: store.threadLoading) { _, _ in read() }
-            // A confirmed send replaces its temporary ID without adding a row.
+            // A confirmed send replaces its temporary ID without adding a row,
+            // and a reply can land above an unconfirmed one of yours.
+            .onChange(of: store.thread?.replies.count ?? 0) { _, _ in read() }
             .onChange(of: store.thread?.replies.last?.id) { _, _ in read() }
             .onChange(of: atBottom) { _, _ in read() }
             .onChange(of: scenePhase) { _, _ in read() }

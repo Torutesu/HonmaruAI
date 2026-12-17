@@ -144,8 +144,8 @@ struct ConversationView: View {
                     withAnimation(atBottom ? nil : .default) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
-            .onChange(of: store.thinking[view]) { _, _ in if atBottom { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } } }
-            .onChange(of: store.agentTyping[view]) { _, _ in if atBottom { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } } }
+            .onChange(of: store.thinking[view]) { _, _ in if atBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: store.agentTyping[view]) { _, _ in if atBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: quoteJump) { _, id in
                 guard let id else { return }
                 quoteJump = nil
