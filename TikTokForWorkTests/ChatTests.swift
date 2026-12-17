@@ -1,5 +1,7 @@
 import XCTest
 import UIKit
+import SwiftUI
+import UniformTypeIdentifiers
 import AVFoundation
 @testable import TikTokForWork
 
@@ -723,6 +725,124 @@ final class ChatStoreFailureTests: XCTestCase {
         return (store, app)
     }
 
+    private var photo: ChatFile {
+        ChatFile(id: "one", name: "photo.jpg", type: "image/jpeg", size: 14, width: 4, height: 4, url: "/old")
+    }
+
+    func testUploadedPhotoAndThreadCaptionSurviveReopeningUntilDiscarded() {
+        let (store, app) = offline()
+        let view = "b:general"
+        let channel = store.composer(view)
+        channel.files = [photo]
+        let reply = store.composer(view, parentId: "first")
+        reply.text = "caption"
+        reply.files = [photo]
+        XCTAssertTrue(store.hasDraft(view))
+        XCTAssertTrue(store.composer(view, parentId: "second").isEmpty)
+        XCTAssertTrue(store.composer(view, parentId: "first") === reply)
+        let reopened = ChatStore()
+        reopened.bind(app)
+        let conversation = ChatConversation(kind: .channel, view: view, name: "General")
+        let listed = reopened.drafts(in: [conversation])
+        XCTAssertEqual(listed.map(\.id.parentId), [nil, "first"])
+        XCTAssertEqual(listed.map(\.text), ["", "caption"])
+        XCTAssertTrue(listed.allSatisfy(\.hasFiles))
+        XCTAssertEqual(reopened.composer(view).files, [photo])
+        let restored = reopened.composer(view, parentId: "first")
+        XCTAssertEqual(restored.text, "caption")
+        XCTAssertEqual(restored.files, [photo])
+        restored.files.removeAll()
+        XCTAssertEqual(restored.text, "caption")
+        reopened.composer(view).reset()
+        let again = ChatStore()
+        again.bind(app)
+        XCTAssertFalse(again.hasDraft(view))
+        XCTAssertEqual(again.composer(view, parentId: "first").text, "caption")
+        XCTAssertTrue(again.composer(view, parentId: "first").files.isEmpty)
+        again.composer(view, parentId: "first").reset()
+    }
+
+    func testOldComposerCannotWriteAfterWorkspaceChangeOrSignOut() {
+        let (store, app) = offline()
+        let original = app.currentUser
+        let old = store.composer("b:general")
+        old.files = [photo]
+        app.currentUser = User(id: "offline-reader", name: "Reader", role: "Member", teamID: "other", githubUsername: nil)
+        XCTAssertFalse(store.hasDraft("b:general"))
+        old.text = "late"
+        app.currentUser = original
+        XCTAssertEqual(store.composer("b:general").files, [photo])
+        XCTAssertEqual(store.draft("b:general"), "")
+        let beforeSignOut = store.composer("b:general")
+        app.signOut()
+        beforeSignOut.text = "late"
+        app.currentUser = original
+        XCTAssertFalse(store.hasDraft("b:general"))
+    }
+
+    func testRefusedSendReturnsFilesWithCaptionAndLeavesNoOutboxCopy() async {
+        let (store, app) = offline()
+        let reply = store.composer("b:general", parentId: "first")
+        reply.text = "caption"
+        reply.files = [photo]
+        let result = await store.sendDraft("b:general", parentId: "first", draft: reply, revision: reply.revision)
+        XCTAssertFalse(result)
+        let reopened = ChatStore()
+        reopened.bind(app)
+        let again = reopened.composer("b:general", parentId: "first")
+        XCTAssertEqual(again.files, [photo])
+        XCTAssertEqual(again.text, "caption")
+        XCTAssertTrue(ChatOutbox.load().values.filter { $0.parentId == "first" }.isEmpty)
+        again.reset()
+    }
+
+    func testNewCaptionOrDiscardPreventsLateRestore() {
+        let draft = ChatDraftAttachments()
+        draft.files = [photo]
+        let sent = draft.content
+        draft.reset()
+        let cleared = draft.revision
+        draft.text = "next"
+        XCTAssertFalse(draft.restore(sent, ifUnchanged: cleared))
+        XCTAssertTrue(draft.files.isEmpty)
+        draft.reset()
+        XCTAssertFalse(draft.restore(sent, ifUnchanged: cleared))
+    }
+
+    func testRenewalKeepsMissingFilesVisibleAndBlocksSendUntilRemoved() async {
+        let (store, app) = offline()
+        let draft = store.composer("b:general")
+        draft.text = "caption"
+        draft.files = [photo]
+        draft.apply(["one": .init(url: "/fresh", expiresAt: 500)], requested: ["one"])
+        XCTAssertEqual(draft.files.first?.url, "/fresh")
+        draft.apply([:], requested: ["one"])
+        XCTAssertNotNil(draft.note)
+        XCTAssertEqual(draft.files.count, 1)
+        let sent = await store.sendDraft("b:general", draft: draft, revision: draft.revision)
+        XCTAssertFalse(sent)
+        XCTAssertNil(store.error)
+        draft.files.removeAll()
+        XCTAssertNil(draft.note)
+        XCTAssertEqual(draft.text, "caption")
+        draft.reset()
+        XCTAssertEqual(app.currentUser?.teamID, "org-offline")
+        let stale = ChatDraftAttachments(content: .init(files: [photo], uploaded: ["one": .distantPast]))
+        XCTAssertEqual(stale.unavailable, ["one"])
+    }
+
+    func testDraftCaptionBelongsToItsAuthorEvenInSameWorkspace() {
+        let (store, app) = offline()
+        let view = "b:general"
+        store.setDraft(view, "private caption")
+        let original = app.currentUser
+        app.currentUser = User(id: "another", name: "Another", role: "Member", teamID: "org-offline", githubUsername: nil)
+        XCTAssertEqual(store.draft(view), "")
+        app.currentUser = original
+        XCTAssertEqual(store.draft(view), "private caption")
+        store.setDraft(view, "")
+    }
+
     func testAConversationThatCouldNotBeLoadedIsNotMarkedRead() async {
         let (store, app) = offline()
         await store.open("b:general")
@@ -954,5 +1074,102 @@ final class ChatThreadReferenceResponseTests: XCTestCase {
         let deletedData = try JSONEncoder().encode(ChatThread(parent: parent, replies: [reply]))
         let deleted = try JSONDecoder().decode(ChatThreadReferenceResponse.self, from: deletedData)
         XCTAssertThrowsError(try deleted.message(channel: parent.channel, parentId: parent.id, messageId: reply.id))
+    }
+}
+
+@MainActor
+final class ChatPasteTests: XCTestCase {
+    func testPasteAttachesImagesInOrderAndLeavesTheSelectionAlone() throws {
+        let board = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: board.name) }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).image { _ in }
+        board.items = [
+            ["public.png": try XCTUnwrap(image.pngData()), "public.utf8-plain-text": "image description"],
+            ["public.utf8-plain-text": "not an image"],
+            ["public.jpeg": try XCTUnwrap(image.jpegData(compressionQuality: 0.8))],
+        ]
+        let input = ChatComposerField.Input()
+        input.imagePasteboard = board
+        input.text = "Keep this draft"
+        let selection = NSRange(location: 5, length: 4)
+        input.selectedRange = selection
+        var attachments: [ChatPhotos.Source] = []
+        input.field = ChatComposerField(text: .constant(input.text), focused: .constant(false),
+                                        placeholder: "Message", maxLines: 6) { attachments += $0 }
+
+        XCTAssertTrue(input.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+        input.paste(nil)
+        XCTAssertEqual(input.text, "Keep this draft")
+        XCTAssertEqual(input.selectedRange, selection)
+        let types = attachments.compactMap { source -> String? in
+            guard case .pasted(let provider) = source else { return nil }
+            return provider.registeredContentTypes(conformingTo: .image).first?.identifier
+        }
+        XCTAssertEqual(types, ["public.png", "public.jpeg"])
+    }
+
+    func testDocumentAttachmentPreservesPDFAndRejectsInvalidFiles() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("Résumé 1.pdf")
+        let bytes = Data("%PDF-1.7".utf8)
+        try bytes.write(to: url)
+        let document = try ChatDocument.read(url)
+        XCTAssertEqual(document.name, "Résumé 1.pdf")
+        XCTAssertEqual(document.type, "application/pdf")
+        XCTAssertEqual(document.data, bytes)
+        XCTAssertThrowsError(try ChatDocument.read(folder))
+        try Data().write(to: url)
+        XCTAssertThrowsError(try ChatDocument.read(url))
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(ChatPhotos.maxBytes + 1))
+        try handle.close()
+        XCTAssertThrowsError(try ChatDocument.read(url)) {
+            XCTAssertEqual($0 as? ChatDocument.ReadError, .tooLarge)
+        }
+    }
+
+    func testCameraCaptureUsesChatPhotoPreparation() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 48, height: 32)).image { _ in }
+        let data = await ChatPhotos.Source.captured(image).imageData()
+        let bytes = try XCTUnwrap(data)
+        let photo = try XCTUnwrap(ChatPhotos.prepared(bytes))
+        XCTAssertEqual(photo.width, image.cgImage?.width)
+        XCTAssertEqual(photo.height, image.cgImage?.height)
+        XCTAssertTrue(photo.jpeg.starts(with: [0xff, 0xd8]))
+    }
+
+    func testPastedPhotoUsesTheSamePreparationAsAPickedPhoto() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 48, height: 32)).image { _ in }
+        let provider = NSItemProvider(object: image)
+        let data = await ChatPhotos.Source.pasted(provider).imageData()
+        let bytes = try XCTUnwrap(data)
+        let photo = try XCTUnwrap(ChatPhotos.prepared(bytes))
+        XCTAssertEqual(photo.width, image.cgImage?.width)
+        XCTAssertEqual(photo.height, image.cgImage?.height)
+        XCTAssertTrue(photo.jpeg.starts(with: [0xff, 0xd8]))
+    }
+
+    func testTextEditIgnoresDraftFilesAndPendingUploads() {
+        XCTAssertTrue(ConversationView.canSend(text: "Correction", editing: true, hasFiles: true, uploading: 1))
+        XCTAssertFalse(ConversationView.canSend(text: "  ", editing: true, hasFiles: true, uploading: 0))
+        XCTAssertFalse(ConversationView.canSend(text: "Draft", editing: false, hasFiles: true, uploading: 1))
+        XCTAssertTrue(ConversationView.canSend(text: "", editing: false, hasFiles: true, uploading: 0))
+    }
+
+    func testFullDraftRefusesPasteUntilThereIsRoom() {
+        let draft = ChatDraftAttachments()
+        draft.files = (0..<ChatPhotos.maxPerMessage).map {
+            ChatFile(id: "file-\($0)", name: "photo.jpg", type: "image/jpeg", size: 64,
+                     width: 16, height: 16, url: "/photo.jpg")
+        }
+        draft.add([.pasted(NSItemProvider())], store: ChatStore(), channel: "b:general")
+        XCTAssertEqual(draft.files.count, ChatPhotos.maxPerMessage)
+        XCTAssertEqual(draft.uploading, 0)
+        XCTAssertEqual(draft.note, String(localized: "A message can carry at most 10 files."))
+        draft.reset()
+        XCTAssertEqual(draft.room, ChatPhotos.maxPerMessage)
+        XCTAssertNil(draft.note)
     }
 }

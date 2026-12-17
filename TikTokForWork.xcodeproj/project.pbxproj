@@ -17,6 +17,7 @@
 		064B9C99CBB1BC04CD9B7307 /* DateFormatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = EACB0C14D460B93B91EF7A4E /* DateFormatting.swift */; };
 		070806D5A6A75DE815618D5A /* CardLocalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D53CB5309093B8ED33AAF38D /* CardLocalizer.swift */; };
 		07C5FC33B29D4DA8AF1C3AC8 /* FeedViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FE01A8DEA5C1C23E8DF9CC2 /* FeedViewModel.swift */; };
+		08BCE94B23D921D21AF9F2C7 /* ChatComposerField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67944E235F2D4D3361C45A98 /* ChatComposerField.swift */; };
 		09C9FB765322951B0B772C3E /* User.swift in Sources */ = {isa = PBXBuildFile; fileRef = F125BEDE2BF4518F791F5480 /* User.swift */; };
 		0A1110852F32A22483AE6D9B /* BundleLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 386D0C1CF181AD207E7129BB /* BundleLanguage.swift */; };
 		0AED7D88396FA52DF1F59258 /* SessionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = CED63FE3692D666375D4EF19 /* SessionStore.swift */; };
@@ -255,6 +256,7 @@
 		6296398BD566705F28FD07B2 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		631D927F0C015980F63B3EBA /* DailyReportEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DailyReportEditor.swift; sourceTree = "<group>"; };
 		678CF95174AE456B005BBCDF /* AskServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskServiceTests.swift; sourceTree = "<group>"; };
+		67944E235F2D4D3361C45A98 /* ChatComposerField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatComposerField.swift; sourceTree = "<group>"; };
 		67ACD0C56D880BD6B476FF97 /* ProPaywallSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProPaywallSheet.swift; sourceTree = "<group>"; };
 		683357448491DB612509CFCE /* EmailSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailSessionTests.swift; sourceTree = "<group>"; };
 		6907EEC1C4AB2622AF7CCA8B /* RequestListRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequestListRow.swift; sourceTree = "<group>"; };
@@ -626,6 +628,7 @@
 				A4603836AD504EC4BDDFA6D2 /* ChannelRecordSheet.swift */,
 				931AEB5A4CDE4467E7E6E036 /* ChatBookmarks.swift */,
 				86F0965E1CCCB00653CBE878 /* ChatCanvas.swift */,
+				67944E235F2D4D3361C45A98 /* ChatComposerField.swift */,
 				7EA4A46FAEB1971C2269A62B /* ChatFilePreview.swift */,
 				B7ADD6BC9AFCBBEE4BC64EB1 /* ChatFormat.swift */,
 				D6881F421418885691691928 /* ChatHomeView.swift */,
@@ -937,6 +940,7 @@
 				293AAC6C51EF3EF33763985E /* ChannelRecordSheet.swift in Sources */,
 				B879166479D714367BEA3686 /* ChatBookmarks.swift in Sources */,
 				044229F453E50CA649369C45 /* ChatCanvas.swift in Sources */,
+				08BCE94B23D921D21AF9F2C7 /* ChatComposerField.swift in Sources */,
 				C3CA6E2A8CFC5E93D7BA00CD /* ChatFilePreview.swift in Sources */,
 				04F66FA6E13EBC1C24B9BF29 /* ChatFormat.swift in Sources */,
 				3393C513D3353DFAB89F017D /* ChatHomeView.swift in Sources */,

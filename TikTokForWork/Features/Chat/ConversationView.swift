@@ -1,4 +1,3 @@
-import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -34,15 +33,16 @@ struct ConversationView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var store: ChatStore
 
-    @State private var draft = ""
-    /// What was being written when an edit began: back in the box when the
-    /// edit is done or cancelled. An edit's words are never kept as a draft.
-    @State private var keptDraft: String?
-    /// The last send refused or held back (a data rule): its words are back in the box, and
-    /// sending the same words again reuses its id, so a send that in fact
-    /// landed is not posted twice.
-    @State private var unsent: (text: String, clientId: String)?
-    @FocusState private var focused: Bool
+    @State private var editText = ""
+    private var attachments: ChatDraftAttachments { store.composer(view) }
+    private var draft: String {
+        get { editing == nil ? attachments.text : editText }
+        nonmutating set {
+            if editing == nil { attachments.text = newValue } else { editText = newValue }
+        }
+    }
+    private var draftBinding: Binding<String> { editing == nil ? Bindable(attachments).text : $editText }
+    @State private var focused = false
     @State private var editing: ChatMessage?
     /// An edit on its way to the server, and one the server did not take.
     @State private var savingEdit = false
@@ -54,7 +54,6 @@ struct ConversationView: View {
     @State private var confirmDelete: ChatMessage?
     @State private var reactingTo: ChatMessage?
     @State private var showThread = false
-    @State private var mediaSelection = UUID()
     @State private var showPins = false
     @State private var showShared = false
     @State private var sharedSource: ChatSharedItems.Item?
@@ -72,9 +71,6 @@ struct ConversationView: View {
     @State private var highlight: String?
     /// Whether the newest message is in view: there, what arrives is followed.
     @State private var atBottom = true
-    @State private var photoItems: [PhotosPickerItem] = []
-    @State private var attached: [ChatFile] = []
-    @State private var uploading = 0
     @State private var jamOpen = false
     @State private var forwarding: ChatMessage?
     @State private var newSectionName = ""
@@ -166,9 +162,8 @@ struct ConversationView: View {
             .task(id: "\(appState.currentUser?.id ?? "")|\(appState.currentUser?.teamID ?? "")|\(view)|\(thread ?? "")|\(jump ?? "")") {
                 replyingTo = nil
                 newSince = store.reads[view]
-                draft = store.draft(view)
-                mediaSelection = UUID()
-                attached = []; uploading = 0
+                editing = nil
+                editText = ""
                 async let channelOpened: Void = store.open(view)
                 // Opened from a notification: here now.
                 if store.pendingOpen?.channel == view { store.pendingOpen = nil }
@@ -216,14 +211,13 @@ struct ConversationView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbar }
+        .task(id: ObjectIdentifier(attachments)) { await attachments.refresh(store: store, channel: view) }
         .onChange(of: draft) { old, text in
             // A new line in a quote or a list carries its mark on; a new line
             // on an empty marked line ends it — as on the web.
             if let carried = ChatFormat.continued(old: old, new: text), carried != text { draft = carried; return }
-            if editing == nil { store.setDraft(view, text) }
         }
         .sheet(item: $reactingTo) { m in ChatEmojiPicker { e in Task { await store.react(m, e) } } }
-        .onDisappear { mediaSelection = UUID(); attached = []; uploading = 0 }
         .sheet(isPresented: $showThread, onDismiss: { store.closeThread() }) { ChatThreadSheet(store: store, onOpenCard: open(card:)) }
         .sheet(isPresented: $showShared, onDismiss: openSharedSource) {
             if let orgId = appState.currentUser?.teamID, let base = appState.backendBaseURL {
@@ -249,7 +243,9 @@ struct ConversationView: View {
         }
         .sheet(isPresented: $customTime) { customTimeSheet }
         .sheet(item: $forwarding) { m in ChatForwardSheet(store: store, message: m) }
-        .modifier(DataRuleAlerts(store: store) { draft = ""; attached = []; unsent = nil })
+        .modifier(DataRuleAlerts(store: store) {
+            if attachments.isEmpty { replyingTo = nil }
+        })
         .alert("New section", isPresented: $askingSectionName) {
             TextField("Section name", text: $newSectionName)
             Button("Create") {
@@ -478,7 +474,7 @@ struct ConversationView: View {
                 ChatReplyingBar(quote: quote, nameOf: store.nameOf(ref:)) { replyingTo = nil }
             }
             slashSuggestions
-            ChatMentionSuggestions(store: store, view: view, draft: $draft)
+            ChatMentionSuggestions(store: store, view: view, draft: draftBinding)
             mentionCheck
             composer
         }
@@ -497,51 +493,17 @@ struct ConversationView: View {
     private var composer: some View {
         GlassGroup(spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                if !attached.isEmpty || uploading > 0 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(attached) { f in
-                                ZStack(alignment: .topTrailing) {
-                                    if f.isPicture, let url = store.baseURL.flatMap({ f.address(base: $0) }) {
-                                        AsyncImage(url: url) { image in image.resizable().scaledToFill() } placeholder: { Theme.Colors.surfaceRaised }
-                                            .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    } else {
-                                        Image(systemName: f.type.hasPrefix("video/") ? "film" : "doc").frame(width: 56, height: 56)
-                                            .background(Theme.Colors.surfaceRaised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    }
-                                    Button { attached.removeAll { $0.id == f.id } } label: {
-                                        Image(systemName: "xmark.circle.fill").font(.system(size: 18)).symbolRenderingMode(.palette)
-                                            .foregroundStyle(.white, .black.opacity(0.6))
-                                    }.offset(x: 6, y: -6).accessibilityLabel(Text("Remove \(f.name)"))
-                                }
-                            }
-                            if uploading > 0 { ProgressView().frame(width: 56, height: 56) }
-                        }.padding(.horizontal, 4).padding(.top, 6)
-                    }
+                if editing == nil, !attachments.files.isEmpty || attachments.uploading > 0 {
+                    ChatAttachedStrip(store: store, draft: attachments)
+                }
+                if editing == nil, let note = attachments.note {
+                    Text(note).font(.footnote).foregroundStyle(Theme.Colors.textSecondary)
                 }
                 HStack(alignment: .bottom, spacing: 8) {
-                    // Photos and videos from the camera roll, uploaded as soon as they are picked:
-                    // no more, all told, than one message carries.
-                    let photoRoom = ChatPhotos.room(attached: attached.count, uploading: uploading)
-                    PhotosPicker(selection: $photoItems, maxSelectionCount: max(photoRoom, 1), matching: .any(of: [.images, .videos])) {
-                        Image(systemName: "plus").font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(photoRoom == 0 ? Theme.Colors.textTertiary : Theme.Colors.textSecondary)
-                            .frame(width: 44, height: 44).glassCircle()
+                    ChatAttachmentMenu(store: store, channel: view, draft: attachments, enabled: editing == nil) {
+                        editing == nil && attachments === $0
                     }
-                    .disabled(photoRoom == 0)
-                    .accessibilityLabel("Add photos or videos")
-                    .onChange(of: photoItems) { _, items in
-                        guard !items.isEmpty else { return }
-                        photoItems = []
-                        let taken = Array(items.prefix(ChatPhotos.room(attached: attached.count, uploading: uploading)))
-                        if taken.count < items.count { notes.append(String(localized: "A message can carry at most 10 files.")) }
-                        guard !taken.isEmpty else { return }
-                        // Their places are kept from now, before the first has gone up.
-                        uploading += taken.count
-                        guard let origin = store.mediaScope(view) else { uploading -= taken.count; return }
-                        let selection = mediaSelection
-                        Task { await attach(taken, origin: origin, selection: selection) }
-                    }
+                    .id(ObjectIdentifier(attachments))
                     // Quote, list, numbered list, bold and the rest, as on the web.
                     Menu {
                         Button { draft = ChatFormat.toggleLine(draft, mark: "> ") } label: { Label("Quote", systemImage: "text.quote") }
@@ -558,12 +520,8 @@ struct ConversationView: View {
                             .frame(width: 44, height: 44).glassCircle()
                     }
                     .accessibilityLabel("Formatting")
-                    TextField(placeholder, text: $draft, axis: .vertical)
-                        .lineLimit(1...6)
-                        .focused($focused)
-                        .padding(.horizontal, 16).padding(.vertical, 11)
-                        .glassPanel(cornerRadius: 22, interactive: true)
-                        .accessibilityLabel(placeholder)
+                    ChatComposerField(text: draftBinding, focused: $focused, placeholder: placeholder,
+                                      maxLines: 6, onPasteImages: editing == nil ? attach : nil)
                     // Tap sends; hold for the rest — as a decision, or later.
                     Menu {
                         Button { Task { await submit(decide: true) } } label: { Label("Send as a decision", systemImage: "sparkles") }
@@ -592,17 +550,20 @@ struct ConversationView: View {
     }
 
     private var canSend: Bool {
-        uploading == 0 && !savingEdit && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!attached.isEmpty && editing == nil))
+        !savingEdit && (editing != nil || attachments.unavailable.isEmpty) && Self.canSend(text: draft, editing: editing != nil,
+                                    hasFiles: !attachments.files.isEmpty, uploading: attachments.uploading)
     }
 
-    /// Picked photos and videos, made ready and uploaded (ChatPhotos.upload) and held
-    /// for the message you are about to send. They are already counted in
-    /// `uploading`, and given back once they are up.
-    private func attach(_ items: [PhotosPickerItem], origin: ChatStore.MediaScope, selection: UUID) async {
-        let files = await ChatPhotos.upload(items, origin: origin, store: store)
-        guard store.isCurrent(origin), selection == mediaSelection else { return }
-        attached.append(contentsOf: files)
-        uploading = max(0, uploading - items.count)
+    static func canSend(text: String, editing: Bool, hasFiles: Bool, uploading: Int) -> Bool {
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if editing { return hasText }
+        return uploading == 0 && (hasText || hasFiles)
+    }
+
+    private func attach(_ items: [ChatPhotos.Source]) {
+        // A picker or paste callback can arrive after an edit starts.
+        guard editing == nil else { return }
+        attachments.add(items, store: store, channel: view)
     }
 
     @ViewBuilder
@@ -696,13 +657,8 @@ struct ConversationView: View {
 
     private func submit(decide: Bool = false, at: Date? = nil) async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || (!attached.isEmpty && editing == nil) else { return }
-        if at != nil && !attached.isEmpty {
-            notes.append(String(localized: "A scheduled message cannot carry files yet."))
-            return
-        }
+        guard canSend else { return }
         if let editing {
-            guard !savingEdit else { return }
             savingEdit = true
             editFailed = false
             let saved = await store.edit(editing, to: text)
@@ -716,8 +672,16 @@ struct ConversationView: View {
             if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { endEdit() }
             return
         }
+        if at != nil && !attachments.files.isEmpty {
+            notes.append(String(localized: "A scheduled message cannot carry files yet."))
+            return
+        }
         // A command, not a message.
         if at == nil, text.hasPrefix("/") {
+            guard attachments.files.isEmpty else {
+                notes.append(String(localized: "Remove the files before running a command."))
+                return
+            }
             let parts = text.dropFirst().split(separator: " ", maxSplits: 1).map(String.init)
             let name = parts.first?.lowercased() ?? ""
             let rest = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
@@ -739,28 +703,12 @@ struct ConversationView: View {
             if let note = await store.command(view, name: name, rest: rest) { notes.append(note); clearSent(text) }
             return
         }
-        let files = attached
-        let clientId = unsent?.text == text ? unsent!.clientId : ChatService.newClientId()
-        // Out of the box at once and into the conversation, faded until the
-        // server has it (#212): one tap is one message (#205), and the next
-        // can be written and sent while it goes.
-        draft = ""
-        attached = []
-        let went = await store.send(view, text: text, decide: decide, replyTo: replyQuote, at: at, files: files, clientId: clientId)
-        if went || store.isHeld(clientId) { replyingTo = nil }
-        if went {
-            unsent = nil
-            if let at { notes.append(String(localized: "Scheduled for \(at.formatted(date: .abbreviated, time: .shortened)).")) }
-        } else if store.isHeld(clientId) {
-            // Not reached: it stays in the conversation, failed, with Try again.
-            unsent = nil
-        } else {
-            // Did not go (or waits on a data rule): back as it was, unless
-            // something new has been written meanwhile.
-            unsent = (text, clientId)
-            if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = text }
-            if attached.isEmpty { attached = files }
-        }
+        let current = attachments
+        let quote = replyQuote
+        let went = await store.sendDraft(view, draft: current, revision: current.revision, decide: decide, replyTo: quote, at: at)
+        guard went, attachments === current else { return }
+        if replyingTo?.id == quote?.id { replyingTo = nil }
+        if let at { notes.append(String(localized: "Scheduled for \(at.formatted(date: .abbreviated, time: .shortened)).")) }
     }
 
     /// A scheduled message taken off the schedule — and, to edit it, its
@@ -797,7 +745,6 @@ struct ConversationView: View {
 
     private func beginEdit(_ m: ChatMessage) {
         replyingTo = nil
-        if editing == nil { keptDraft = draft }
         editing = m
         editFailed = false
         draft = m.body
@@ -807,8 +754,7 @@ struct ConversationView: View {
     private func endEdit() {
         editing = nil
         editFailed = false
-        draft = keptDraft ?? store.draft(view)
-        keptDraft = nil
+        editText = ""
     }
 
     /// A link that lets someone in as a guest of this channel and nothing
