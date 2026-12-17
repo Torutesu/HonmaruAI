@@ -28,7 +28,7 @@ struct ChatFile: Codable, Identifiable, Hashable {
     let url: String
     var expiresAt: Double? = nil
 
-    var isPicture: Bool { ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"].contains(type) }
+    var isPicture: Bool { ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/heic", "image/heif"].contains(type) }
     func address(base: URL) -> URL? { URL(string: url, relativeTo: base)?.absoluteURL }
 }
 
@@ -717,9 +717,10 @@ enum ChatService {
 
     #if SHARE_EXTENSION
     // Stream the provider copy from disk within the extension's memory budget.
-    static func upload(orgId: String, channel: String, file: URL, type: String, name: String, base: URL) async throws -> ChatFile {
+    static func upload(orgId: String, channel: String, file: URL, type: String, name: String,
+                       width: Int? = nil, height: Int? = nil, base: URL) async throws -> ChatFile {
         guard let token = SessionStore.sessionToken else { throw Failure.notSignedIn }
-        let request = try uploadRequest(orgId: orgId, channel: channel, type: type, name: name, width: nil, height: nil, base: base, token: token)
+        let request = try uploadRequest(orgId: orgId, channel: channel, type: type, name: name, width: width, height: height, base: base, token: token)
         return try uploaded(await SessionStore.network.upload(for: request, fromFile: file))
     }
     #endif

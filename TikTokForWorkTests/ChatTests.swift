@@ -71,6 +71,11 @@ final class ChatTests: XCTestCase {
         let m = try JSONDecoder().decode(ChatMessage.self, from: message)
         let file = try XCTUnwrap(m.files?.first)
         XCTAssertTrue(file.isPicture)
+        // An iPhone photo sent as it is shows as a picture, not a file.
+        for type in ["image/heic", "image/heif"] {
+            XCTAssertTrue(ChatFile(id: "f_2", name: "IMG_1.HEIC", type: type, size: 1, width: nil, height: nil, url: "/files/f_2").isPicture)
+        }
+        XCTAssertFalse(ChatFile(id: "f_3", name: "a.pdf", type: "application/pdf", size: 1, width: nil, height: nil, url: "/files/f_3").isPicture)
         XCTAssertEqual(file.address(base: URL(string: "https://api.example.com")!)?.absoluteString, "https://api.example.com/files/f_1?e=1&s=ab")
 
         let business = try JSONDecoder().decode(ChatBusiness.self, from: #"{"slug":"payroll","name":"Payroll","private":true}"#.data(using: .utf8)!)

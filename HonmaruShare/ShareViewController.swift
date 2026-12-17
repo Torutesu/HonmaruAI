@@ -40,6 +40,7 @@ private struct ShareReview: View {
                     Text(failure)
                 } else if let input, let sender {
                     Section {
+                        if let text = input.text { Text(verbatim: text).lineLimit(8) }
                         if let link = input.link { Text(verbatim: link.absoluteString) }
                         ForEach(input.files) { file in
                             HStack {
@@ -56,7 +57,10 @@ private struct ShareReview: View {
                     } header: {
                         Text(verbatim: sender.session.org)
                     } footer: {
-                        if !input.files.isEmpty { Text("Original files may include location and other metadata.") }
+                        // Photos were made ready without their metadata; other files go as they are.
+                        if input.files.contains(where: { $0.width == nil }) {
+                            Text("Original files may include location and other metadata.")
+                        }
                     }
                     Section("Choose a chat") {
                         if chats.isEmpty { Text("No chats available.") }

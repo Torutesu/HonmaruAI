@@ -630,13 +630,23 @@ final class ChatStore: ObservableObject {
         return source.kind != .channel || source.isPrivate
     }
 
+    /// HTTPS, or in a debug build a Worker running on this machine.
+    private static func fetchable(_ url: URL) -> Bool {
+        if url.scheme == "https" { return true }
+        #if DEBUG
+        return url.scheme == "http" && (url.host == "127.0.0.1" || url.host == "localhost")
+        #else
+        return false
+        #endif
+    }
+
     /// Fetch only a fresh, authorized address. The signed request needs no session header.
     func readAttachment(_ file: ChatFile, origin: MediaScope) async -> Data? {
         guard isCurrent(origin), file.size > 0, file.size <= 25 * 1024 * 1024,
               let addresses = try? await ChatService.freshFileURLs(orgId: origin.orgId, ids: [file.id], base: origin.base),
               isCurrent(origin), let address = addresses[file.id],
               let url = URL(string: address.url, relativeTo: origin.base)?.absoluteURL,
-              url.scheme == "https" || url.host == "127.0.0.1" || url.host == "localhost",
+              Self.fetchable(url),
               let (data, response) = try? await URLSession.shared.data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200, data.count == file.size,
               isCurrent(origin) else { return nil }
@@ -1821,17 +1831,49 @@ final class ChatStore: ObservableObject {
     private var composers: [Destination: ChatDraftAttachments] = [:]
     private var draftKey: String { "chat.draft.composers.\(scope)" }
     private var savedDrafts: [Destination: ChatDraftAttachments.Content] = [:]
+    /// Old text-only thread drafts, by parent: their key never named the
+    /// conversation, so each waits for its thread to be opened.
+    private var legacyThreadDrafts: [String: String] = [:]
 
     private func loadDrafts() {
         composers.removeAll()
         savedDrafts.removeAll()
-        guard !scope.hasPrefix("|"), !scope.hasSuffix("|"),
-              let data = UserDefaults.standard.data(forKey: draftKey),
-              let records = try? JSONDecoder().decode([Destination: ChatDraftAttachments.Content].self, from: data) else { return }
-        savedDrafts = records
-        for destination in records.keys {
+        legacyThreadDrafts.removeAll()
+        guard !scope.hasPrefix("|"), !scope.hasSuffix("|") else { return }
+        if let data = UserDefaults.standard.data(forKey: draftKey),
+           let records = try? JSONDecoder().decode([Destination: ChatDraftAttachments.Content].self, from: data) {
+            savedDrafts = records
+        }
+        migrateLegacyDrafts()
+        for destination in savedDrafts.keys {
             composers[destination] = makeComposer(destination)
         }
+    }
+
+    /// Text-only drafts from before files could be attached, moved once
+    /// as the workspace's drafts load rather than while a list draws.
+    private func migrateLegacyDrafts() {
+        guard let org = scope.split(separator: "|", omittingEmptySubsequences: false).last, !org.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        let prefix = "chat.draft.\(org)."
+        var moved = false
+        for (key, value) in defaults.dictionaryRepresentation() where key.hasPrefix(prefix) {
+            guard let text = value as? String else { continue }
+            let view = String(key.dropFirst(prefix.count))
+            guard !view.isEmpty else { continue }
+            if view.hasPrefix("thread:") {
+                let parent = String(view.dropFirst("thread:".count))
+                if !parent.isEmpty { legacyThreadDrafts[parent] = text }
+                continue
+            }
+            let destination = Destination(view: view)
+            if savedDrafts[destination]?.isEmpty ?? true, !text.isEmpty {
+                savedDrafts[destination] = ChatDraftAttachments.Content(text: text)
+                moved = true
+            }
+            defaults.removeObject(forKey: key)
+        }
+        if moved, let data = try? JSONEncoder().encode(savedDrafts) { defaults.set(data, forKey: draftKey) }
     }
 
     private func makeComposer(_ destination: Destination) -> ChatDraftAttachments {
@@ -1847,19 +1889,23 @@ final class ChatStore: ObservableObject {
     func composer(_ view: String, parentId: String? = nil) -> ChatDraftAttachments {
         let destination = Destination(view: view, parentId: parentId)
         if let draft = composers[destination] { return draft }
+        // An old thread draft, now that its conversation is known. It goes
+        // into what the composer starts with, so nothing observed changes.
+        if let parentId, !view.isEmpty, let text = legacyThreadDrafts.removeValue(forKey: parentId),
+           let org = scope.split(separator: "|", omittingEmptySubsequences: false).last, !org.isEmpty {
+            if savedDrafts[destination]?.isEmpty ?? true, !text.isEmpty {
+                savedDrafts[destination] = ChatDraftAttachments.Content(text: text)
+                if let data = try? JSONEncoder().encode(savedDrafts) { UserDefaults.standard.set(data, forKey: draftKey) }
+            }
+            UserDefaults.standard.removeObject(forKey: "chat.draft.\(org).thread:\(parentId)")
+        }
         let draft = makeComposer(destination)
         composers[destination] = draft
-        // Upgrade the old text-only draft once its conversation is known.
-        if let orgId, !view.isEmpty {
-            let legacy = "chat.draft.\(orgId)." + (parentId.map { "thread:\($0)" } ?? view)
-            if let text = UserDefaults.standard.string(forKey: legacy) {
-                draft.text = text
-                UserDefaults.standard.removeObject(forKey: legacy)
-            }
-        }
         return draft
     }
 
+    // These make a composer, which changes nothing observed: reading one
+    // from a list is what tells that list when its conversation gains text.
     func draft(_ view: String) -> String { composer(view).text }
     func setDraft(_ view: String, _ text: String) { composer(view).text = text }
     func hasDraft(_ view: String) -> Bool { !composer(view).isEmpty }
