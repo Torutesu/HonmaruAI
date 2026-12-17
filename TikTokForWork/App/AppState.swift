@@ -51,6 +51,7 @@ final class AppState: ObservableObject {
         // this one's new cards from the badge.
         AppReads.shared.reset()
         user.teamID = orgID; currentUser = user; SessionStore.orgId = orgID
+        ShareSession.publish(token: token, org: orgID)
         workspaceMembers = members
         workspaceName = nil; canRenameWorkspace = false
         if let named = try? await TeamService.teamName(orgId: orgID, backendBaseURL: base, sessionToken: token),
@@ -309,6 +310,7 @@ final class AppState: ObservableObject {
         webSocketService.disconnect()
         webSocketService.clearPendingEvents()
         cardService.reset()
+        ShareSession.clear()
         isGuest = true
         organization = DemoWorkspace.organization
         workspaceMembers = DemoWorkspace.members
@@ -352,6 +354,7 @@ final class AppState: ObservableObject {
         SessionStore.sessionToken = token
         SessionStore.currentUserID = login
         SessionStore.orgId = orgId
+        ShareSession.publish(token: token, org: orgId)
         SessionStore.accountID = accountID
         isGuest = false
         organization = OrganizationGraph(nodes: [], edges: [])
@@ -407,6 +410,7 @@ final class AppState: ObservableObject {
         isAuthenticated = true
         SessionStore.currentUserID = user.id
         SessionStore.orgId = connection.repository
+        ShareSession.publish(token: sessionToken, org: connection.repository)
         SessionStore.accountID = SessionStore.githubUserId
         cardService.setActiveUser(user.id)
         let orgId = connection.repository            // "owner/repo"

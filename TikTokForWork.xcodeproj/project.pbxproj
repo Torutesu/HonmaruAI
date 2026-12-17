@@ -33,15 +33,18 @@
 		1A2532D8889B0D727DB6EF21 /* CardCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BFF89D04DFAAFE20441432B /* CardCacheTests.swift */; };
 		1A34DABBC765DB9FF9EDDB89 /* AgentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9435184CE8060003D9B0C6AF /* AgentTests.swift */; };
 		1A477AD70AB40CD5EB3788E3 /* AIDataConsentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C964D283D969331B172678F /* AIDataConsentTests.swift */; };
+		1BACDE73E377BBD42376D933 /* ShareSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 886C4F17B0AE97A432E7BA78 /* ShareSender.swift */; };
 		1BED92C8DFF3BD6FDF5EC502 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7EBD5BBFE95D3A28660521C4 /* PrivacyInfo.xcprivacy */; };
 		1C9605FE899A8B2E0BE19F0A /* SourceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 838F4B78CCA3E4A42A832324 /* SourceSheet.swift */; };
 		1E437E344E1BEB3EFC1B461B /* PendingCardDelivery.swift in Sources */ = {isa = PBXBuildFile; fileRef = B18BCA6C0CA59A42C1D51579 /* PendingCardDelivery.swift */; };
 		1F16AB9C37F593A86B996D5C /* TranslatedFrom.swift in Sources */ = {isa = PBXBuildFile; fileRef = D96E780449264F0AC716EE60 /* TranslatedFrom.swift */; };
 		1FC24E0AC0C5F74BEBDA5F01 /* OfflineRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = EFA1D4624E325FB43743C950 /* OfflineRouter.swift */; };
+		201C4D975A2C69DF2BEC4398 /* ShareSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9230E7410AF8A26681DF0454 /* ShareSession.swift */; };
 		26ED53260B410867CAEF8292 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DC83C320FA4447AE38B10C2 /* OnboardingView.swift */; };
 		293AAC6C51EF3EF33763985E /* ChannelRecordSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4603836AD504EC4BDDFA6D2 /* ChannelRecordSheet.swift */; };
 		29F48B77C1697A55006A4DAA /* ChatStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A4A53C229718AA1D4F56475 /* ChatStore.swift */; };
 		2A3438B49D2EFB7873404950 /* SourceChip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82558CC8B97D8C0273DBE33A /* SourceChip.swift */; };
+		2C72EE15374087E83F3CEE57 /* ShareInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AB353A11399AE458516A430 /* ShareInput.swift */; };
 		2CF1869384F92C90F034DCEA /* CardEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76B589A6255127FB523258EC /* CardEvent.swift */; };
 		2D280564ADDED0AA2BF213A5 /* WebSocketService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 050D0B7873E1D94841BB5228 /* WebSocketService.swift */; };
 		30DE3D07655C030CEF2ADDDB /* SessionRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1C439B76D67902C3FFE5E67 /* SessionRecoveryTests.swift */; };
@@ -94,6 +97,7 @@
 		7AAB8A00329D04040B50EC35 /* ConnectorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E399C621EA5CFD2FC2F12DCA /* ConnectorService.swift */; };
 		7B25EE3F560D8811A9AF8F4D /* AIInputSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90C4072B436581D5A87F9542 /* AIInputSheet.swift */; };
 		800DD1DDC98CE09D13719B11 /* HistoryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E25C40FFC66E7F2E6B70627 /* HistoryService.swift */; };
+		851134BC37A915BE549B56FF /* ChatService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DC8F90AEE934D20322EA3F9 /* ChatService.swift */; };
 		85C8837FBAB810E1AADED42D /* DecisionScopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55695A6EFCF1645C1598B523 /* DecisionScopeTests.swift */; };
 		883115BA58A0EC1AA8D5F308 /* CardVideoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB9800C7B0C8EBD9F798562A /* CardVideoView.swift */; };
 		890DC7776BFB95161547A003 /* DecisionCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F1C39E5BEABD558A524E5BC /* DecisionCard.swift */; };
@@ -123,6 +127,7 @@
 		AA257262D7CC38343F2FE04D /* GeneratedBlocks.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDF7E9F050EF149321AC010A /* GeneratedBlocks.swift */; };
 		AB8AE800981008789E312BED /* MediaStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3682961C072107DA8A4887AB /* MediaStore.swift */; };
 		AC7E31EAC191A975BDE89F58 /* PendingDeliveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D61F9920E03AB94A07EC8E19 /* PendingDeliveryTests.swift */; };
+		AD4BF47590F6DFBAE71B4CE7 /* ShareSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9230E7410AF8A26681DF0454 /* ShareSession.swift */; };
 		AF00A6C5624E178AF6832453 /* DecisionCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 870CE31A57CEB684AFD1CF2D /* DecisionCardView.swift */; };
 		AF492F5863FAED41CB6A182F /* WorkspaceAdminTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77B7D950E2AB4E3C03F119F6 /* WorkspaceAdminTests.swift */; };
 		B0CCD3CA440BEF9DA57C1F29 /* AIDataConsent.swift in Sources */ = {isa = PBXBuildFile; fileRef = C585BAEDD5B99C0FF5BBEFB8 /* AIDataConsent.swift */; };
@@ -165,8 +170,10 @@
 		E5162A037AD47A2B9B08B044 /* WebSocketRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB71887C8DDD4E19F5B17D26 /* WebSocketRoutingTests.swift */; };
 		E54D11B7C4ED79C0EBDC065F /* DeleteAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8809E61F75031670AB52EEDC /* DeleteAccountView.swift */; };
 		E6C4713C78AA0FF264BA9753 /* DecisionCardService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E5DA40629B98A94601F06DC /* DecisionCardService.swift */; };
+		E774A756441C7996DC3078D3 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FCECAAD0DDF48B7642172C9 /* ShareViewController.swift */; };
 		E7B99E7771F37D4306B6F08C /* DemoWorkspaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C01877884A9F2C0648A7B31 /* DemoWorkspaceTests.swift */; };
 		E7EE1783477562B0DE801C98 /* CameraViewfinder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88107ED503D94F2D9910A0F7 /* CameraViewfinder.swift */; };
+		E7FA049E4B8C7EA6EA601141 /* HonmaruShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F8DE145827B68A55222500AE /* HonmaruShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		E95180D025339346C7D339A3 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47CDF511A64EC8A49063D0B1 /* RootView.swift */; };
 		ED97ACAE5D10D4EC5FFB93A5 /* AppLocalizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E65D26D435B74E36C995A4B4 /* AppLocalizationTests.swift */; };
 		EF67E139C4916EAF055D6626 /* DecisionCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D216DBD6816CA69DB47EFDE8 /* DecisionCardTests.swift */; };
@@ -196,7 +203,28 @@
 			remoteGlobalIDString = 3ECF3122F6C22D5E631797BA;
 			remoteInfo = TikTokForWork;
 		};
+		EF7325B9DAA836A20407E65D /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 135D92C2583FCD7AA9286EB7 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 43BCE6C382A2C51EBE126A71;
+			remoteInfo = HonmaruShare;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		B711FC1C151B8D73DDD4EA8B /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				E7FA049E4B8C7EA6EA601141 /* HonmaruShare.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		01E650A6B739E69C5B34CA22 /* DisplayName.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayName.swift; sourceTree = "<group>"; };
@@ -233,6 +261,7 @@
 		36CEE60F6DA3442C0B0BCAF0 /* LiveEmailAuthTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveEmailAuthTests.swift; sourceTree = "<group>"; };
 		37993CA01E4D90B684CDF0B6 /* TeamTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamTests.swift; sourceTree = "<group>"; };
 		386D0C1CF181AD207E7129BB /* BundleLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundleLanguage.swift; sourceTree = "<group>"; };
+		3AB353A11399AE458516A430 /* ShareInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInput.swift; sourceTree = "<group>"; };
 		3C964D283D969331B172678F /* AIDataConsentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIDataConsentTests.swift; sourceTree = "<group>"; };
 		C2CD4DA1F7F74C15B33444AB /* NotificationReplyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationReplyTests.swift; sourceTree = "<group>"; };
 		3DC8F90AEE934D20322EA3F9 /* ChatService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatService.swift; sourceTree = "<group>"; };
@@ -268,6 +297,7 @@
 		6ECA8AB9AB7A18BEED856D4B /* WorkspaceSwitcherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSwitcherView.swift; sourceTree = "<group>"; };
 		6ED241773B334FDEFE8038B4 /* RelayDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayDecoder.swift; sourceTree = "<group>"; };
 		6F84E8680AEE5FAB69B6DCF4 /* Organization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Organization.swift; sourceTree = "<group>"; };
+		6FCECAAD0DDF48B7642172C9 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		7102BE7FCC986C8181BBCB81 /* ChatTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTests.swift; sourceTree = "<group>"; };
 		73AA7329DF1CA600EF8587EB /* AppAppearance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAppearance.swift; sourceTree = "<group>"; };
 		7450D18ED76C5843047AAF72 /* EmailSignInSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailSignInSheet.swift; sourceTree = "<group>"; };
@@ -294,12 +324,14 @@
 		87930F4FD757FE5157DCA1C6 /* Glass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Glass.swift; sourceTree = "<group>"; };
 		8809E61F75031670AB52EEDC /* DeleteAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeleteAccountView.swift; sourceTree = "<group>"; };
 		88107ED503D94F2D9910A0F7 /* CameraViewfinder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraViewfinder.swift; sourceTree = "<group>"; };
+		886C4F17B0AE97A432E7BA78 /* ShareSender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareSender.swift; sourceTree = "<group>"; };
 		893C6A0EF0BE688A3FF7653C /* WebAuthContextProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebAuthContextProvider.swift; sourceTree = "<group>"; };
 		8B06A56BB771A93A85F4826D /* ChatSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatSheets.swift; sourceTree = "<group>"; };
 		8C136F7DEDB74910B82DEFDD /* TikTokForWorkTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = TikTokForWorkTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		8DC83C320FA4447AE38B10C2 /* OnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingView.swift; sourceTree = "<group>"; };
 		8EDFCBBAEB2B173CE15D5EC6 /* EmailHTTPTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailHTTPTests.swift; sourceTree = "<group>"; };
 		90C4072B436581D5A87F9542 /* AIInputSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIInputSheet.swift; sourceTree = "<group>"; };
+		9230E7410AF8A26681DF0454 /* ShareSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareSession.swift; sourceTree = "<group>"; };
 		931AEB5A4CDE4467E7E6E036 /* ChatBookmarks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatBookmarks.swift; sourceTree = "<group>"; };
 		9435184CE8060003D9B0C6AF /* AgentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentTests.swift; sourceTree = "<group>"; };
 		9A20C47088BD0E9C4A863DBE /* AGUIEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AGUIEvent.swift; sourceTree = "<group>"; };
@@ -370,6 +402,7 @@
 		F730E3EE4A645506D73BEA35 /* ThreadService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadService.swift; sourceTree = "<group>"; };
 		F7ECEBFF02ADE4C8BDC137AD /* DailyReportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DailyReportTests.swift; sourceTree = "<group>"; };
 		F891B6C852EC8D9D6B0788DA /* HarnessAgentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessAgentsView.swift; sourceTree = "<group>"; };
+		F8DE145827B68A55222500AE /* HonmaruShare.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = HonmaruShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		F9886A04FEAB6F8715C6F353 /* ThreadServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadServiceTests.swift; sourceTree = "<group>"; };
 		F9D52191615B6250B63E923B /* OfflineSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineSyncTests.swift; sourceTree = "<group>"; };
 		FB0B95B386D4F381C6652A7F /* NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSettingsView.swift; sourceTree = "<group>"; };
@@ -392,6 +425,7 @@
 		0183DCFD32BD1A663D6132B5 /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				F8DE145827B68A55222500AE /* HonmaruShare.appex */,
 				BA38108D0FC0E79C981A23CB /* TikTokForWork.app */,
 				8C136F7DEDB74910B82DEFDD /* TikTokForWorkTests.xctest */,
 				81FD7B2290B764CFF9818A26 /* TikTokForWorkUITests.xctest */,
@@ -573,6 +607,7 @@
 				6ED241773B334FDEFE8038B4 /* RelayDecoder.swift */,
 				7604C9D84B97853F6E1EB19B /* SessionPolicy.swift */,
 				CED63FE3692D666375D4EF19 /* SessionStore.swift */,
+				9230E7410AF8A26681DF0454 /* ShareSession.swift */,
 				DDEB89B5EE82132E9932751D /* SSOService.swift */,
 				E816410D09244733684D3746 /* SubscriptionService.swift */,
 				F4B928720EBE41102B4E9A5C /* TeamService.swift */,
@@ -647,6 +682,7 @@
 			isa = PBXGroup;
 			children = (
 				F314528208CDCE01609E08F3 /* Config */,
+				F2D971A6162E23C4CE6F5801 /* HonmaruShare */,
 				0D66552077CBE38527164058 /* TikTokForWork */,
 				E9F8888B401902CB4E755D19 /* TikTokForWorkTests */,
 				D66D8AD80BAF9E333365964D /* TikTokForWorkUITests */,
@@ -713,6 +749,16 @@
 			path = TikTokForWorkTests;
 			sourceTree = "<group>";
 		};
+		F2D971A6162E23C4CE6F5801 /* HonmaruShare */ = {
+			isa = PBXGroup;
+			children = (
+				3AB353A11399AE458516A430 /* ShareInput.swift */,
+				886C4F17B0AE97A432E7BA78 /* ShareSender.swift */,
+				6FCECAAD0DDF48B7642172C9 /* ShareViewController.swift */,
+			);
+			path = HonmaruShare;
+			sourceTree = "<group>";
+		};
 		F314528208CDCE01609E08F3 /* Config */ = {
 			isa = PBXGroup;
 			children = (
@@ -776,10 +822,12 @@
 				90C8711A81F7C55A59F4F1DF /* Sources */,
 				8F078B0B967771819729D3BB /* Resources */,
 				032312CCFE8DFE009D20D414 /* Frameworks */,
+				B711FC1C151B8D73DDD4EA8B /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				877300247E752C120A09EB27 /* PBXTargetDependency */,
 			);
 			name = TikTokForWork;
 			packageProductDependencies = (
@@ -789,6 +837,23 @@
 			productName = TikTokForWork;
 			productReference = BA38108D0FC0E79C981A23CB /* TikTokForWork.app */;
 			productType = "com.apple.product-type.application";
+		};
+		43BCE6C382A2C51EBE126A71 /* HonmaruShare */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C2B8E4A99FEB5EC6BC33EAB2 /* Build configuration list for PBXNativeTarget "HonmaruShare" */;
+			buildPhases = (
+				A31B17603D3E4C1612743C72 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HonmaruShare;
+			packageProductDependencies = (
+			);
+			productName = HonmaruShare;
+			productReference = F8DE145827B68A55222500AE /* HonmaruShare.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -809,6 +874,9 @@
 						ProvisioningStyle = Automatic;
 					};
 					3ECF3122F6C22D5E631797BA = {
+						DevelopmentTeam = "";
+					};
+					43BCE6C382A2C51EBE126A71 = {
 						DevelopmentTeam = "";
 					};
 				};
@@ -835,6 +903,7 @@
 			projectRoot = "";
 			targets = (
 				3ECF3122F6C22D5E631797BA /* TikTokForWork */,
+				43BCE6C382A2C51EBE126A71 /* HonmaruShare */,
 				1CBE61568476C3517F2CF0E4 /* TikTokForWorkTests */,
 				0BD408C0FFF931E3786BBF31 /* TikTokForWorkUITests */,
 			);
@@ -1018,6 +1087,7 @@
 				5B95A22132423B093BAE71AF /* SentView.swift in Sources */,
 				5E1FAFEF07422599E7FAB84F /* SessionPolicy.swift in Sources */,
 				0AED7D88396FA52DF1F59258 /* SessionStore.swift in Sources */,
+				AD4BF47590F6DFBAE71B4CE7 /* ShareSession.swift in Sources */,
 				31C47D27EFA24C745F3B1327 /* SignedInView.swift in Sources */,
 				A1EFA955D678A89A565251CD /* SmitheryAppsSection.swift in Sources */,
 				2A3438B49D2EFB7873404950 /* SourceChip.swift in Sources */,
@@ -1043,6 +1113,18 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A31B17603D3E4C1612743C72 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				851134BC37A915BE549B56FF /* ChatService.swift in Sources */,
+				2C72EE15374087E83F3CEE57 /* ShareInput.swift in Sources */,
+				1BACDE73E377BBD42376D933 /* ShareSender.swift in Sources */,
+				201C4D975A2C69DF2BEC4398 /* ShareSession.swift in Sources */,
+				E774A756441C7996DC3078D3 /* ShareViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1050,6 +1132,11 @@
 			isa = PBXTargetDependency;
 			target = 3ECF3122F6C22D5E631797BA /* TikTokForWork */;
 			targetProxy = E104216C58C8F092AF4BA4F2 /* PBXContainerItemProxy */;
+		};
+		877300247E752C120A09EB27 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 43BCE6C382A2C51EBE126A71 /* HonmaruShare */;
+			targetProxy = EF7325B9DAA836A20407E65D /* PBXContainerItemProxy */;
 		};
 		9FDC0C4EB533D7CE90907F04 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
@@ -1114,6 +1201,32 @@
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.9;
+			};
+			name = Release;
+		};
+		0DC9854B8BE102D4FE8C9A44 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 25118BB93999691339E80C91 /* Base.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = HonmaruShare/Share.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Distribution";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = HonmaruShare/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.3.14;
+				PRODUCT_BUNDLE_IDENTIFIER = com.honmaru.ai.share;
+				PROVISIONING_PROFILE_SPECIFIER = "HonmaruShare AppStore";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) SHARE_EXTENSION";
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
 		};
@@ -1255,6 +1368,29 @@
 			};
 			name = Debug;
 		};
+		A6C694CC0CF826859A8B2B3F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 25118BB93999691339E80C91 /* Base.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = HonmaruShare/Share.entitlements;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = HonmaruShare/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.3.14;
+				PRODUCT_BUNDLE_IDENTIFIER = com.honmaru.ai.share;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) SHARE_EXTENSION";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
 		AD4582368D1D60C3AD87E9B3 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1323,6 +1459,15 @@
 			buildConfigurations = (
 				D8F72FF064127B8DA22D3CD8 /* Debug */,
 				F28F28D9B1C75DA1962E7640 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C2B8E4A99FEB5EC6BC33EAB2 /* Build configuration list for PBXNativeTarget "HonmaruShare" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A6C694CC0CF826859A8B2B3F /* Debug */,
+				0DC9854B8BE102D4FE8C9A44 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

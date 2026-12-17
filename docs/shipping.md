@@ -47,13 +47,15 @@ one already there.
 
 | Secret | Where it comes from |
 |--------|---------------------|
-| `ASC_KEY_ID` | App Store Connect → Users and Access → Integrations → App Store Connect API |
-| `ASC_ISSUER_ID` | Same page |
-| `ASC_KEY_P8` | The `.p8` file's contents. Apple lets you download it exactly once |
-| `DEVELOPMENT_TEAM` | Your 10-character team id |
-| `DIST_CERT_P12` | `base64 -i dist.p12 \| pbcopy` |
-| `DIST_CERT_PASSWORD` | The password that `.p12` was exported with |
-| `PROVISIONING_PROFILE` | `base64 -i "HonmaruAI AppStore.mobileprovision" \| pbcopy` |
+| `APPLE_API_KEY_ID` | App Store Connect → Users and Access → Integrations → App Store Connect API |
+| `APPLE_API_ISSUER` | Same page |
+| `APPLE_API_KEY_P8` | The `.p8` file's contents. Apple lets you download it exactly once |
+| `IOS_DIST_CERT_P12` | `base64 -i dist.p12 \| pbcopy` |
+| `IOS_DIST_CERT_PASSWORD` | The password that `.p12` was exported with |
+| `IOS_PROVISIONING_PROFILE` | `base64 -i "HonmaruAI AppStore.mobileprovision" \| pbcopy` |
+| `IOS_SHARE_PROVISIONING_PROFILE` | Base64 of HonmaruShare AppStore.mobileprovision |
+
+Register [both identifiers and profiles](app-store-release.md#share-extension-signing) first.
 
 If the certificate and profile do not exist yet, create them once by following
 [app-store-release.md](app-store-release.md#create-the-distribution-certificate-and-profile),
@@ -65,9 +67,9 @@ then export what you already have on the Mac:
 openssl pkcs12 -export -inkey dist.key -in dist.pem -out dist.p12 \
   -passout pass:CHANGEME -macalg sha1 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES
 
-base64 -i dist.p12 | pbcopy                                    # → DIST_CERT_P12
-base64 -i ~/Library/MobileDevice/Provisioning\ Profiles/*.mobileprovision | pbcopy
-                                                               # → PROVISIONING_PROFILE
+base64 -i dist.p12 | pbcopy                              # IOS_DIST_CERT_P12
+base64 -i "HonmaruAI AppStore.mobileprovision" | pbcopy   # IOS_PROVISIONING_PROFILE
+base64 -i "HonmaruShare AppStore.mobileprovision" | pbcopy # IOS_SHARE_PROVISIONING_PROFILE
 ```
 
 > **This workflow has never run.** It performs the same steps

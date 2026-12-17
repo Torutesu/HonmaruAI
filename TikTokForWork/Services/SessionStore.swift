@@ -47,7 +47,10 @@ enum SessionStore {
 
     static var sessionToken: String? {
         get { read(Key.sessionToken) }
-        set { write(newValue, key: Key.sessionToken) }
+        set {
+            ShareSession.clear()
+            write(newValue, key: Key.sessionToken)
+        }
     }
 
     /// The organization an email session belongs to. A GitHub session gets its
@@ -149,6 +152,7 @@ enum SessionStore {
     ]
 
     static func clear() {
+        ShareSession.clear()
         clearedKeys.forEach { delete($0) }
     }
 
