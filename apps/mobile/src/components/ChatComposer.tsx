@@ -58,10 +58,15 @@ export function ChatComposer({ org, channel, thread, sent }: {
       await api.request('/channels/messages', { method: 'POST', body: {
         orgId: org, channel, ...sendDraft(draft.text, thread, draft.both, ids, draft.id),
       } })
-      const saved = await loadDraft(org, box)
-      if (saved && JSON.parse(saved).id === draft.id) {
+      // The message is sent. Tidying the draft must not report it as failed.
+      try {
+        const saved = await loadDraft(org, box)
+        if (saved && JSON.parse(saved).id === draft.id) {
+          if (live.current) update(empty())
+          else await saveDraft(org, box, '')
+        }
+      } catch {
         if (live.current) update(empty())
-        else await saveDraft(org, box, '')
       }
       if (live.current) sent()
     } catch (e) {
