@@ -1499,7 +1499,19 @@ enum ChatPhotos {
                             continuation.resume(returning: data)
                         }
                     }
-                    if let data { return data }
+                    // UIKit's own com.apple.uikit.image is an archived
+                    // UIImage, not image bytes: skip anything ImageIO
+                    // cannot name and try the next type.
+                    if let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
+                       CGImageSourceGetType(source) != nil { return data }
+                }
+                if provider.canLoadObject(ofClass: UIImage.self) {
+                    let image: UIImage? = await withCheckedContinuation { continuation in
+                        _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                            continuation.resume(returning: object as? UIImage)
+                        }
+                    }
+                    if let image { return await Task.detached(priority: .userInitiated) { image.pngData() }.value }
                 }
                 return nil
             }
