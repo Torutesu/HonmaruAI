@@ -2,18 +2,26 @@
 
 The React Native app for iOS and Android from
 `docs/architecture/discord-model-platform-plan.md` §11–12. It shares its
-logic with the web through `packages/core` (API client, channel sync,
+logic with the web through `packages/core` (API client,
 @mention rules) and `packages/protocol` (the API's shapes); only the views are
 its own.
 
-What it does today: sign in with an emailed code or with Apple (iOS), the
-workspace's channels with unread counts, and a channel's messages (FlashList
-v2) with sending, older pages, and catching up when the app comes back to the
-front — all over `/v2`, the per-workspace Durable Object (PoC-A). Push and
-links into the app: see below.
+Chat uses the same `/channels` history, file uploads, edits and read positions
+as the web and native clients. The separate experimental `/v2` store cannot
+attach or edit these messages. Workspaces enabled for `WORKSPACE_V2` can open
+Earlier workspace chat under each channel to see their original test history,
+drafts and unread counts. The two histories remain separate.
+The list marks unread channels with a dot. Drafts keep captions and references
+to local cache files by account, workspace, conversation and thread. If the
+OS evicts a file, select it again. Single-message deletion needs the Worker
+route `DELETE /channels/messages/single` and never falls back to thread deletion.
 
-`/v2` is off in production unless `WORKSPACE_V2` names the workspace. Point
-`expo.extra.apiBase` in `app.json` at staging, or enable a test workspace.
+Tap Shared to browse photos, files and links across messages and replies.
+This needs the Worker gallery endpoint from #1227.
+
+Incoming shares require a development build with the Expo Sharing plugin and
+the Expo app's own iOS App Group. Choose a destination while signed in, review
+the draft, then tap Send. Expo Go cannot register the share extension.
 
 ## Run it
 
@@ -29,8 +37,8 @@ CI=1 npx expo export --platform ios --platform android   # what CI bundles
 
 The iOS PoC bundle id is `com.honmaru.ai.poc`, so it installs beside the App Store
 app. Android uses `com.honmaru.ai`, matching the registered Play Console app.
-This package identity does not imply production readiness: the client still
-requires a workspace enabled for `/v2` and device testing before public release.
+This package identity does not imply production readiness: device testing is still
+required before public release.
 
 ## Android internal release
 
