@@ -349,3 +349,40 @@ test("the gallery keeps files and links in retained replies but drops the delete
   const page = await (await get("/channels/details?" + q({ orgId: ORG, channel, shared: "1" }), mika)).json();
   expect(page.items).toEqual([expect.objectContaining({ id: reply, parentId: root, links: ["https://kept.test"], files: [expect.objectContaining({ id: "kept" })] })]);
 });
+
+test("a gallery page with a cursor keeps reading past filtered links until it holds an item", async () => {
+  const channel = "b:cafe";
+  const at = (i) => new Date(Date.UTC(2026, 8, 1) + i * 1000).toISOString();
+  const shared = await say(channel, "mika", "https://example.org/kept", at(0));
+  // Newer than the shared link: signed addresses the gallery drops, and plain talk.
+  for (let i = 1; i <= 6; i++) await say(channel, "toru", i % 2 ? `https://cdn.test/f?e=1&s=sig${i}` : `note ${i}`, at(i));
+  const page = (params = {}) => get("/channels/details?" + q({ orgId: ORG, channel, shared: "1", limit: "1", ...params }), mika);
+  const first = await (await page()).json();
+  expect(first.items.map(item => item.id)).toEqual([shared]);
+  expect(first.nextCursor).toBeNull();
+});
+
+test("a gallery request stops reading at its scan limit and hands back a cursor", async () => {
+  const { sharedItems, SHARED_SCAN_LIMIT } = await import("../src/channelDetails.js");
+  const channel = "b:cafe";
+  const base = Date.UTC(2026, 8, 1);
+  const old = await say(channel, "mika", "https://example.org/old", new Date(base).toISOString());
+  const rows = [];
+  for (let i = 1; i <= SHARED_SCAN_LIMIT + 5; i++) rows.push([`talk-${i}`, new Date(base + i * 1000).toISOString()]);
+  for (let i = 0; i < rows.length; i += 50) {
+    await env.DB.batch(rows.slice(i, i + 50).map(([id, time]) => env.DB.prepare("INSERT INTO channel_messages(id,org_id,channel,author_login,kind,body,created_at) VALUES(?1,?2,?3,'toru','message','plain talk',?4)").bind(id, ORG, channel, time)));
+  }
+  let reads = 0;
+  const counting = new Proxy(env.DB, { get(db, key) {
+    if (key !== "prepare") return db[key].bind(db);
+    return (sql) => { if (/FROM channel_messages m\s+WHERE m.org_id=\?1 AND m.channel=\?2/.test(sql)) reads += 1; return db.prepare(sql); };
+  } });
+  const first = await sharedItems(counting, ORG, channel, [], { limit: 24, before: null });
+  expect(first.items).toEqual([]);
+  expect(first.nextCursor).toBeTruthy();
+  expect(reads).toBeGreaterThan(1);
+  const cursor = JSON.parse(atob(first.nextCursor.replace(/-/g, "+").replace(/_/g, "/")));
+  const second = await sharedItems(env.DB, ORG, channel, [], { limit: 24, before: cursor });
+  expect(second.items.map(item => item.id)).toEqual([old]);
+  expect(second.nextCursor).toBeNull();
+});

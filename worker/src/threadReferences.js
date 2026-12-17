@@ -1,4 +1,4 @@
-import { getMessage } from "./channels.js";
+import { getMessage, threadReadable } from "./channels.js";
 import { filesFor, toFile } from "./files.js";
 
 // Only canonical internal app links in this workspace are references.
@@ -19,7 +19,7 @@ export async function threadReferences(db, orgId, key, id, userId, after = null)
   if (after !== null && (!/^\d{1,15}$/.test(after) || !Number.isSafeInteger(Number(after))))
     return { error: "Invalid reference cursor.", status: 400 };
   const root = await getMessage(db, orgId, id);
-  if (!root || root.deleted_at || root.parent_id || root.channel !== key)
+  if (!await threadReadable(db, orgId, root, key))
     return { error: "No such thread.", status: 404 };
   const { results = [] } = await db.prepare(`SELECT rowid AS position, id, body FROM channel_messages
     WHERE org_id=?1 AND channel=?2 AND (id=?3 OR parent_id=?3)

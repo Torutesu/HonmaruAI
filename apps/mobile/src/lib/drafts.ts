@@ -21,7 +21,9 @@ async function index(): Promise<string[]> {
 export async function loadDraft(orgId: string, channel: string, store: Store = 'chat'): Promise<string> {
   const key = keyOf(orgId, channel, store)
   if (current.has(key)) return current.get(key)!
-  const saved = await SecureStore.getItemAsync(key)
+  // A draft the keychain cannot read (a locked device, a damaged item) is
+  // no draft: it must never turn into an error for what the person did.
+  const saved = await SecureStore.getItemAsync(key).catch(() => null)
   return current.get(key) ?? saved ?? ''
 }
 

@@ -104,9 +104,11 @@ function checked(result) {
   return result;
 }
 
+// A reply's file stays readable while the reply does, including under a starter
+// deleted on its own (keep_replies), as files.js LIVE_FILE_SOURCE has it.
 export async function readableFile(env, actor, fileId) {
   const row = await env.DB.prepare(`SELECT f.* FROM message_files f WHERE f.org_id=?1 AND f.id=?2 AND (
-    (f.message_id IS NULL AND f.uploader=?3) OR EXISTS (SELECT 1 FROM channel_messages m WHERE m.org_id=f.org_id AND m.id=f.message_id AND m.channel=f.channel AND m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM channel_messages p WHERE p.org_id=m.org_id AND p.id=m.parent_id AND p.channel=m.channel AND p.deleted_at IS NULL))))`).bind(actor.orgId, fileId, actor.login).first();
+    (f.message_id IS NULL AND f.uploader=?3) OR EXISTS (SELECT 1 FROM channel_messages m WHERE m.org_id=f.org_id AND m.id=f.message_id AND m.channel=f.channel AND m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM channel_messages p WHERE p.org_id=m.org_id AND p.id=m.parent_id AND p.channel=m.channel AND (p.deleted_at IS NULL OR p.keep_replies=1)))))`).bind(actor.orgId, fileId, actor.login).first();
   if (!row) throw new McpInputError('No such file.');
   const members = await listMembers(env.DB, actor.orgId, actor.githubId);
   const view = viewOf(row.channel, actor.login, members, await accessFor(env.DB, actor.orgId, actor.login));
@@ -196,7 +198,7 @@ export async function callContentTool(env, actor, name, args = {}, request, ctx)
         AND ((f.message_id IS NULL AND f.uploader=?2) OR EXISTS (
           SELECT 1 FROM channel_messages m WHERE m.org_id=f.org_id AND m.id=f.message_id AND m.channel=f.channel
             AND m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS (
-              SELECT 1 FROM channel_messages p WHERE p.org_id=m.org_id AND p.id=m.parent_id AND p.channel=m.channel AND p.deleted_at IS NULL))))
+              SELECT 1 FROM channel_messages p WHERE p.org_id=m.org_id AND p.id=m.parent_id AND p.channel=m.channel AND (p.deleted_at IS NULL OR p.keep_replies=1)))))
       ORDER BY f.id LIMIT ?6`).bind(actor.orgId, actor.login, after, `%${escaped}%`, context.resolved?.key || null, (args.limit || 30) + 1).all()).results || [];
     const selected = rows.slice(0, args.limit || 30);
     return mcpResult({ files: selected.map(row => fileInfo(row, env, request)), nextCursor: rows.length > selected.length ? btoa(JSON.stringify(selected.at(-1).id)) : null });

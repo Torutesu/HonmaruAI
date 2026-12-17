@@ -630,6 +630,19 @@ export async function getMessage(db, orgId, id) {
     .first();
 }
 
+/// Whether a thread can still be read from this starter: the starter is live,
+/// or a single-message deletion took it (keep_replies) and a reply is still
+/// live — the same rule listThread and LIVE_FILE_SOURCE apply. Only replies
+/// are readable then; the starter's own words are already blanked. Posting
+/// under such a starter stays refused (postMessage's thread_gone).
+export async function threadReadable(db, orgId, root, key = root?.channel) {
+  if (!root || root.parent_id || root.channel !== key) return false;
+  if (!root.deleted_at) return true;
+  if (!root.keep_replies) return false;
+  return Boolean(await db.prepare("SELECT 1 FROM channel_messages WHERE org_id = ?1 AND parent_id = ?2 AND channel = ?3 AND deleted_at IS NULL LIMIT 1")
+    .bind(orgId, root.id, root.channel).first());
+}
+
 /// Current reference sources in one already-authorized channel. An interrupted
 /// thread unsend cannot expose a late child whose root is no longer live.
 export async function referenceMessages(db, orgId, key, ids) {

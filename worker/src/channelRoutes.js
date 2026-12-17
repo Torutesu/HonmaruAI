@@ -74,7 +74,7 @@ import { custom as customEvent } from "./agui/events.js";
 import {
   resolveChannel, listMessages, postMessage, getMessage, linkCard, transcriptUpTo, channelActivity,
   viewOf, asksTheAI, asksForDecision, withoutAI, MAX_MESSAGE_CHARS,
-  present, referenceMessages, listThread, threadPageRequest, listPins, editMessage, deleteMessage, toggleReaction, setPinned, setPreviewsHidden,
+  present, referenceMessages, listThread, threadReadable, threadPageRequest, listPins, editMessage, deleteMessage, toggleReaction, setPinned, setPreviewsHidden,
   markRead, markUnreadFrom, markActivitySeen, readThreadsSeenInActivity, readsFor, activityFeed, searchMessages, threadsFor, roomThreads,
 } from "./channels.js";
 import { safe } from "./log.js";
@@ -2199,7 +2199,7 @@ export async function handleChannels(request, env, url, { route, after }) {
       WHERE t.org_id=?1 AND t.message_id=?2 AND t.channel=?3 AND t.agent_id=substr(m.author_login,7)
         AND m.deleted_at IS NULL AND m.kind='agent' AND m.author_login LIKE 'agent:%'
         AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM channel_messages root
-          WHERE root.org_id=m.org_id AND root.id=m.parent_id AND root.channel=m.channel AND root.deleted_at IS NULL))
+          WHERE root.org_id=m.org_id AND root.id=m.parent_id AND root.channel=m.channel AND (root.deleted_at IS NULL OR root.keep_replies = 1)))
         AND EXISTS (SELECT 1 FROM users u JOIN memberships wm ON wm.user_github_id=u.github_id
           WHERE wm.org_id=t.org_id AND u.login=?4 AND LOWER(COALESCE(wm.role,'guest'))!='guest')
         AND (a.owner_login=?4 OR (a.scope='team' AND (
@@ -2983,7 +2983,10 @@ export async function handleChannels(request, env, url, { route, after }) {
     if (who.denied) return who.denied;
     const row = await getMessage(env.DB, orgId, String(url.searchParams.get("messageId") || "").slice(0, 80));
     const members = row ? await listMembers(env.DB, orgId, who.session.github_id) : [];
-    const view = row && !row.deleted_at ? viewOf(row.channel, who.user.login, members, await accessFor(env.DB, orgId, who.user.login)) : null;
+    // A starter deleted on its own still leads to the replies kept under it;
+    // the answer names only where the thread is, never the starter's words.
+    const reachable = row && (!row.deleted_at || await threadReadable(env.DB, orgId, row));
+    const view = reachable ? viewOf(row.channel, who.user.login, members, await accessFor(env.DB, orgId, who.user.login)) : null;
     if (!view) return json({ message: "No such message." }, 404);
     return json({ view, id: row.id, parentId: row.parent_id || null });
   }

@@ -22505,6 +22505,34 @@
         }
       }
     },
+    "Reply not sent. Tap to open the conversation in Honmaru.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信できませんでした。タップして Honmaru で会話を開いてください。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Respuesta no enviada. Toca para abrir la conversación en Honmaru."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réponse non envoyée. Touchez pour ouvrir la conversation dans Honmaru."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antwort nicht gesendet. Tippe, um die Unterhaltung in Honmaru zu öffnen."
+          }
+        }
+      }
+    },
     "Reply": {
       "localizations": {
         "ja": {
@@ -42307,6 +42335,62 @@
           "stringUnit": {
             "state": "translated",
             "value": "Noch keine geteilten Inhalte"
+          }
+        }
+      }
+    },
+    "Nothing shared in recent messages": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近のメッセージには共有されたものはありません"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se ha compartido nada en los mensajes recientes"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rien n'a été partagé dans les messages récents"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In den letzten Nachrichten wurde nichts geteilt"
+          }
+        }
+      }
+    },
+    "Look further back": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "さらにさかのぼる"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buscar más atrás"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remonter plus loin"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weiter zurückgehen"
           }
         }
       }

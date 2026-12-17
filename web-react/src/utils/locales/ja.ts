@@ -1144,6 +1144,8 @@ const table: Record<string, string> = {
   'Photos, files and links': '写真、ファイル、リンク',
   'Could not load shared items.': '共有された項目を読み込めませんでした。',
   'Nothing shared yet': 'まだ何も共有されていません',
+  'Nothing shared in recent messages': '最近のメッセージには共有されたものはありません',
+  'Look further back': 'さらにさかのぼる',
   'Attachments': '添付',
   'Automations ({n})': '自動化（{n}）',
   'Members': 'メンバー',

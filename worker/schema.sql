@@ -635,9 +635,6 @@ CREATE TABLE IF NOT EXISTS channel_messages (
   body          TEXT NOT NULL,
   card_id       TEXT,
   created_at    TEXT NOT NULL,
-  /* Only an explicit single-message deletion leaves a readable thread.
-     An interrupted bulk deletion must never expose remaining replies. */
-  keep_replies  INTEGER NOT NULL DEFAULT 0,
   edited_at     TEXT,
   deleted_at    TEXT,
   parent_id     TEXT,
@@ -660,7 +657,11 @@ CREATE TABLE IF NOT EXISTS channel_messages (
   /* Said by an agent for a person who was mentioned (proxy.js): whose
      agent it is, so it reads as theirs and never as them. */
   on_behalf_of  TEXT,
-  automation_offer_id TEXT
+  automation_offer_id TEXT,
+  /* Only an explicit single-message deletion leaves a readable thread.
+     An interrupted bulk deletion must never expose remaining replies.
+     Last, where migrations.sql's ALTER appends it on older databases. */
+  keep_replies  INTEGER NOT NULL DEFAULT 0
 );
 /* The index for `client_id` is in migrations.sql, after the ALTER that adds
    it, for the same reason as `ref` above. */

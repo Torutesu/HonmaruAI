@@ -283,6 +283,24 @@ test("references exclude deleted messages, unsent files and files from another r
   expect((await call(url, toru)).status).toBe(404);
 });
 
+test("search and references stay open on replies kept after their starter alone was deleted", async () => {
+  const root = await say(toru, "Starter needle secret");
+  const reply = await say(mika, "Reply needle", root.id);
+  const removeOne = (token, messageId) => call("/channels/messages/single", token, { method: "DELETE", body: { orgId: ORG, channel: "b:cafe", messageId } });
+  expect((await removeOne(toru, root.id)).status).toBe(200);
+  const where = `orgId=${encodeURIComponent(ORG)}&channel=b:cafe&messageId=${root.id}`;
+  const search = await call(`/channels/thread/search?${where}&q=needle`, kenji);
+  expect(search.status).toBe(200);
+  const found = await search.json();
+  expect(found.messages.map(m => m.id)).toEqual([reply.id]);
+  expect(JSON.stringify(found)).not.toContain("secret");
+  expect((await call(`/channels/thread/references?${where}`, kenji)).status).toBe(200);
+  // With the last reply gone, nothing is left to read there.
+  expect((await removeOne(mika, reply.id)).status).toBe(200);
+  expect((await call(`/channels/thread/search?${where}&q=needle`, kenji)).status).toBe(404);
+  expect((await call(`/channels/thread/references?${where}`, kenji)).status).toBe(404);
+});
+
 beforeEach(async () => {
   await env.DB.exec(schemaSql.replace(/\n/g, " "));
   const { createSession, upsertUser, upsertMembership, upsertBusiness } = await import("../src/db.js");

@@ -57,12 +57,13 @@ struct ShareSender {
             for file in input.files {
                 try Task.checkCancellation()
                 let uploaded = try await ChatService.upload(orgId: session.org, channel: destination.id, file: file.id,
-                                                            type: file.type, name: file.name, base: base)
+                                                            type: file.type, name: file.name,
+                                                            width: file.width, height: file.height, base: base)
                 ids.append(uploaded.id)
             }
             try Task.checkCancellation()
             let result = try await ChatService.send(orgId: session.org, channel: destination.id,
-                                                    body: input.link?.absoluteString ?? "", files: ids,
+                                                    body: input.body, files: ids,
                                                     clientId: ChatService.newClientId(), base: base)
             guard result.message != nil else { throw ShareError.uncertain }
         }

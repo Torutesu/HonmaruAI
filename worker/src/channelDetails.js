@@ -70,33 +70,62 @@ const LIVE = `m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS (
   SELECT 1 FROM channel_messages root WHERE root.org_id=m.org_id AND root.channel=m.channel
     AND root.id=m.parent_id AND root.parent_id IS NULL AND (root.deleted_at IS NULL OR root.keep_replies = 1)))`;
 
-/// Page by source message so a photo, document and link stay together.
-/// A page can be empty after URL validation. Its cursor still advances.
+// A message counts when it has a file or an address in it. Links are checked
+// again in linksIn(), which drops signed and credential-bearing addresses.
+const SHARED = `${LIVE} AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%' OR EXISTS (
+  SELECT 1 FROM message_files f WHERE f.org_id=m.org_id AND f.channel=m.channel AND f.message_id=m.id))`;
+
+/// The most messages one gallery request reads. No index can find shared
+/// items (a link is a LIKE on the body), so each request walks the
+/// conversation backwards in growing windows and stops here: a long
+/// conversation with little shared costs a bounded read per request, never
+/// its whole history.
+export const SHARED_SCAN_LIMIT = 1000;
+
+/// Page by source message so a photo, document and link stay together. A
+/// page holds up to `limit` items; it comes back short or empty, with a
+/// cursor, only when SHARED_SCAN_LIMIT messages were read without filling
+/// it. Without a cursor, nothing older is left.
 export async function sharedItems(db, orgId, key, members, { limit, before }) {
-  const { results } = await db.prepare(`
-    SELECT m.rowid AS position, m.id, m.parent_id, m.created_at, m.author_login, m.kind, m.body
-    FROM channel_messages m
-    WHERE m.org_id=?1 AND m.channel=?2 AND ${LIVE}
-      AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%' OR EXISTS (
-        SELECT 1 FROM message_files f WHERE f.org_id=m.org_id AND f.channel=m.channel AND f.message_id=m.id))
-      ${before ? "AND (m.created_at, m.rowid) < (?4, ?5)" : ""}
-    ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3
-  `).bind(orgId, key, limit + 1, ...(before || [])).all();
-  const rows = results.slice(0, limit);
-  const files = await filesFor(db, orgId, rows.map(row => row.id));
-  const items = await Promise.all(rows.map(async row => {
-    const own = (files.get(row.id) || []).filter(file => file.channel === key);
-    return {
-      id: row.id, parentId: row.parent_id, at: row.created_at,
-      authorName: row.kind === "ai" ? null : members.find(m => m.login === row.author_login)?.name ?? null,
-      files: await Promise.all(own.map(file => toFile(db, file))),
-      links: linksIn([row], members).map(link => link.url),
-    };
-  }));
-  const last = rows.at(-1);
-  const nextCursor = results.length > limit
+  const items = [];
+  let cursor = before || null, scanned = 0, more = true, last = null;
+  while (items.length < limit && more && scanned < SHARED_SCAN_LIMIT) {
+    const size = Math.min(SHARED_SCAN_LIMIT - scanned, Math.max(limit * 2, scanned));
+    // The window is read through idx_channel_messages; only shared rows carry
+    // their body out of it.
+    const { results = [] } = await db.prepare(`
+      SELECT position, id, parent_id, created_at, author_login, kind, CASE WHEN shared THEN body END AS body, shared FROM (
+        SELECT m.rowid AS position, m.id, m.parent_id, m.created_at, m.author_login, m.kind, m.body, (${SHARED}) AS shared
+        FROM channel_messages m
+        WHERE m.org_id=?1 AND m.channel=?2 ${cursor ? "AND (m.created_at, m.rowid) < (?4, ?5)" : ""}
+        ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3)
+      ORDER BY created_at DESC, position DESC
+    `).bind(orgId, key, size, ...(cursor || [])).all();
+    const files = await filesFor(db, orgId, results.filter(row => row.shared).map(row => row.id));
+    let stopped = -1;
+    for (let i = 0; i < results.length; i++) {
+      const row = results[i];
+      scanned += 1;
+      last = row;
+      if (!row.shared) continue;
+      const own = (files.get(row.id) || []).filter(file => file.channel === key);
+      const links = linksIn([row], members).map(link => link.url);
+      if (!own.length && !links.length) continue;
+      items.push({
+        id: row.id, parentId: row.parent_id, at: row.created_at,
+        authorName: row.kind === "ai" ? null : members.find(m => m.login === row.author_login)?.name ?? null,
+        files: await Promise.all(own.map(file => toFile(db, file))),
+        links,
+      });
+      if (items.length === limit) { stopped = i; break; }
+    }
+    const full = results.length === size;
+    more = stopped >= 0 ? stopped < results.length - 1 || full : full;
+    if (last) cursor = [last.created_at, last.position];
+  }
+  const nextCursor = more && last
     ? btoa(JSON.stringify([last.created_at, last.position])).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : null;
-  return { items: items.filter(item => item.files.length || item.links.length), nextCursor };
+  return { items, nextCursor };
 }
 
 /// Everything the details panel shows. `resolved` is the channel as

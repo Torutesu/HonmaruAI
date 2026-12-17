@@ -402,7 +402,7 @@ struct ChatCopyActions: View {
             let data = await store.readAttachment(file, origin: origin)
             guard store.isCurrent(origin), clipboard.changeCount == before else { return }
             guard let data, let type = UTType(mimeType: file.type), type.conforms(to: .image),
-                  CGImageSourceCreateWithData(data as CFData, nil) != nil else { failed = true; return }
+                  ChatPhotos.decodes(data) else { failed = true; return }
             clipboard.setData(data, forPasteboardType: type.identifier)
             Haptics.success()
         }

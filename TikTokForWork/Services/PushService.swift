@@ -144,17 +144,37 @@ final class PushService: NSObject, ObservableObject {
         ])
     }
 
-    private func replyFailure(retryId: String? = nil) async {
+    private enum ReplyFailure {
+        /// Kept, and worth trying again with the same clientId.
+        case retry(String)
+        /// Refused for good. The draft is gone; the conversation is a tap away.
+        case open(NotificationReply)
+        /// Nothing this sign-in can send.
+        case account
+    }
+
+    private func replyFailure(_ failure: ReplyFailure) async {
         let content = UNMutableNotificationContent()
         content.sound = .default
-        if let retryId {
+        var identifier = UUID().uuidString
+        var retryId: String?
+        switch failure {
+        case .retry(let id):
             content.body = String(localized: "Reply not confirmed. Expand to try again.")
             content.categoryIdentifier = Action.failed
-            content.userInfo = ["retryId": retryId]
-        } else {
+            content.userInfo = ["retryId": id]
+            identifier = id
+            retryId = id
+        case .open(let draft):
+            // No category: a tap goes the way a chat notification's does,
+            // to the conversation, where the reply can be written again.
+            content.body = String(localized: "Reply not sent. Tap to open the conversation in Honmaru.")
+            content.userInfo = draft.conversation
+            identifier = draft.clientId
+        case .account:
             content.body = String(localized: "Reply not sent. Check your account and workspace in Honmaru.")
         }
-        let request = UNNotificationRequest(identifier: retryId ?? UUID().uuidString, content: content, trigger: nil)
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         do { try await UNUserNotificationCenter.current().add(request) }
         catch { pendingRetry = retryId }
     }
@@ -175,11 +195,9 @@ final class PushService: NSObject, ObservableObject {
     }
 
     private func handleReply(action: String, retryId: String? = nil, input: NotificationReply? = nil) async {
-        guard let token = SessionStore.sessionToken, !token.isEmpty,
-              let account = SessionStore.accountID, let org = SessionStore.orgId,
-              let base = BackendURL.httpBase(from: AppConfig.relayURL),
-              SessionStore.aiConsentSession == SessionStore.consentMark(forSessionToken: token) else {
-            if action != UNNotificationDismissActionIdentifier { await replyFailure() }
+        let dismissed = action == UNNotificationDismissActionIdentifier
+        guard let token = SessionStore.sessionToken, !token.isEmpty else {
+            if !dismissed { await replyFailure(input.map(ReplyFailure.open) ?? .account) }
             return
         }
 
@@ -187,55 +205,90 @@ final class PushService: NSObject, ObservableObject {
         // text out of notification previews and bind retries to one sign-in.
         let defaults = UserDefaults.standard
         let prefix = "chat.draft.notification." + SessionStore.consentMark(forSessionToken: token) + "."
-        let draft: NotificationReply?
+        let draft: NotificationReply
         if let retryId {
             let key = prefix + retryId
-            if action == UNNotificationDismissActionIdentifier {
+            if dismissed {
                 defaults.removeObject(forKey: key)
                 return
             }
-            guard action == Action.retry,
-                  let data = defaults.data(forKey: key) else { await replyFailure(); return }
-            draft = try? JSONDecoder().decode(NotificationReply.self, from: data)
+            guard action == Action.retry, let data = defaults.data(forKey: key),
+                  let saved = try? JSONDecoder().decode(NotificationReply.self, from: data) else {
+                await replyFailure(.account)
+                return
+            }
+            draft = saved
         } else {
+            guard let input else {
+                if !dismissed { await replyFailure(.account) }
+                return
+            }
             draft = input
         }
-        guard let draft, draft.matches(account: account, workspace: org) else { await replyFailure(); return }
         let id = draft.clientId
         guard sending.insert(id).inserted else { return }
         defer { sending.remove(id) }
         let key = prefix + id
+        // Kept before anything that can fail, so every failure below can be
+        // tried again, or is dropped on purpose with the conversation offered.
         defaults.set(try? JSONEncoder().encode(draft), forKey: key)
+
+        guard let account = SessionStore.accountID,
+              let base = BackendURL.httpBase(from: AppConfig.relayURL),
+              SessionStore.aiConsentSession == SessionStore.consentMark(forSessionToken: token) else {
+            await replyFailure(.retry(id))
+            return
+        }
+        // Sent to the push's own workspace, which need not be the one open
+        // here; the open workspace is never switched for it.
+        guard draft.matches(account: account) else {
+            defaults.removeObject(forKey: key)
+            await replyFailure(.account)
+            return
+        }
 
         // Revalidate the captured credential, then post with that exact
         // credential. Never switch to a new login or present a reauth sheet.
+        // /me names only the session's active workspace, so membership of
+        // the push's workspace is the Worker's to check on the post.
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForResource = 8
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
+        let outcome: NotificationReply.Outcome
         do {
             let me = try await EmailAuthService.restore(token: token, baseURL: base, session: session)
             guard me.userID == account, me.login == SessionStore.currentUserID,
-                  SessionStore.sessionToken == token, SessionStore.accountID == account,
-                  SessionStore.orgId == org else { throw EmailAuthService.Failure.invalidSession }
+                  SessionStore.sessionToken == token, SessionStore.accountID == account else {
+                defaults.removeObject(forKey: key)
+                await replyFailure(.account)
+                return
+            }
             var request = URLRequest(url: base.appendingPathComponent("channels/messages"))
             request.httpMethod = "POST"
             request.setValue(token, forHTTPHeaderField: "x-session-token")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(draft.payload)
             let (data, result) = try await session.data(for: request)
-            struct Receipt: Decodable {
-                struct Message: Decodable { let id: String }
-                let message: Message
-            }
-            guard let http = result as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  !(try JSONDecoder().decode(Receipt.self, from: data)).message.id.isEmpty else {
-                throw EmailAuthService.Failure.unreachable
-            }
+            outcome = NotificationReply.outcome(status: (result as? HTTPURLResponse)?.statusCode ?? 0, body: data)
+        } catch EmailAuthService.Failure.invalidSession {
+            // This sign-in has ended; its drafts go with it.
+            outcome = .permanent
+        } catch {
+            outcome = .transient
+        }
+        switch outcome {
+        case .sent:
             defaults.removeObject(forKey: key)
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
-        } catch {
-            await replyFailure(retryId: defaults.data(forKey: key) == nil ? nil : id)
+        case .transient:
+            // Discarded from the app while this was on its way: nothing to retry.
+            await replyFailure(defaults.data(forKey: key) == nil ? .account : .retry(id))
+        case .permanent:
+            // Another try would be refused the same way, and a data rule's
+            // warning needs the app to confirm it: offer the conversation.
+            defaults.removeObject(forKey: key)
+            await replyFailure(.open(draft))
         }
     }
 

@@ -552,6 +552,8 @@ const table: Record<string, string> = {
   'Photos, files and links': 'Photos, fichiers et liens',
   'Could not load shared items.': 'Impossible de charger les éléments partagés.',
   'Nothing shared yet': 'Aucun élément partagé pour le moment',
+  'Nothing shared in recent messages': 'Rien n\'a été partagé dans les messages récents',
+  'Look further back': 'Remonter plus loin',
   'Attachments': 'Pièces jointes',
   'Automations ({n})': 'Automatisations ({n})',
   'Members': 'Membres',
