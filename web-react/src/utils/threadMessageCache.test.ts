@@ -202,3 +202,23 @@ it('an older-only read cannot make an expired latest page fresh on reopen', asyn
   expect(cache.get('b:a', 'root')!.replies.at(-1)?.id).toBe('101')
   expect(cache.fresh('b:a', 'root')).toBe(true)
 })
+it('keeps a deleted starter live and on reopen until the final reply goes', async () => {
+  const cache = new ThreadMessageCache()
+  const original = snapshot()
+  const parent = { ...original.parent, deleted: true, body: '', replyCount: 1 }
+  await cache.load('b:a', 'root', async () => ok(original))
+  cache.change(parent)
+  expect(cache.get('b:a', 'root')?.parent.deleted).toBe(true)
+  expect(await cache.load('b:a', 'root', async () => ok({ ...original, parent }), true)).toMatchObject({ parent, replies: original.replies })
+  cache.change({ ...parent, replyCount: 0 })
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+})
+it('uses a saved channel only after verifying the closed thread on reload', async () => {
+  const { closedThreadView } = await import('./threadMessageCache')
+  const root = { ...message('root'), deleted:true, replyCount:1 }
+  const read = vi.fn(async () => ({...snapshot(),parent:root}))
+  expect(await closedThreadView('root','b:a',read)).toBe('b:a')
+  expect(await closedThreadView('other','b:a',read)).toBeNull()
+  expect(await closedThreadView('root','b:a',async () => 'denied')).toBeNull()
+  expect(await closedThreadView('root','b:a',async () => ({...snapshot(),parent:{...root,replyCount:0}}))).toBeNull()
+})

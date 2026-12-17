@@ -4,6 +4,7 @@ import { useT } from '../utils/i18n'
 import type { ChannelMessage } from '../types/card'
 import { Icon, type IconName } from './Icon'
 import { EmojiPicker, EmojiGlyph } from './MessageParts'
+import { MessageFiles } from './Attachments'
 import { Avatar } from './Avatar'
 import type { MenuEntry } from './RowMenu'
 import { messageMenuEntries, type MessageMenuActions } from '../utils/messageMenu'
@@ -209,16 +210,16 @@ export const PeoplePicker: React.FC<{
 }
 
 /// Forward a message into another conversation, with a word of your own.
-/// From a conversation with a closed door — a DM, a group, a private
-/// channel — only a link goes: whoever can read the original opens it, and
-/// nobody else learns what it said.
 export const ForwardSheet: React.FC<{
   message: ChannelMessage
+  base: string
   closed: boolean
   places: Array<{ view: string; name: string; kind: 'channel' | 'person' | 'group'; private?: boolean }>
   onClose: () => void
-  onSend: (to: string, comment: string) => Promise<boolean>
-}> = ({ message, closed, places, onClose, onSend }) => {
+  onSend: (to: string, comment: string, show: boolean) => Promise<boolean>
+}> = ({ message, base, closed, places, onClose, onSend }) => {
+  const [show, setShow] = React.useState(!closed)
+  const [failed, setFailed] = React.useState(false)
   const t = useT()
   const [q, setQ] = React.useState('')
   const [to, setTo] = React.useState<string | null>(null)
@@ -229,10 +230,16 @@ export const ForwardSheet: React.FC<{
   return (
     <Sheet label={t('Forward')} onClose={onClose} className="people forward">
       <p className="msheet-title">{t('Forward')}</p>
-      <p className="msheet-sub">{closed
-        ? t('This is from a private conversation, so only a link goes. Whoever can read the original can open it.')
-        : t('The message goes with a line saying where it came from, and a link to it.')}</p>
-      <blockquote className="msheet-quote">{message.body.length > 240 ? `${message.body.slice(0, 240)}…` : message.body || '📎'}</blockquote>
+      {closed && <fieldset className="msheet-share" disabled={busy}>
+        <label><input type="radio" name="forward" checked={!show} onChange={() => setShow(false)} /> {t('Only show link')}</label>
+        <label><input type="radio" name="forward" checked={show} onChange={() => setShow(true)} /> {t('Show message')}</label>
+      </fieldset>}
+      <p className="msheet-sub">{show
+        ? t('The message goes with a line saying where it came from, and a link to it.')
+        : t('This is from a private conversation, so only a link goes. Whoever can read the original can open it.')}</p>
+      {show && message.body && <blockquote className="msheet-quote">{message.body}</blockquote>}
+      {show && !!message.files?.length && <div className="msheet-files"><MessageFiles base={base} files={message.files}/></div>}
+      {failed && <p role="alert">{t('That did not send. Try again.')}</p>}
       <label className="msheet-search">
         <Icon name="search" size={16} />
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('Find a conversation')} aria-label={t('Find a conversation')} />
@@ -252,7 +259,9 @@ export const ForwardSheet: React.FC<{
       <button type="button" className="msheet-go" disabled={!to || busy} data-forward-send="1" onClick={async () => {
         if (!to) return
         setBusy(true)
-        const ok = await onSend(to, comment.trim())
+        setFailed(false)
+        const ok = await onSend(to, comment.trim(), show)
+        setFailed(!ok)
         setBusy(false)
         if (ok) onClose()
       }}>{busy ? t('Sending…') : t('Forward')}</button>

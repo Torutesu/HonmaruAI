@@ -9,7 +9,7 @@ export async function pendingMessageDelete(browser, web, phone) {
   let nativeDialogs = 0
   page.on('dialog', dialog => { nativeDialogs++; void dialog.dismiss() })
   page.on('request', request => {
-    if (request.method() === 'DELETE' && new URL(request.url()).pathname === '/channels/messages') deletes.push(request)
+    if (request.method() === 'DELETE' && new URL(request.url()).pathname === '/channels/messages/single') deletes.push(request)
   })
   await page.route('**/channels/messages', async route => {
     const request = route.request()
@@ -98,19 +98,23 @@ export async function pendingMessageDelete(browser, web, phone) {
     if (deletes.length !== 0) throw new Error('the approval question sent a delete before confirmation')
     // Start observing only after the question is visible and its no-delete
     // check has passed, so an earlier request cannot satisfy this waiter.
-    const approvedDelete = page.waitForResponse(response => new URL(response.url()).pathname === '/channels/messages' && response.request().method() === 'DELETE').catch(() => null)
+    const approvedDelete = page.waitForResponse(response => new URL(response.url()).pathname === '/channels/messages/single' && response.request().method() === 'DELETE').catch(() => null)
     await page.click('[data-delete-confirm]')
     const approvedResponse = await approvedDelete
     if (!approvedResponse?.ok() || approvedResponse.request().postDataJSON()?.messageId !== approved.id) throw new Error('confirmation did not delete the acknowledged pending message')
     await page.waitForSelector(approved.row, { state: 'detached', timeout: 10000 })
     if (deletes.length !== 1) throw new Error('confirmation sent an unexpected number of deletes')
 
-    const removed = page.waitForResponse(response => new URL(response.url()).pathname === '/channels/messages' && response.request().method() === 'DELETE').catch(() => null)
-    const shifted = await queueDeletion('pending keyboard skip', true)
+    // ⇧⌫ asks too now: deleting one message always asks, on every app.
+    const shifted = await queueDeletion('pending keyboard shift', true)
+    await page.waitForSelector('.cl-delete-dialog [data-delete-preview]:has-text("pending keyboard shift")', { timeout: 10000 })
+      .catch(() => { throw new Error('Shift+Backspace did not ask after the pending send') })
+    if (deletes.length !== 1) throw new Error('Shift+Backspace sent a delete before confirmation')
+    const removed = page.waitForResponse(response => new URL(response.url()).pathname === '/channels/messages/single' && response.request().method() === 'DELETE').catch(() => null)
+    await page.click('[data-delete-confirm]')
     const deletion = await removed
-    if (!deletion?.ok() || deletion.request().postDataJSON()?.messageId !== shifted.id) throw new Error('Shift+Backspace did not delete the acknowledged pending message')
+    if (!deletion?.ok() || deletion.request().postDataJSON()?.messageId !== shifted.id) throw new Error('confirming Shift+Backspace did not delete the acknowledged pending message')
     await page.waitForSelector(shifted.row, { state: 'detached', timeout: 10000 })
-    if (await page.$('[data-delete-confirm]')) throw new Error('Shift+Backspace asked after the pending send')
     if (deletes.length !== 2 || nativeDialogs) throw new Error('unexpected delete request or native dialog')
   } finally {
     for (const gate of releases.values()) { gate.releaseSend(); gate.releaseReply() }

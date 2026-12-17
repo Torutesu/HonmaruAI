@@ -587,3 +587,25 @@ test("an upload whose bytes do not arrive whole leaves no row behind", async () 
   expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM message_files").first()).n).toBe(0);
   expect(await stored()).toBe(0);
 });
+
+test("deleting only the starter revokes its file and keeps the reply file through cleanup", async () => {
+  const channel = "b:cafe";
+  const first = (await (await upload(toru, channel)).json()).file;
+  const second = (await (await upload(mika, channel)).json()).file;
+  const parent = (await (await say(toru, channel, "Draft", [first.id])).json()).message;
+  const headers = token => auth(token, { "content-type": "application/json" });
+  const reply = await call("/channels/messages", {
+    method: "POST", headers: headers(mika),
+    body: JSON.stringify({ orgId: ORG, channel, parentId: parent.id, body: "Answer", files: [second.id] }),
+  });
+  expect(reply.status).toBe(201);
+  const removed = await call("/channels/messages/single", {
+    method: "DELETE", headers: headers(toru),
+    body: JSON.stringify({ orgId: ORG, channel, messageId: parent.id }),
+  });
+  expect(removed.status).toBe(200);
+  const { sweepDeletedFiles } = await import("../src/files.js");
+  expect(await sweepDeletedFiles(env)).toBe(0);
+  expect((await call(first.url, {})).status).toBe(404);
+  expect((await call(second.url, {})).status).toBe(200);
+});

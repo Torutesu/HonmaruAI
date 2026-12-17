@@ -5,6 +5,18 @@ import ImageIO
 import AVFoundation
 import UniformTypeIdentifiers
 
+extension View {
+    func confirmMessageDeletion(_ selection: Binding<ChatMessage?>, store: ChatStore) -> some View {
+        confirmationDialog("Delete this message? This cannot be undone.", isPresented: Binding(
+            get: { selection.wrappedValue != nil },
+            set: { if !$0 { selection.wrappedValue = nil } }
+        ), titleVisibility: .visible, presenting: selection.wrappedValue) { message in
+            Button("Delete message", role: .destructive) { Task { await store.delete(message) } }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+}
+
 /// A thread, as a sheet over the conversation: the message, its replies,
 /// and a composer that answers under it.
 struct ChatThreadSheet: View {
@@ -43,6 +55,7 @@ struct ChatThreadSheet: View {
     @State private var quoteJump: String?
     /// The reply the thread was opened at, marked for a moment.
     @State private var highlight: String?
+    @State private var confirmDelete: ChatMessage?
 
     var body: some View {
         NavigationStack {
@@ -234,10 +247,11 @@ struct ChatThreadSheet: View {
                         .accessibilityLabel("Send")
                     }.padding(.horizontal, 12)
                 }.padding(.vertical, 8)
+                .disabled(store.thread?.parent.isDeleted == true)
             }
+            .confirmMessageDeletion($confirmDelete, store: store)
             .navigationTitle("Thread").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
-            // Its message deleted, the thread went with it: nothing left to show.
             .onChange(of: store.thread?.parent.id, initial: true) { old, new in
                 mediaSelection = UUID(); attached = []; uploading = 0
                 alsoChannel = false
@@ -367,11 +381,13 @@ struct ChatThreadSheet: View {
                        onOpenQuote: { quoteJump = $0 })
             .modifier(ChatSendState(message: m))
             // Swiped to the left: answered, as in the conversation (#237).
-            .modifier(ChatSwipeToReply(enabled: !m.isDeleted && !m.id.hasPrefix("tmp-")) { startReply(m) })
+            .modifier(ChatSwipeToReply(enabled: store.thread?.parent.isDeleted != true && !m.isDeleted && !m.id.hasPrefix("tmp-")) { startReply(m) })
             .id(m.id)
             .contextMenu {
                 if !m.isDeleted && !m.id.hasPrefix("tmp-") {
-                    Button { startReply(m) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+                    if store.thread?.parent.isDeleted != true {
+                        Button { startReply(m) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+                    }
                     Button { reactingTo = m } label: { Label("Add reaction", systemImage: "face.smiling") }
                     if m.canEditText {
                         Button { editing = m } label: { Label("Edit message", systemImage: "pencil") }
@@ -382,7 +398,7 @@ struct ChatThreadSheet: View {
                         Task { if let url = await store.messageLink(m) { UIPasteboard.general.url = url; UIPasteboard.general.string = url.absoluteString } }
                     } label: { Label("Copy link", systemImage: "link") }
                     if m.mine && m.kind == "message" {
-                        Button(role: .destructive) { Task { await store.delete(m) } } label: { Label("Delete message", systemImage: "trash") }
+                        Button(role: .destructive) { confirmDelete = m } label: { Label("Delete message", systemImage: "trash") }
                     }
                 }
             }
