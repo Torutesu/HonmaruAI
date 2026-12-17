@@ -110,9 +110,7 @@ struct ChatThreadSheet: View {
                 }
             }
             .onChange(of: store.thread.map { store.thinking[$0.parent.channel] != nil } ?? false) { _, _ in
-                // Unanimated, as for a reply: the new row can otherwise end
-                // up behind the composer.
-                if atBottom { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                if atBottom { withAnimation { proxy.scrollTo(Self.bottom, anchor: .bottom) } }
             }
             .onChange(of: atBottom) { _, now in if now { unseen = 0 } }
             // What arrives while the newest reply is in view is read.
