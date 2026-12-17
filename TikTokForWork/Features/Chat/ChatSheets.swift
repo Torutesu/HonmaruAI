@@ -1440,8 +1440,23 @@ enum ChatPhotos {
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.85) else { return nil }
+              let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.85) ?? standardJPEG(image) else { return nil }
         return (jpeg, image.width, image.height)
+    }
+
+    /// A wide-colour or deep picture (a 16-bit PNG, say) that JPEG cannot
+    /// take as it is, drawn again in ordinary 8-bit sRGB on white.
+    private static func standardJPEG(_ image: CGImage) -> Data? {
+        let size = CGSize(width: image.width, height: image.height)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.85) { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIImage(cgImage: image).draw(in: CGRect(origin: .zero, size: size))
+        }
     }
 
     /// Whether ImageIO can actually make a picture from these bytes: a tiny
