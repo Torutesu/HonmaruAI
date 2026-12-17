@@ -1052,6 +1052,46 @@ final class ChatLiveConsistencyTests: XCTestCase {
     }
 }
 
+@MainActor
+final class ChatScrollTests: XCTestCase {
+    @available(iOS 18.0, *)
+    func testChatAtLatestWithToolbarAndComposer() async throws {
+        try await checkPosition(anchor: .bottom, expected: true)
+        try await checkPosition(anchor: .top, expected: false)
+    }
+
+    @available(iOS 18.0, *)
+    private func checkPosition(anchor: UnitPoint, expected: Bool) async throws {
+        // Exercise real scroll geometry, including a reply behind the composer.
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let parent = try XCTUnwrap(scene.keyWindow?.rootViewController)
+        let appeared = expectation(description: "Chat appeared")
+        var atBottom = !expected
+        let binding = Binding(get: { atBottom }, set: { atBottom = $0 })
+        let chat = ScrollView {
+            Color.clear.frame(height: 400)
+        }
+        .defaultScrollAnchor(anchor)
+        .modifier(ChatTracksBottom(atBottom: binding))
+        .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 70) }
+        .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 134) }
+        .frame(height: 500)
+        .onAppear { appeared.fulfill() }
+        let host = UIHostingController(rootView: chat)
+        parent.addChild(host)
+        host.view.frame = parent.view.bounds
+        parent.view.addSubview(host.view)
+        host.didMove(toParent: parent)
+        defer {
+            host.willMove(toParent: nil)
+            host.view.removeFromSuperview()
+            host.removeFromParent()
+        }
+        await fulfillment(of: [appeared], timeout: 3)
+        XCTAssertEqual(atBottom, expected, "Incorrect position at \(anchor)")
+    }
+}
+
 final class ChatThreadPageTests: XCTestCase {
     func testLegacyAndPagedThreadMetadataDecode() throws {
         let parent = ChatMessage(id: "root", channel: "b:general", kind: "message", body: "hello", mine: false, createdAt: "2026-10-01T09:00:00Z")

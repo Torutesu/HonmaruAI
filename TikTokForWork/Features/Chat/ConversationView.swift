@@ -141,7 +141,7 @@ struct ConversationView: View {
             // own send: reading further up is not interrupted.
             .onChange(of: list.last?.id) { old, _ in
                 if Self.followsNewest(previous: old, openedAt: jump ?? thread, atBottom: atBottom, newestIsMine: list.last?.mine == true) {
-                    withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                    withAnimation(atBottom ? nil : .default) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
             .onChange(of: store.thinking[view]) { _, _ in if atBottom { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } } }

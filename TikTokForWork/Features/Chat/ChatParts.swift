@@ -1156,9 +1156,10 @@ struct ChatTracksBottom: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content.onScrollGeometryChange(for: Bool.self) { g in
-                // The bottom inset is the composer: the end of what is said
-                // sits right above it.
-                g.contentOffset.y + g.containerSize.height - g.contentInsets.bottom >= g.contentSize.height - 48
+                // The visible rect extends behind the composer. The container
+                // height already excludes the insets, so using it here counted
+                // the toolbar and composer as messages still below the reader.
+                g.visibleRect.maxY - g.contentInsets.bottom >= g.contentSize.height - 48
             } action: { _, now in
                 if atBottom != now { atBottom = now }
             }
