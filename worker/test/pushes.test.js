@@ -164,6 +164,11 @@ test("at the app but not read: the phone is told; read: it stays still", async (
     expect(await sendDuePushes(penv, t0 + PUSH_DELAY_MS + 1000)).toEqual({ sent: 1, skipped: 0 });
     expect(pushed).toHaveLength(1);
 
+    expect(pushed[0]).toMatchObject({
+      aps: { category: "HONMARU_CHAT" }, kind: "message", recipientRef: refs.Mika,
+      orgId: ORG, channel: `dm:${refs.Toru}`, messageId: "m1", parentId: null,
+    });
+
     // Read where it was said, at the laptop: the phone is not told.
     const t1 = t0 + 2 * PUSH_DELAY_MS;
     await say("m2", "1pm?", t1);

@@ -83,7 +83,7 @@ import { sha256Hex } from "./auth.js";
 import { applyAutoRule, listAutoRules, addAutoRule, removeAutoRule } from "./autorules.js";
 import { setStatus, rememberTimezone, redirectIfAway, setChannelPref, prefsFor, memberProfile } from "./people.js";
 import { scheduleMessage, listScheduled, cancelScheduled, saveForLater, listSaved, finishSaved, listSent } from "./later.js";
-import { channelDetails, setDescription, channelRow } from "./channelDetails.js";
+import { channelDetails, sharedItems, setDescription, channelRow } from "./channelDetails.js";
 import { channelJournal, forgetJournalDay, validDay, validZone } from "./journal.js";
 import { settleUsage } from "./ledger.js";
 import { readCapped } from "./media.js";
@@ -2355,7 +2355,10 @@ export async function handleChannels(request, env, url, { route, after }) {
   }
 
   // Edit or unsend your own message.
-  if (path === "/channels/messages" && (request.method === "PUT" || request.method === "DELETE")) {
+  // A distinct path fails safely on older Workers that would ignore a new
+  // flag and erase the author's own replies.
+  const singleDelete = path === "/channels/messages/single" && request.method === "DELETE";
+  if (singleDelete || (path === "/channels/messages" && (request.method === "PUT" || request.method === "DELETE"))) {
     const limited = await enforce(env, request, "chat");
     if (limited) return limited;
     const body = await request.json().catch(() => null);
@@ -2370,7 +2373,7 @@ export async function handleChannels(request, env, url, { route, after }) {
     }
     const out = request.method === "PUT"
       ? await editMessage(env.DB, { orgId: body.orgId, id: body.messageId, authorLogin: ctx.who.user.login, body: body.body })
-      : await deleteMessage(env.DB, { orgId: body.orgId, id: body.messageId, authorLogin: ctx.who.user.login, withThread: body.withThread === true });
+      : await deleteMessage(env.DB, { orgId: body.orgId, id: body.messageId, authorLogin: ctx.who.user.login, keepReplies: singleDelete, withThread: !singleDelete && body.withThread === true });
     if (out.error) return json({ message: out.error, ...(out.code ? { code: out.code, others: out.others } : {}) }, out.status || 400);
     // Unsent: its files go with its words.
     if (request.method === "DELETE") {
@@ -2385,8 +2388,10 @@ export async function handleChannels(request, env, url, { route, after }) {
       // The journal said what this message said; its day is written again.
       await forgetJournalDay(env.DB, body.orgId, ctx.resolved.key, current.created_at);
     });
-    const [message] = await present(env.DB, body.orgId, [out.row], ctx.who.user.login, ctx.view, ctx.members);
-    return json({ message });
+    const root = singleDelete && out.row.parent_id ? await getMessage(env.DB, body.orgId, out.row.parent_id) : null;
+    const rows = root && !root.parent_id && root.channel === ctx.resolved.key ? [out.row, root] : [out.row];
+    const [message, parent] = await present(env.DB, body.orgId, rows, ctx.who.user.login, ctx.view, ctx.members);
+    return json({ message, parent });
   }
 
   // A daily report, posted: the draft its owner read and, perhaps, rewrote,
@@ -2669,7 +2674,7 @@ export async function handleChannels(request, env, url, { route, after }) {
     if (url.searchParams.has("reference")) {
       const parent = await getMessage(env.DB, orgId, url.searchParams.get("messageId") || "");
       const reference = await getMessage(env.DB, orgId, url.searchParams.get("reference") || "");
-      if (!parent || parent.deleted_at || parent.parent_id || parent.channel !== ctx.resolved.key || !reference || reference.deleted_at || reference.channel !== ctx.resolved.key || (reference.id !== parent.id && reference.parent_id !== parent.id)) return json({ message: "No such message." }, 404);
+      if (!parent || (parent.deleted_at && !parent.keep_replies) || parent.parent_id || parent.channel !== ctx.resolved.key || !reference || reference.deleted_at || reference.channel !== ctx.resolved.key || (reference.id !== parent.id && reference.parent_id !== parent.id)) return json({ message: "No such message." }, 404);
       const [message] = await present(env.DB, orgId, [reference], ctx.who.user.login, ctx.view, ctx.members);
       return json({ reference: message });
     }
@@ -3190,6 +3195,12 @@ export async function handleChannels(request, env, url, { route, after }) {
     const orgId = url.searchParams.get("orgId");
     const ctx = await inChannel(env, request, { orgId, channel: url.searchParams.get("channel") });
     if (ctx.denied) return ctx.denied;
+    if (url.searchParams.get("shared") === "1") {
+      let page;
+      try { page = threadPageRequest(url.searchParams); }
+      catch { return json({ message: "Invalid page." }, 400); }
+      return json(await sharedItems(env.DB, orgId, ctx.resolved.key, ctx.members, page ?? { limit: 24 }));
+    }
     const locale = await loadCopy(env, ctx.who.user.locale || "en", { orgId });
     const details = await channelDetails(env.DB, orgId, { resolved: ctx.resolved, viewer: ctx.who.user, members: ctx.members, locale });
     const roomState = await roomRoleState(env.DB, orgId, ctx.resolved.key);

@@ -179,10 +179,6 @@ export function toMessage(row, viewerLogin, view, members, extra = {}) {
     id: row.id,
     channel: view,
     kind: row.kind,
-    // A deleted message loses its words. A page of history leaves it out;
-    // it comes only as the head of a thread opened by its link (listThread
-    // fetches it by id), and in what the unsend sends out to take it off
-    // the screens it is on.
     body: deleted ? "" : row.body,
     threadTitle: deleted ? null : (row.thread_title || null),
     threadTitleVersion: deleted ? 0 : (row.thread_version || 0),
@@ -327,7 +323,7 @@ export async function hydrate(db, orgId, rows, members = null) {
             CASE WHEN m.kind = 'ai' THEN 'ai' ELSE m.author_login END AS who
           FROM (VALUES ${requested}) wanted CROSS JOIN channel_messages p ON p.id = wanted.column1 AND p.org_id = ?1
           CROSS JOIN channel_messages m ON m.org_id = p.org_id AND m.parent_id = p.id AND m.channel = p.channel
-          WHERE p.deleted_at IS NULL AND m.deleted_at IS NULL
+          WHERE (p.deleted_at IS NULL OR p.keep_replies = 1) AND m.deleted_at IS NULL
         ), firsts AS (
           SELECT parent_id, who, created_at, sequence,
             ROW_NUMBER() OVER (PARTITION BY parent_id, who ORDER BY created_at, sequence) AS occurrence
@@ -390,12 +386,8 @@ export async function present(db, orgId, rows, viewerLogin, view, members) {
 /// A page of a conversation: up to `PAGE` messages before `before`, oldest
 /// first, and `more` — whether there are older ones still.
 ///
-/// A deleted message is simply gone. (Before its thread went with it, one
-/// could be left with replies under it; those are not shown either.) It is
-/// left out by the query, not after it: filtered from a page already cut to
-/// `PAGE`, one unsent message made the page short, and a short page read as
-/// the start of the conversation — the history above it could not be
-/// reached. One row past the page says outright whether there is more.
+/// Filter before pagination. Only a deliberately retained thread with
+/// live replies needs a deleted starter in the conversation.
 ///
 /// `beforeId`, the oldest message the reader holds, makes `before` exact:
 /// two messages can share a millisecond, and a page cut between them left
@@ -412,7 +404,10 @@ export async function listMessages(db, orgId, resolved, viewerLogin, view, membe
     .prepare(
       `SELECT m.*, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name FROM channel_messages m
          LEFT JOIN users u ON u.login = m.author_login
-        WHERE m.org_id = ?1 AND m.channel = ?2 AND (m.parent_id IS NULL OR m.also_channel = 1) AND m.deleted_at IS NULL ${older}
+        WHERE m.org_id = ?1 AND m.channel = ?2 AND (m.parent_id IS NULL OR m.also_channel = 1)
+          AND (m.deleted_at IS NULL OR (m.parent_id IS NULL AND m.keep_replies = 1 AND EXISTS (
+            SELECT 1 FROM channel_messages r WHERE r.org_id = m.org_id AND r.channel = m.channel
+              AND r.parent_id = m.id AND r.deleted_at IS NULL))) ${older}
         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3`
     )
     .bind(...[orgId, resolved.key, PAGE + 1, ...(before ? [before] : []), ...(exact ? [exact] : [])])
@@ -444,7 +439,7 @@ export function threadPageRequest(params) {
 /// newest replies and retain an opaque timestamp/rowid boundary for older ones.
 export async function listThread(db, orgId, key, parentId, viewerLogin, view, members, page = null) {
   const parent = await getMessage(db, orgId, parentId);
-  if (!parent || parent.channel !== key || parent.parent_id || (page && parent.deleted_at)) return null;
+  if (!parent || parent.channel !== key || parent.parent_id || (parent.deleted_at && !parent.keep_replies)) return null;
   const select = (older, limit = page?.limit + 1, boundary = []) => db
     .prepare(
       `SELECT m.*, m.rowid AS thread_rowid, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name FROM channel_messages m
@@ -469,6 +464,7 @@ export async function listThread(db, orgId, key, parentId, viewerLogin, view, me
   const oldest = rows[0];
   const nextCursor = more && oldest ? btoa(JSON.stringify([oldest.created_at, oldest.thread_rowid])).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : null;
   const [head, ...replies] = await present(db, orgId, [parent, ...rows], viewerLogin, view, members);
+  if (head.deleted && !head.replyCount) return null;
   return { parent: head, replies, ...(page ? { more, nextCursor } : {}) };
 }
 
@@ -508,34 +504,34 @@ export async function editMessage(db, { orgId, id, authorLogin, body, expectedCo
   return { row: await getMessage(db, orgId, id) };
 }
 
-/// Unsend. The message is gone — no "this message was deleted" left in
-/// its place — and a thread under it goes with it: the replies, their
-/// reactions and pins. The rows stay only as tombstones nobody is shown.
-/// `replies` are the ids taken with it, for their files to go too.
-export async function deleteMessage(db, { orgId, id, authorLogin, withThread = false, expectedContentVersion = null }) {
+/// The legacy unsend can take a whole thread. Single-message requests
+/// skip both reply sweeps, even if a reply lands during deletion.
+export async function deleteMessage(db, { orgId, id, authorLogin, withThread = false, keepReplies = false, expectedContentVersion = null }) {
   const row = await getMessage(db, orgId, id);
   if (!row || row.deleted_at) return { error: "No such message.", status: 404 };
   if (row.kind !== "message" || row.author_login !== authorLogin) return { error: "Only the person who wrote it can delete it.", status: 403 };
   if (expectedContentVersion !== null && (!Number.isSafeInteger(expectedContentVersion) || expectedContentVersion < 0 || Number(row.content_version || 0) !== expectedContentVersion)) return { error: "The message changed. Reload it before deleting.", status: 409 };
   const { keepIfHeld } = await import("./governance.js");
   await keepIfHeld(db, orgId, row, "delete");
-  const { results: under } = row.parent_id ? { results: [] } : await db.prepare(
+  const cascade = !row.parent_id && !keepReplies;
+  const { results: under } = !cascade ? { results: [] } : await db.prepare(
     "SELECT * FROM channel_messages WHERE org_id = ?1 AND parent_id = ?2 AND deleted_at IS NULL"
   ).bind(orgId, id).all();
   // Other people's words go with it only when that was said outright.
   const others = (under || []).filter((r) => r.author_login !== authorLogin).length;
   if (others && !withThread) return { error: "Others replied in this thread. Delete it with their replies?", status: 409, code: "thread_has_replies", others };
   for (const r of under || []) await keepIfHeld(db, orgId, r, "delete");
+  const retain = keepReplies && !row.parent_id ? 1 : 0;
   const now = new Date().toISOString();
   if (expectedContentVersion !== null) {
-    const claimed = await db.prepare(`UPDATE channel_messages SET body='',deleted_at=?3,pinned_at=NULL,pinned_by=NULL,content_version=content_version+1
+    const claimed = await db.prepare(`UPDATE channel_messages SET body='',deleted_at=?3,keep_replies=?5,pinned_at=NULL,pinned_by=NULL,content_version=content_version+1
       WHERE org_id=?1 AND id=?2 AND deleted_at IS NULL AND content_version=?4`)
-      .bind(orgId, id, now, expectedContentVersion).run();
+      .bind(orgId, id, now, expectedContentVersion, retain).run();
     if (!claimed.meta?.changes) return { error: "The message changed. Reload it before deleting.", status: 409 };
   }
   const tombstone = (mids) => db.batch(mids.flatMap((mid) => [
-    ...(expectedContentVersion !== null && mid === id ? [] : [db.prepare("UPDATE channel_messages SET body = '', deleted_at = ?3, pinned_at = NULL, pinned_by = NULL, content_version = content_version + 1 WHERE org_id = ?1 AND id = ?2 AND deleted_at IS NULL")
-      .bind(orgId, mid, now)]),
+    ...(expectedContentVersion !== null && mid === id ? [] : [db.prepare("UPDATE channel_messages SET body = '', deleted_at = ?3, keep_replies = ?4, pinned_at = NULL, pinned_by = NULL, content_version = content_version + 1 WHERE org_id = ?1 AND id = ?2 AND deleted_at IS NULL")
+      .bind(orgId, mid, now, retain)]),
     db.prepare("DELETE FROM message_reactions WHERE org_id = ?1 AND message_id = ?2").bind(orgId, mid),
     db.prepare("DELETE FROM hx_agent_tool_traces WHERE org_id = ?1 AND message_id = ?2").bind(orgId, mid),
     // A snapshot may contain this reply. Deleting source content also removes
@@ -552,7 +548,7 @@ export async function deleteMessage(db, { orgId, id, authorLogin, withThread = f
   // A reply that landed between the read above and the parent going is
   // taken too: once the parent is a tombstone no further reply can land
   // (postMessage), so this second look is the last.
-  if (!row.parent_id) {
+  if (cascade) {
     const { results: late } = await db.prepare(
       "SELECT * FROM channel_messages WHERE org_id = ?1 AND parent_id = ?2 AND deleted_at IS NULL"
     ).bind(orgId, id).all();
@@ -648,7 +644,7 @@ export async function referenceMessages(db, orgId, key, ids) {
     WHERE m.org_id = ?1 AND m.channel = ?2 AND m.id IN (${ids.map((_, i) => `?${i + 3}`).join(",")})
       AND (m.deleted_at IS NOT NULL OR m.parent_id IS NULL OR EXISTS (
         SELECT 1 FROM channel_messages root WHERE root.org_id = m.org_id AND root.channel = m.channel
-          AND root.id = m.parent_id AND root.parent_id IS NULL AND root.deleted_at IS NULL))`)
+          AND root.id = m.parent_id AND root.parent_id IS NULL AND (root.deleted_at IS NULL OR root.keep_replies = 1)))`)
     .bind(orgId, key, ...ids).all();
   return results;
 }
@@ -1173,7 +1169,8 @@ export async function roomThreads(db, orgId, key, login, view, members, { limit 
       FROM channel_messages m
       LEFT JOIN channel_messages r ON r.org_id = m.org_id AND r.channel = m.channel
         AND r.parent_id = m.id AND r.deleted_at IS NULL
-      WHERE m.org_id = ?1 AND m.channel = ?2 AND m.parent_id IS NULL AND m.deleted_at IS NULL
+      WHERE m.org_id = ?1 AND m.channel = ?2 AND m.parent_id IS NULL
+        AND (m.deleted_at IS NULL OR (m.keep_replies = 1 AND r.id IS NOT NULL))
       GROUP BY m.id
     )
     SELECT m.*, td.title AS thread_title, td.version AS thread_version, u.name AS author_name, s.reply_count, s.activity_at, s.mine_at, s.others_at,
@@ -1256,8 +1253,8 @@ export async function threadsFor(db, orgId, login, members, { days = 30, limit =
     if (selected.length >= limit) break;
     if (leftThreads.has(parentId)) continue;
     const parentRow = parents.get(parentId);
-    if (!parentRow || parentRow.deleted_at) continue;
-    if (!inThread.has(parentId) && !named(parentRow) && !replies.some(named)) continue;
+    if (!parentRow || (parentRow.deleted_at && !parentRow.keep_replies)) continue;
+    if (!(parentRow.keep_replies && parentRow.author_login === login) && !inThread.has(parentId) && !named(parentRow) && !replies.some(named)) continue;
     const view = viewOf(parentRow.channel, login, members, access);
     if (!view) continue;
     views.set(parentRow.channel, view);

@@ -195,3 +195,54 @@ test("a thread deleted while a reply is on its way leaves no live reply under it
   expect(results).toHaveLength(0);
   expect(await list(kenji)).toEqual([]);
 });
+
+test("single-message deletion keeps own and others' replies across history, pages and references", async () => {
+  const root = await say(toru, "Secret draft");
+  const mine = await say(toru, "My answer", { parentId: root.id });
+  const other = await say(mika, "Other answer", { parentId: root.id, alsoChannel: true });
+  const params = { orgId: ORG, channel: "b:cafe", messageId: root.id };
+  const remove = (token, messageId) => del("/channels/messages/single", token, { ...params, messageId });
+  expect((await remove(mika, root.id)).status).toBe(403);
+  expect(await (await remove(toru, root.id)).json()).toMatchObject({
+    message: { deleted: true, body: "", replyCount: 2, files: [], reactions: [] },
+  });
+  expect(await list(kenji)).toMatchObject([
+    { id: root.id, deleted: true, body: "", replyCount: 2 },
+    { id: other.id, threadParent: { deleted: true, excerpt: "" } },
+  ]);
+  const read = (extra) => get("/channels/thread?" + q({ ...params, ...extra }), kenji);
+  const first = await (await read({ limit: 1 })).json();
+  expect(first).toMatchObject({ parent: { deleted: true, body: "" }, replies: [{ body: other.body }], more: true });
+  expect(await (await read({ limit: 1, before: first.nextCursor })).json()).toMatchObject({ replies: [{ body: mine.body }] });
+  expect(await (await read({ reference: mine.id })).json()).toMatchObject({ reference: { body: mine.body } });
+  expect((await read({ reference: root.id })).status).toBe(404);
+  const directory = async () => (await (await get("/channels/room-threads?" + q({ orgId: ORG, channel: params.channel }), toru)).json()).threads;
+  const inbox = async () => (await (await get("/channels/threads?" + q({ orgId: ORG }), toru)).json()).threads;
+  expect(await directory()).toMatchObject([{ parent: { id: root.id, deleted: true }, replyCount: 2 }]);
+  expect(await inbox()).toMatchObject([{ parent: { id: root.id, deleted: true }, replyCount: 2 }]);
+  expect(await (await remove(mika, other.id)).json()).toMatchObject({ parent: { deleted: true, replyCount: 1 } });
+  expect(await list(toru)).toMatchObject([{ deleted: true, replyCount: 1 }]);
+  expect(await (await remove(toru, mine.id)).json()).toMatchObject({ parent: { deleted: true, replyCount: 0 } });
+  expect(await directory()).toEqual([]);
+  expect(await inbox()).toEqual([]);
+  expect(await list(toru)).toEqual([]);
+  expect((await read({ limit: 50 })).status).toBe(404);
+  expect((await read({})).status).toBe(404);
+});
+
+test("single-message deletion never sweeps up a reply arriving during the delete", async () => {
+  const { deleteMessage, postMessage } = await import("../src/channels.js");
+  const root = await say(toru, "First");
+  const racing = new Proxy(env.DB, {
+    get(db, key) {
+      if (key === "batch") return async statements => {
+        await postMessage(env.DB, { orgId: ORG, key: "b:cafe", authorLogin: "toru", body: "late", parentId: root.id });
+        return db.batch(statements);
+      };
+      return db[key].bind(db);
+    },
+  });
+  const gone = await deleteMessage(racing, { orgId: ORG, id: root.id, authorLogin: "toru", keepReplies: true });
+  expect(gone.replies).toEqual([]);
+  expect((await thread(mika, root.id)).replies).toMatchObject([{ body: "late" }]);
+});

@@ -56,8 +56,12 @@ struct ConversationView: View {
     @State private var showThread = false
     @State private var mediaSelection = UUID()
     @State private var showPins = false
+    @State private var showShared = false
+    @State private var sharedSource: ChatSharedItems.Item?
     @State private var pins: [ChatMessage] = []
     @State private var profileRef: String?
+    @State private var directMessage: String?
+    @State private var copyFailed = false
     @State private var openCard: DecisionCard?
     @State private var clip: [ChatMessage] = []
     @State private var notes: [String] = []
@@ -221,13 +225,20 @@ struct ConversationView: View {
         .sheet(item: $reactingTo) { m in ChatEmojiPicker { e in Task { await store.react(m, e) } } }
         .onDisappear { mediaSelection = UUID(); attached = []; uploading = 0 }
         .sheet(isPresented: $showThread, onDismiss: { store.closeThread() }) { ChatThreadSheet(store: store, onOpenCard: open(card:)) }
+        .sheet(isPresented: $showShared, onDismiss: openSharedSource) {
+            if let orgId = appState.currentUser?.teamID, let base = appState.backendBaseURL {
+                ChatSharedItems(channel: view, orgId: orgId, base: base) { sharedSource = $0 }
+                    .environment(\.chatAssets, store.assets)
+                    .id("\(appState.currentUser?.id ?? "")|\(orgId)|\(base)|\(view)")
+            }
+        }
         .sheet(isPresented: $showPins) { pinsSheet }
         .sheet(isPresented: $canvasOpen) { ChatCanvasSheet(view: view, title: title).environmentObject(appState) }
         .sheet(isPresented: $agentsOpen) { ChatChannelAgentsSheet(store: store, view: view, title: title) }
         .sheet(isPresented: $recordOpen) { ChannelRecordSheet(view: view, title: title).environmentObject(appState) }
         .sheet(item: $guestInvite) { invite in ChatGuestInviteSheet(invite: invite, channel: conversation?.name ?? title) }
         .sheet(item: Binding(get: { profileRef.map { IdentifiedRef(ref: $0) } }, set: { profileRef = $0?.ref })) { r in
-            ChatProfileSheet(store: store, ref: r.ref)
+            ChatProfileSheet(store: store, ref: r.ref, onMessage: messageTeammate)
         }
         .sheet(item: $openCard) { card in
             // Whoever may take it back does it here too, as on the feed.
@@ -249,14 +260,20 @@ struct ConversationView: View {
             }
             Button("Cancel", role: .cancel) { newSectionName = "" }
         }
+        .environment(\.openTeammateDM, messageTeammate)
+        .navigationDestination(item: $directMessage) { channel in ConversationView(view: channel, store: store) }
+        .alert("Couldn’t copy the image.", isPresented: $copyFailed) { Button("OK", role: .cancel) {} }
+        .environment(\.chatDataRuleAlerts, forwarding == nil && !showThread)
         .fullScreenCover(isPresented: $jamOpen) {
             ChatJamSheet(view: view, title: title, base: store.baseURL, orgId: appState.currentUser?.teamID)
         }
-        .confirmationDialog(LocalizedStringKey((confirmDelete?.replyCount ?? 0) > 0 && confirmDelete?.parentId == nil
-                            ? "Delete this message and its thread? Replies from others will be deleted too. This cannot be undone."
-                            : "Delete this message? This cannot be undone."), isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }), titleVisibility: .visible) {
-            Button("Delete message", role: .destructive) { if let m = confirmDelete { Task { await store.delete(m) } }; confirmDelete = nil }
-        }
+        .confirmMessageDeletion($confirmDelete, store: store)
+    }
+
+    private func messageTeammate(_ ref: String) {
+        let channel = "dm:\(ref)"
+        if channel == view { focused = true }
+        else { directMessage = channel }
     }
 
     // MARK: Messages
@@ -367,10 +384,10 @@ struct ConversationView: View {
         }
         Button { startReply(m) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
         Button { Task { await store.openThread(m) }; showThread = true } label: { Label("Reply in thread", systemImage: "bubble.left.and.bubble.right") }
-        if m.mine && m.kind == "message" {
+        if m.canEditText {
             Button { beginEdit(m) } label: { Label("Edit message", systemImage: "pencil") }
         }
-        Button { UIPasteboard.general.string = m.body } label: { Label("Copy text", systemImage: "doc.on.doc") }
+        ChatCopyActions(message: m, store: store, failed: $copyFailed)
         Button {
             Task { if let url = await store.messageLink(m) { UIPasteboard.general.url = url; UIPasteboard.general.string = url.absoluteString } }
         } label: { Label("Copy link", systemImage: "link") }
@@ -845,6 +862,7 @@ struct ConversationView: View {
             } label: { Image(systemName: "pin") }
                 .accessibilityLabel("Pinned messages")
             Menu {
+                Button { showShared = true } label: { Label("Photos, files and links", systemImage: "photo.on.rectangle") }
                 Button { canvasOpen = true } label: { Label("Canvas", systemImage: "doc.richtext") }
                 if let c = conversation, c.kind == .channel || c.kind == .group {
                     Button { agentsOpen = true } label: { Label("Agents in this conversation", systemImage: "sparkles.rectangle.stack") }
@@ -887,6 +905,19 @@ struct ConversationView: View {
             } label: { Image(systemName: store.prefs[view] == "mute" ? "bell.slash" : "ellipsis.circle") }
                 .accessibilityLabel("Conversation settings")
         }
+    }
+
+    private func openSharedSource() {
+        guard let item = sharedSource else { return }
+        sharedSource = nil
+        if item.parentId == nil && list.contains(where: { $0.id == item.id }) {
+            quoteJump = item.id
+            return
+        }
+        // A thread can open directly even when its root is years back.
+        store.threadJump = item.parentId == nil ? nil : item.id
+        showThread = true
+        Task { await store.openThread(channel: view, parentId: item.parentId ?? item.id) }
     }
 
     private var pinsSheet: some View {
@@ -956,18 +987,26 @@ enum ChatTimes {
     }
 }
 
+// Only the sheet sending the message should handle a warning. A forward
+// confirmed from there must leave the conversation draft intact.
+extension EnvironmentValues {
+    @Entry var chatDataRuleAlerts = true
+    @Entry var openTeammateDM: ((String) -> Void)?
+}
+
 /// What the workspace's data rules say about a message: a warning the person
 /// may send through, or a block. Its own modifier, so the conversation's body
 /// stays small enough to type-check.
-private struct DataRuleAlerts: ViewModifier {
+struct DataRuleAlerts: ViewModifier {
     @ObservedObject var store: ChatStore
+    @Environment(\.chatDataRuleAlerts) private var active
     let onSent: () -> Void
 
     private var warning: Binding<Bool> {
-        Binding(get: { store.dataWarning != nil }, set: { if !$0 { store.dataWarning = nil } })
+        Binding(get: { active && store.dataWarning != nil }, set: { if !$0 { store.dataWarning = nil } })
     }
     private var blocked: Binding<Bool> {
-        Binding(get: { store.dataBlocked != nil }, set: { if !$0 { store.dataBlocked = nil } })
+        Binding(get: { active && store.dataBlocked != nil }, set: { if !$0 { store.dataBlocked = nil } })
     }
     private static func names(_ rules: [String]) -> String {
         rules.map { NSLocalizedString($0, comment: "") }.joined(separator: ", ")

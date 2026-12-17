@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { messageKeyAction, messageIdOf, othersReplied, deleteWarning, skipsDeleteConfirm, previewText } from './messageKeys'
+import { messageKeyAction, messageIdOf, deleteWarning, previewText } from './messageKeys'
 import type { KeyLike, KeyedMessage } from './messageKeys'
 
 const mine: KeyedMessage = { kind: 'message', mine: true }
@@ -96,33 +96,9 @@ describe('the message an article is', () => {
 })
 
 describe('what deleting a message asks', () => {
-  it('warns plainly about a lone message, and about its thread when it has one', () => {
-    expect(deleteWarning({}, 'me')).toBe('Delete this message? This cannot be undone.')
-    expect(deleteWarning({ replyCount: 2, replyRefs: ['me'] }, 'me')).toBe('Delete this message and its thread? This cannot be undone.')
-  })
-
-  it('says so when others replied, and a reply of your own is not "others"', () => {
-    expect(othersReplied({ replyCount: 2, replyRefs: ['me', 'ken'] }, 'me')).toBe(true)
-    expect(othersReplied({ replyCount: 1, replyRefs: ['me'] }, 'me')).toBe(false)
-    // A reply's own thread is its parent's: deleting it takes nobody else's words.
-    expect(othersReplied({ parentId: 'p', replyRefs: ['ken'] }, 'me')).toBe(false)
-    expect(deleteWarning({ replyCount: 2, replyRefs: ['ken'] }, 'me')).toMatch(/Replies from others/)
-  })
-
-  it('warns about others’ replies when the server found some this page did not know of', () => {
-    // Someone who has since left is in nobody's replyRefs; a missed live event leaves no count either.
-    expect(deleteWarning({ replyCount: 1, replyRefs: [] }, 'me', true)).toMatch(/Replies from others/)
-    expect(deleteWarning({}, 'me', true)).toMatch(/Replies from others/)
-    expect(deleteWarning({ replyCount: 1, replyRefs: ['me'] }, 'me', false)).not.toMatch(/Replies from others/)
-  })
-
-  it('lets ⇧ skip the question, but never the one about others’ replies', () => {
-    expect(skipsDeleteConfirm(true, {}, 'me')).toBe(true)
-    expect(skipsDeleteConfirm(true, { replyCount: 1, replyRefs: ['me'] }, 'me')).toBe(true)
-    expect(skipsDeleteConfirm(false, {}, 'me')).toBe(false)
-    expect(skipsDeleteConfirm(true, { replyCount: 1, replyRefs: ['ken'] }, 'me')).toBe(false)
-    // Who you are not known yet: every reply is somebody else's.
-    expect(skipsDeleteConfirm(true, { replyCount: 1, replyRefs: ['me'] }, undefined)).toBe(false)
+  it('confirms a single deletion and explains that replies stay readable', () => {
+    expect(deleteWarning({})).toBe('Delete this message? This cannot be undone.')
+    expect(deleteWarning({ replyCount: 2 })).toBe('Delete this message? Existing replies will stay visible. No new replies can be added.')
   })
 })
 

@@ -984,6 +984,8 @@ struct ChatMessageRow: View {
                 Button { if let ref = message.authorRef, !message.mine { onProfile(ref) } } label: {
                     ChatAvatar(name: message.mine ? assets.myName ?? author : author, isAI: message.isAI, agentEmoji: message.isAgent ? (message.agent?.glyph ?? "🤖") : nil, url: message.isAgent ? message.agent?.avatarUrl : assets.avatar(of: message))
                 }.buttonStyle(.plain).disabled(message.authorRef == nil || message.mine)
+                    .accessibilityLabel(Text(verbatim: author))
+                    .accessibilityIdentifier("chat.avatar.\(message.id)")
             }
             VStack(alignment: .leading, spacing: 4) {
                 if message.pinned == true {
@@ -996,7 +998,7 @@ struct ChatMessageRow: View {
                         HStack(spacing: 4) {
                             Image(systemName: "bubble.left.and.bubble.right").font(.caption2)
                             if quote.deleted {
-                                Text("Replied to a thread that was deleted").font(.caption.italic())
+                                Text("This message was deleted.").font(.caption.italic())
                             } else {
                                 Text("Replied to a thread:").font(.caption.weight(.semibold))
                                 Text(verbatim: quote.excerpt).font(.caption).lineLimit(1)
@@ -1004,7 +1006,7 @@ struct ChatMessageRow: View {
                         }
                         .foregroundStyle(Theme.Colors.textSecondary)
                     }
-                    .buttonStyle(.plain).disabled(quote.deleted)
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("threadReplyLine")
                 }
                 // An inline reply: the line it answers, above whose it is.

@@ -1,6 +1,7 @@
 import type { HTMLAttributes } from 'react'
 import type { MenuEntry } from '../components/RowMenu'
-import type { ChannelMessage } from '../types/card'
+import { mediaKind } from './media'
+import type { ChannelMessage, FileRef } from '../types/card'
 import { tomorrowAt } from './quiet'
 
 // What can be done to one message, written down once. A laptop offers it
@@ -21,9 +22,7 @@ export interface MessageMenuActions {
   onReply?: () => void
   onPin?: () => void
   onEdit?: () => void
-  /// `skipConfirm`: ⇧ was held on Delete — delete without asking, as in
-  /// Discord. The caller still asks when others' replies would go too.
-  onDelete?: (skipConfirm?: boolean) => void
+  onDelete?: () => void
   onDecide?: () => void
   /// Save for later; with a time, come back as a card then.
   onLater?: (remindAt: string | null) => void
@@ -32,6 +31,7 @@ export interface MessageMenuActions {
   clipped?: boolean
   onUnread?: () => void
   onForward?: () => void
+  onCopyImage?: (file: FileRef) => void
   onCopyLink?: () => void
 }
 
@@ -43,7 +43,7 @@ export interface MessageMenuContext extends MessageMenuActions {
 /// to come back to it, copying its words, and, apart at the bottom, taking
 /// it back. A group with nothing in it leaves no line behind. The keys a
 /// picked message answers to are named beside what they do.
-export function messageMenuEntries(message: Pick<ChannelMessage, 'body' | 'pinned'>, c: MessageMenuContext): MenuEntry[] {
+export function messageMenuEntries(message: Pick<ChannelMessage, 'body' | 'pinned' | 'files'>, c: MessageMenuContext): MenuEntry[] {
   const { t } = c
   const item = (label: string, icon: Item['icon'], data: string, onSelect: () => void, more: Partial<Item> = {}): Item => ({ kind: 'item', label, icon, data, onSelect, ...more })
   const doing: Item[] = []
@@ -63,7 +63,12 @@ export function messageMenuEntries(message: Pick<ChannelMessage, 'body' | 'pinne
     item(t('Remind me in 1 hour'), 'clock', 'remind-hour', () => later(new Date(Date.now() + 3600000).toISOString())),
     item(t('Remind me tomorrow at 9:00'), 'calendar', 'remind-tomorrow', () => later(tomorrowAt(9))),
   ] : []
-  const copying: Item[] = message.body ? [item(t('Copy text'), 'copy', 'copy', () => { void navigator.clipboard?.writeText(message.body) })] : []
+  const copying: Item[] = message.body.trim() ? [item(t('Copy text'), 'copy', 'copy', () => { void navigator.clipboard?.writeText(message.body) })] : []
+  const pictures = message.files?.filter(file => mediaKind(file.type, file.name) === 'image') || []
+  const copy = c.onCopyImage
+  if (copy) pictures.forEach((file, i) => copying.push(item(
+    pictures.length === 1 ? t('Copy image') : t('Copy image {n}', { n: i + 1 }),
+    'copy', i ? `copy-image-${i}` : 'copy-image', () => copy(file))))
   const undoing: Item[] = c.onDelete ? [item(t('Delete message'), 'trash', 'delete', () => c.onDelete?.(), { danger: true, hint: '⌫' })] : []
   const out: MenuEntry[] = []
   for (const group of [doing, coming, copying, undoing]) {
@@ -78,7 +83,7 @@ export function messageMenuEntries(message: Pick<ChannelMessage, 'body' | 'pinne
 /// row along the top, the whole picker behind the last of them, and under
 /// them everything ⋯ offers.
 export function messageContextEntries(
-  message: Pick<ChannelMessage, 'body' | 'pinned'>,
+  message: Pick<ChannelMessage, 'body' | 'pinned' | 'files'>,
   c: MessageMenuContext & { reactions: string[]; onReact: (emoji: string) => void; onMoreReactions?: () => void },
 ): MenuEntry[] {
   const more = c.onMoreReactions

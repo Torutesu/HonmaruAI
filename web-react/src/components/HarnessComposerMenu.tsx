@@ -3,8 +3,8 @@ import {Icon,type IconName} from './Icon'
 import {useT} from '../utils/i18n'
 import {composing,attachmentShortcut,formatCombo,isMacPlatform} from '../utils/keys'
 
-type Props={onAttach:()=>void;onMention:()=>void;onConnections?:()=>void;onDecision?:()=>void;onSchedule?:()=>void;canDecide?:boolean;canSchedule?:boolean;extraActions?:React.ReactNode;children:React.ReactNode}
-export function HarnessComposerMenu({onAttach,onMention,onConnections,onDecision,onSchedule,canDecide=false,canSchedule=false,extraActions,children}:Props){
+type Props={onCamera?:()=>void;onAttach:()=>void;onMention:()=>void;onConnections?:()=>void;onDecision?:()=>void;onSchedule?:()=>void;canDecide?:boolean;canSchedule?:boolean;extraActions?:React.ReactNode;children:React.ReactNode}
+export function HarnessComposerMenu({onCamera,onAttach,onMention,onConnections,onDecision,onSchedule,canDecide=false,canSchedule=false,extraActions,children}:Props){
  const t=useT(),root=useRef<HTMLDivElement>(null),trigger=useRef<HTMLButtonElement>(null)
  const initialFocus=useRef<'first'|'last'>('first')
  const [open,setOpen]=useState(false),[format,setFormat]=useState(false)
@@ -38,6 +38,7 @@ export function HarnessComposerMenu({onAttach,onMention,onConnections,onDecision
   <button ref={trigger} type="button" className="slk-attach-btn" aria-label={t('Add to message')} title={t('Add to message')} aria-haspopup="menu" aria-expanded={open} onClick={()=>{initialFocus.current='first';setFormat(false);setOpen(value=>!value)}}><Icon name="plus" size={18}/></button>
   {open&&<div className="hx-composer-add-menu" role="menu" aria-label={t('Add to message')}>
    <button type="button" role="menuitem" tabIndex={-1} aria-keyshortcuts={isMacPlatform()?'Meta+U':'Control+U'} onClick={()=>{close(true);onAttach()}}><Icon name="paperclip" size={16}/>{t('Attach files')}<kbd>{formatCombo('Mod+U',isMacPlatform())}</kbd></button>
+   {onCamera && <button type="button" role="menuitem" tabIndex={-1} onClick={()=>{close(true);onCamera()}}><Icon name="camera" size={16}/>{t('Camera')}</button>}
    {action('Mention someone','at',onMention)}
    {onConnections&&action('Manage integrations','plug',onConnections)}
    <div role="separator"/>

@@ -6,6 +6,7 @@ import SwiftUI
 struct ChatThreadsView: View {
     @ObservedObject var store: ChatStore
     @State private var open = false
+    @State private var directMessage: String?
 
     var body: some View {
         List {
@@ -20,7 +21,7 @@ struct ChatThreadsView: View {
                 Button {
                     Task { await store.openThread(item.parent); await store.markThreadRead(item) }
                     open = true
-                } label: { row(item) }
+                } label: { row(item).contentShape(Rectangle()) }
                 .buttonStyle(.plain)
             }
         }
@@ -38,7 +39,9 @@ struct ChatThreadsView: View {
         .task { await store.loadThreads() }
         .sheet(isPresented: $open, onDismiss: { Task { await store.loadThreads() } }) {
             ChatThreadSheet(store: store, onOpenCard: { _ in })
+                .environment(\.openTeammateDM, { directMessage = "dm:\($0)" })
         }
+        .navigationDestination(item: $directMessage) { channel in ConversationView(view: channel, store: store) }
     }
 
     private func row(_ item: ChatThreadItem) -> some View {
@@ -64,7 +67,7 @@ struct ChatThreadsView: View {
             ChatAvatar(name: author(m), isAI: m.isAI, size: first ? 26 : 20, url: store.assets.avatar(of: m))
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: author(m)).font(.footnote.weight(.bold))
-                Text(verbatim: m.body.isEmpty ? "📎" : m.body).font(.subheadline).lineLimit(first ? 4 : 2)
+                Text(verbatim: m.isDeleted ? String(localized: "This message was deleted.") : (m.body.isEmpty ? "📎" : m.body)).font(.subheadline).lineLimit(first ? 4 : 2)
             }
         }
         .padding(.leading, first ? 0 : 14)
@@ -80,8 +83,7 @@ struct ChatThreadsView: View {
     }
 }
 
-/// Forward a message into another conversation, with a word of your own.
-/// From a DM, a group or a private channel only a link goes.
+/// Preview the message and choose the destination before sending a copy.
 struct ChatForwardSheet: View {
     @ObservedObject var store: ChatStore
     let message: ChatMessage
@@ -89,8 +91,12 @@ struct ChatForwardSheet: View {
     @State private var query = ""
     @State private var target: String?
     @State private var comment = ""
+    @State private var showPrivate = false
     @State private var busy = false
-    @State private var webLink: String?
+    @State private var failed = false
+    @State private var webLink: ChatStore.ForwardLink?
+    @State private var linkFailed = false
+    @State private var attempt = 0
 
     private var places: [ChatConversation] {
         let all = store.channels + store.groupConversations + store.people
@@ -98,18 +104,58 @@ struct ChatForwardSheet: View {
         return all.filter { $0.view != message.channel && (q.isEmpty || $0.name.lowercased().contains(q)) }
     }
 
+    private var preview: some View {
+        let restricted = store.isClosed(message.channel)
+        let known = store.conversation(for: message.channel) != nil
+        let includeContent = !restricted || (known && showPrivate)
+        return Section {
+            if restricted && known {
+                Picker("Forward", selection: $showPrivate) {
+                    Text("Only show link").tag(false)
+                    Text("Show message").tag(true)
+                }.pickerStyle(.segmented)
+            }
+            if includeContent {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: message.isAI ? String(localized: "Your AI") : (message.authorName ?? String(localized: "a teammate")))
+                        .font(.subheadline.weight(.semibold))
+                    if !message.body.isEmpty {
+                        Text(verbatim: message.body).font(.subheadline).lineLimit(5)
+                    }
+                    if let files = message.files, !files.isEmpty {
+                        ChatAttachments(files: files)
+                    }
+                }
+            }
+            if let webLink {
+                Link(destination: webLink.url) { Label("Link to message", systemImage: "link") }.frame(minHeight: 24)
+            } else if linkFailed {
+                HStack {
+                    Text("Couldn’t load the message link.")
+                    Spacer()
+                    Button("Try again") { linkFailed = false; attempt += 1 }
+                }
+            } else {
+                HStack { ProgressView(); Text("Preparing…") }
+            }
+        } footer: {
+            if !includeContent {
+                Text("This is from a private conversation, so only a link goes. Whoever can read the original can open it.")
+            } else if restricted {
+                Text("Everyone in the destination can see a copy of this message and its files.")
+            } else {
+                Text("The message goes with a line saying where it came from, and a link to it.")
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Text(verbatim: message.body.isEmpty ? "📎" : String(message.body.prefix(240))).font(.subheadline).foregroundStyle(Theme.Colors.textSecondary).lineLimit(4)
-                } footer: {
-                    Text(store.isClosed(message.channel)
-                         ? String(localized: "This is from a private conversation, so only a link goes. Whoever can read the original can open it.")
-                         : String(localized: "The message goes with a line saying where it came from, and a link to it."))
-                }
+                preview
                 Section {
                     TextField(String(localized: "Add a message (optional)"), text: $comment, axis: .vertical).lineLimit(1...4)
+                    if failed { Text("That did not send. Try again.").foregroundStyle(.red) }
                 }
                 Section {
                     ForEach(places) { c in
@@ -126,27 +172,42 @@ struct ChatForwardSheet: View {
                     }
                 } header: { Text("Where to") }
             }
+            .disabled(busy)
             .searchable(text: $query, prompt: Text("Find a conversation"))
             .navigationTitle("Forward").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Forward") {
-                        guard let target else { return }
-                        busy = true
-                        Task {
-                            if await store.forward(message, to: target, comment: comment.trimmingCharacters(in: .whitespacesAndNewlines), webLink: webLink) { dismiss() }
-                            busy = false
-                        }
-                    }.disabled(target == nil || busy)
+                    if busy {
+                        ProgressView("Sending…")
+                    } else {
+                        Button("Send") { send() }
+                            .disabled(target == nil || webLink == nil)
+                    }
                 }
             }
-            .task {
-                // A link to the message, on the web app, for whoever can read it.
-                if let base = store.baseURL, let web = await ChatJamLink.webURL(base: base) {
-                    webLink = "\(web.absoluteString)/#/m/\(message.id)"
-                }
+            .task(id: attempt) {
+                webLink = await store.forwardLink(for: message)
+                linkFailed = webLink == nil
             }
+        }
+        .environment(\.chatAssets, store.assets)
+        .interactiveDismissDisabled(busy)
+        .modifier(DataRuleAlerts(store: store) { dismiss() })
+        .environment(\.chatDataRuleAlerts, true)
+    }
+
+    private func send() {
+        guard let target, let webLink, !busy else { return }
+        busy = true
+        failed = false
+        Task {
+            if await store.forward(message, to: target, comment: comment, webLink: webLink, showPrivate: showPrivate) {
+                dismiss()
+            } else {
+                failed = store.dataWarning == nil && store.dataBlocked == nil
+            }
+            busy = false
         }
     }
 }

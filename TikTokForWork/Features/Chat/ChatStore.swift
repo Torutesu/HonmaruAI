@@ -482,13 +482,25 @@ final class ChatStore: ObservableObject {
         if let pending = threadReads[key] { return await pending.value }
         let revision = messageRevision
         let pending = Task { () -> ThreadRead? in
-            if let t = try? await ChatService.thread(orgId: orgId, channel: channel, messageId: parentId, before: before, base: base) {
-                return self.threadRead(t, after: revision)
+            for attempt in 0...1 {
+                do {
+                    let t = try await ChatService.thread(orgId: orgId, channel: channel, messageId: parentId, before: before, base: base)
+                    return self.threadRead(t, after: revision)
+                } catch ChatService.Failure.server(404, _) {
+                    // The last reply may have disappeared while offline.
+                    // A failed connection alone must leave the cache intact.
+                    guard generation == self.scopeGeneration, !Task.isCancelled else { return nil }
+                    let gone = ChatMessage(id: parentId, channel: channel, kind: "message", body: "",
+                                           mine: false, createdAt: "", deleted: true, replyCount: 0)
+                    self.upsert(gone)
+                    return nil
+                } catch {
+                    guard attempt == 0 else { return nil }
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return nil }
+                    guard generation == self.scopeGeneration, !Task.isCancelled else { return nil }
+                }
             }
-            do { try await Task.sleep(for: .seconds(1)); try Task.checkCancellation() } catch { return nil }
-            guard generation == self.scopeGeneration else { return nil }
-            guard let t = try? await ChatService.thread(orgId: orgId, channel: channel, messageId: parentId, before: before, base: base) else { return nil }
-            return self.threadRead(t, after: revision)
+            return nil
         }
         threadReads[key] = pending
         let result = await pending.value
@@ -528,7 +540,7 @@ final class ChatStore: ObservableObject {
             result.parent = result.parent.refreshingQuotes(from: m)
             result.replies = result.replies.map { $0.refreshingQuotes(from: m) }
             if m.id == result.parent.id {
-                guard !m.isDeleted else { return nil }
+                guard !m.removedFromHistory else { return nil }
                 result.parent = m
             } else if m.parentId == result.parent.id {
                 if m.isDeleted { result.replies.removeAll { $0.id == m.id } }
@@ -611,24 +623,82 @@ final class ChatStore: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    /// Forward into another conversation. From a DM, a group or a private
-    /// channel only a link goes; whoever can read the original opens it.
+    /// An unknown source stays link-only until its visibility is known.
     func isClosed(_ view: String) -> Bool {
-        view.hasPrefix("dm:") || view.hasPrefix("g:") || view.hasPrefix("ag:") || (conversation(for: view)?.isPrivate ?? false)
+        guard let source = conversation(for: view) else { return true }
+        return source.kind != .channel || source.isPrivate
     }
-    func forward(_ m: ChatMessage, to target: String, comment: String, webLink: String?) async -> Bool {
-        let link = webLink ?? ""
+
+    /// Fetch only a fresh, authorized address. The signed request needs no session header.
+    func readAttachment(_ file: ChatFile, origin: MediaScope) async -> Data? {
+        guard isCurrent(origin), file.size > 0, file.size <= 25 * 1024 * 1024,
+              let addresses = try? await ChatService.freshFileURLs(orgId: origin.orgId, ids: [file.id], base: origin.base),
+              isCurrent(origin), let address = addresses[file.id],
+              let url = URL(string: address.url, relativeTo: origin.base)?.absoluteURL,
+              url.scheme == "https" || url.host == "127.0.0.1" || url.host == "localhost",
+              let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count == file.size,
+              isCurrent(origin) else { return nil }
+        return data
+    }
+
+    struct ForwardLink {
+        let url: URL
+        let messageId: String
+        let origin: MediaScope
+    }
+
+    func forwardLink(for message: ChatMessage) async -> ForwardLink? {
+        guard let origin = mediaScope(message.channel), let url = await messageLink(message),
+              isCurrent(origin), url.host != nil else { return nil }
+        return ForwardLink(url: url, messageId: message.id, origin: origin)
+    }
+
+    struct Forward {
         let body: String
-        if isClosed(m.channel) {
-            body = [comment, link].filter { !$0.isEmpty }.joined(separator: "\n")
-        } else {
-            let quoted = m.body.isEmpty ? "> 📎" : m.body.prefix(600).split(separator: "\n", omittingEmptySubsequences: false).map { "> \($0)" }.joined(separator: "\n")
-            let from = conversation(for: m.channel)
-            let who = m.isAI ? String(localized: "Your AI") : (m.authorName ?? String(localized: "a teammate"))
-            let whereFrom = from.map { $0.kind == .channel ? ", #\($0.name)" : "" } ?? ""
-            body = [comment, quoted, "— \(who)\(whereFrom)", link].filter { !$0.isEmpty }.joined(separator: "\n")
+        let files: [ChatFile]
+
+        init(_ message: ChatMessage, source: ChatConversation?, comment: String, link: URL, showPrivate: Bool) {
+            var lines = [comment.trimmingCharacters(in: .whitespacesAndNewlines)]
+            if let source, source.view == message.channel, (source.kind == .channel && !source.isPrivate) || showPrivate {
+                if !message.body.isEmpty {
+                    lines.append(message.body.components(separatedBy: "\n").map { "> \($0)" }.joined(separator: "\n"))
+                }
+                let who = message.isAI ? String(localized: "Your AI") : (message.authorName ?? String(localized: "a teammate"))
+                lines.append(source.kind == .channel ? "— \(who), #\(source.name)" : "— \(who)")
+                files = message.files ?? []
+            } else {
+                files = []
+            }
+            lines.append(link.absoluteString)
+            body = lines.filter { !$0.isEmpty }.joined(separator: "\n")
         }
-        return await send(target, text: body)
+    }
+
+    func forward(_ m: ChatMessage, to target: String, comment: String, webLink: ForwardLink?, showPrivate: Bool = false) async -> Bool {
+        guard let webLink, webLink.messageId == m.id, webLink.origin.channel == m.channel,
+              isCurrent(webLink.origin), let destination = mediaScope(target), target != m.channel else { return false }
+        let source = conversation(for: m.channel)
+        let post = Forward(m, source: source, comment: comment, link: webLink.url, showPrivate: showPrivate)
+        func stillValid() -> Bool {
+            let latest = messageChanges["\(m.channel)|\(m.id)"]?.message ?? currentMessage(m) ?? m
+            return isCurrent(destination) && !latest.isDeleted && latest.body == m.body
+                && latest.files?.map(\.id) == m.files?.map(\.id)
+                && conversation(for: m.channel)?.isPrivate == source?.isPrivate
+        }
+        guard stillValid() else { return false }
+
+        // Upload ids belong to one conversation. Request fresh read access
+        // and copy files one at a time. Never send a partial set or a signed URL.
+        var copies: [ChatFile] = []
+        for file in post.files {
+            guard stillValid(), let data = await readAttachment(file, origin: webLink.origin),
+                  stillValid(), let copy = await upload(destination, data: data, type: file.type, name: file.name,
+                                                       width: file.width, height: file.height) else { return false }
+            copies.append(copy)
+        }
+        guard stillValid() else { return false }
+        return await send(target, text: post.body, files: copies)
     }
 
     func loadInbox() async {
@@ -652,13 +722,22 @@ final class ChatStore: ObservableObject {
 
     // MARK: A conversation
 
+    // A history request can return after the deletion event.
+    private func currentHistory(_ list: [ChatMessage]) -> [ChatMessage] {
+        list.compactMap { row in
+            guard let prior = messageChanges["\(row.channel)|\(row.id)"]?.message, prior.isDeleted else { return row }
+            if prior.removedFromHistory { return nil }
+            return row.isDeleted && (row.replyCount ?? 0) < (prior.replyCount ?? 0) ? row : prior
+        }
+    }
+
     func open(_ view: String) async {
         guard let orgId, let base else { return }
         let generation = scopeGeneration
         do {
             let list = try await ChatService.messages(orgId: orgId, channel: view, base: base)
             guard !Task.isCancelled, generation == self.scopeGeneration else { return }
-            messages[view] = withHeld(list, view: view, thread: nil)
+            messages[view] = withHeld(currentHistory(list), view: view, thread: nil)
             more[view] = list.count >= page
             olderFailed.remove(view)
         } catch {
@@ -822,7 +901,7 @@ final class ChatStore: ObservableObject {
             let older = try await ChatService.messages(orgId: orgId, channel: view, before: first.createdAt, beforeId: first.id, base: base)
             guard scope == self.scope else { return false }
             let known = Set((messages[view] ?? []).map(\.id))
-            messages[view] = older.filter { !known.contains($0.id) } + (messages[view] ?? [])
+            messages[view] = currentHistory(older).filter { !known.contains($0.id) } + (messages[view] ?? [])
             more[view] = older.count >= page
             return !older.isEmpty
         } catch {
@@ -911,8 +990,8 @@ final class ChatStore: ObservableObject {
         }
         return (list + held.map { heldMessage($0) }).map { message in
             var m = applyingReactionChanges(to: message)
-            if let q = m.replyTo, let fresh = quoteUpdates["\(m.channel)|\(q.id)"] { m.replyTo = fresh }
-            if let q = m.threadParent, let fresh = quoteUpdates["\(m.channel)|\(q.id)"] { m.threadParent = fresh }
+            if let q = m.replyTo, !q.deleted, let fresh = quoteUpdates["\(m.channel)|\(q.id)"] { m.replyTo = fresh }
+            if let q = m.threadParent, !q.deleted, let fresh = quoteUpdates["\(m.channel)|\(q.id)"] { m.threadParent = fresh }
             return m
         }
     }
@@ -1077,8 +1156,12 @@ final class ChatStore: ObservableObject {
     func delete(_ m: ChatMessage) async {
         guard let orgId, let base else { return }
         let scope = self.scope
-        do { if let out = try await ChatService.delete(orgId: orgId, channel: m.channel, messageId: m.id, base: base) { upsert(out, askedIn: scope) } }
-        catch { self.error = error.localizedDescription }
+        do {
+            let out = try await ChatService.delete(orgId: orgId, channel: m.channel, messageId: m.id, base: base)
+            guard scope == self.scope else { return }
+            upsert(out.message)
+            if let parent = out.parent { upsert(parent) }
+        } catch { if scope == self.scope { self.error = error.localizedDescription } }
     }
     private struct ReactionChange {
         let desired: Bool
@@ -1124,7 +1207,7 @@ final class ChatStore: ObservableObject {
             guard generation == scopeGeneration else { return nil }
             guard let found, !found.isDeleted else {
                 reactionChanges[key] = nil
-                var removed = m; removed.deleted = true; upsert(removed)
+                if let found { upsert(found) }
                 return nil
             }
             let mine = found.reactions?.first(where: { $0.emoji == emoji }).map { $0.refs.contains(change.myRef) } ?? false
@@ -1261,7 +1344,9 @@ final class ChatStore: ObservableObject {
         let requestedBase = base
         let cached = viewKey(parentId).flatMap { threadCache[$0] }
         let priorRange = viewKey(parentId).flatMap { threadRanges[$0] }
-        let head = cachedParent ?? cached?.parent ?? messages[channel]?.first { $0.id == parentId } ?? threads.first { $0.parent.channel == channel && $0.parent.id == parentId }?.parent
+        let latest = messageChanges["\(channel)|\(parentId)"]?.message
+        if latest?.removedFromHistory == true { closeThread(); return false }
+        let head = latest?.isDeleted == true ? latest : cachedParent ?? cached?.parent ?? messages[channel]?.first { $0.id == parentId } ?? threads.first { $0.parent.channel == channel && $0.parent.id == parentId }?.parent
         let kept = cached?.replies ?? threads.first { $0.parent.channel == channel && $0.parent.id == parentId }?.replies ?? []
         thread = head.map { ChatThread(parent: $0, replies: withHeld(kept, view: channel, thread: parentId), more: cached?.more, nextCursor: cached?.nextCursor) }
         threadOlderLoading = false; threadOlderFailed = false
@@ -1295,6 +1380,7 @@ final class ChatStore: ObservableObject {
             deleted.deleted = true
             upsert(deleted)
         }
+        if read.parent.isDeleted { upsert(read.parent) }
         let refreshed = refreshedThread(read, keeping: thread, olderIds: retainedIds, range: olderOrder.isEmpty ? nil : priorRange)
         recordThreadRange(refreshed, serverOrder: olderOrder + connected.fetchedOrder)
         thread = refreshed
@@ -1549,6 +1635,11 @@ final class ChatStore: ObservableObject {
 
     /// A changed or new message, wherever it shows.
     func upsert(_ incoming: ChatMessage, recordChange: Bool = true) {
+        // A delayed edit or delete response must not restore a deleted body
+        // or reopen an empty thread. Deleted starters accept no new replies.
+        if let prior = messageChanges["\(incoming.channel)|\(incoming.id)"]?.message, prior.isDeleted {
+            guard incoming.isDeleted, (incoming.replyCount ?? 0) <= (prior.replyCount ?? 0) else { return }
+        }
         var m = incoming
         if let myRef {
             if m.authorRef == myRef { m.mine = true }
@@ -1563,7 +1654,7 @@ final class ChatStore: ObservableObject {
         m = applyingReactionChanges(to: m)
         // Ours, brought by the socket before the answer to the send: in the
         // place of the copy on its way, not beside it.
-        if m.mine, !m.id.hasPrefix("tmp-"), let held = heldSends.first(where: { id, h in
+        if !m.isDeleted, m.mine, !m.id.hasPrefix("tmp-"), let held = heldSends.first(where: { id, h in
             h.orgId == orgId && h.view == m.channel && h.text == m.body && h.parentId == m.parentId && ChatSends.shared.states[id] == .pending
         })?.key, !(messages[m.channel]?.contains { $0.id == m.id } ?? false), !(thread?.replies.contains { $0.id == m.id } ?? false) {
             return landed(held, as: m)
@@ -1571,17 +1662,20 @@ final class ChatStore: ObservableObject {
         if threadReference?.channel == m.channel && threadReference?.id == m.id { threadReference = m.isDeleted ? nil : m; threadReferenceFailed = m.isDeleted }
         for key in Array(threadCache.keys) {
             guard var cached = threadCache[key], cached.parent.channel == m.channel else { continue }
-            if cached.parent.id == m.id && !m.isDeleted { cached.parent = m }
+            if cached.parent.id == m.id && !m.removedFromHistory { cached.parent = m }
             if m.isDeleted { cached.replies.removeAll { $0.id == m.id } }
             else if let i = cached.replies.firstIndex(where: { $0.id == m.id }) { cached.replies[i] = m }
             threadCache[key] = cached
         }
-        if m.isDeleted, m.parentId == nil {
+        if m.removedFromHistory, m.parentId == nil {
             threads.removeAll { $0.parent.channel == m.channel && $0.parent.id == m.id }
             if let key = viewKey(m.id) { threadCache[key] = nil; threadRanges[key] = nil }
         }
         for i in threads.indices where threads[i].parent.channel == m.channel {
-            if threads[i].parent.id == m.id && !m.isDeleted { threads[i].parent = m }
+            if threads[i].parent.id == m.id {
+                threads[i].parent = m
+                if let count = m.replyCount { threads[i].replyCount = count }
+            }
             if m.isDeleted { threads[i].replies.removeAll { $0.id == m.id } }
             else if let j = threads[i].replies.firstIndex(where: { $0.id == m.id }) { threads[i].replies[j] = m }
         }
@@ -1596,16 +1690,15 @@ final class ChatStore: ObservableObject {
         }
         var list = messages[m.channel] ?? []
         if let i = list.firstIndex(where: { $0.id == m.id }) {
-            // Deleted is gone, its thread with it — never a "was deleted" line.
-            if m.isDeleted { list.remove(at: i) } else { list[i] = m }
+            if m.removedFromHistory { list.remove(at: i) } else { list[i] = m }
         } else if !m.isDeleted {
             list.append(m)
             if !m.mine { activity[m.channel] = ChatActivity(channel: m.channel, lastAt: m.createdAt, preview: String(m.body.prefix(120)), lastBy: m.authorName) }
         }
-        if m.isDeleted, m.parentId == nil { list = Self.withoutReplies(of: m.id, in: list) }
+        if m.removedFromHistory, m.parentId == nil { list = Self.withoutReplies(of: m.id, in: list) }
         if messages[m.channel] != nil { messages[m.channel] = list }
         if thread?.parent.id == m.id {
-            if m.isDeleted { closeThread() } else { thread?.parent = m }
+            if m.removedFromHistory { closeThread() } else { thread?.parent = m }
         }
     }
 

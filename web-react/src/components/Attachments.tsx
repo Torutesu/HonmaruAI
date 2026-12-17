@@ -9,7 +9,7 @@ import './Attachments.css'
 import { composing } from '../utils/keys'
 import {documentKind} from '../utils/documentPreview'
 const DocumentPreview=lazy(()=>import('./DocumentPreview'))
-import { fileSrc, useFileUrls } from '../utils/mediaUrls'
+import { addressOf, fileSrc, useFileUrls } from '../utils/mediaUrls'
 import { watchAttachmentVideo, toggleVideoFullscreen } from '../utils/attachmentVideo'
 
 // Files and pictures: going up from the composer, and shown in a message.
@@ -25,6 +25,7 @@ export const MAX_BYTES = 25 * 1024 * 1024
 
 export interface Upload {
   key: string
+  deadline?: number
   name: string
   type: string
   size: number
@@ -132,16 +133,92 @@ export function sizeLabel(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
 }
 
-/// What is going up for one composer.
-export function useUploads(api: { httpBase: string; orgId: string; sessionToken: string }, onProblem: (text: string) => void) {
+export function clipboardFiles(data: DataTransfer): File[] {
+  if (data.files?.length) return Array.from(data.files)
+  return Array.from(data.items || []).flatMap(item => {
+    const file = item.kind === 'file' && item.getAsFile()
+    return file ? [file] : []
+  })
+}
+
+// Keep object URLs in this mounted chat only. An upload finishing after a
+// switch still writes to the draft that started it. The Worker sweeps
+// unclaimed uploads after 24 hours, independently of signed preview URLs.
+const UPLOAD_LIFETIME = 86400000
+// Use the same sign-out cleanup as draft text. Keep references, never
+// the session token, local image bytes, object URLs or signed download addresses. An interrupted
+// upload remains visible as failed so a caption cannot go out by itself.
+function rememberUploads(base: string, token: string, scope: string, items: Upload[]) {
+  const key = 'draft:files:' + JSON.stringify([base, scope])
+  try {
+    if (!token || localStorage.getItem('sessionToken') !== token) return
+    if (!items.length) { localStorage.removeItem(key); return }
+    localStorage.setItem(key, JSON.stringify(items.map(i => ({
+      name: i.name, type: i.type, size: i.size, key: i.key,
+      id: i.state === 'done' ? i.file?.id : undefined, deadline: i.deadline,
+    }))))
+  } catch { /* Storage disabled or full. Navigation still works. */ }
+}
+
+function recalledUploads(base: string, scope: string): Upload[] {
+  try {
+    const saved = JSON.parse(localStorage.getItem('draft:files:' + JSON.stringify([base, scope])) || '[]')
+    if (!Array.isArray(saved) || saved.length > MAX_FILES) return []
+    return saved.map(({ key, name, type, size, id, deadline }): Upload => {
+      if (typeof key !== 'string' || typeof name !== 'string' || typeof type !== 'string' || !Number.isFinite(size)) throw Error()
+      const item = { key, name, type, size, preview: null }
+      if (typeof id !== 'string' || !/^f_[0-9a-f]{24}$/.test(id) || !Number.isFinite(deadline)
+          || deadline <= Date.now() || deadline > Date.now() + UPLOAD_LIFETIME) return { ...item, state: 'failed' }
+      return { ...item, state: 'done', deadline, file: { id, name, type, size, url: '', expiresAt: 1 } }
+    })
+  } catch { return [] }
+}
+
+export function useUploads(api: { httpBase: string; orgId: string; sessionToken: string }, onProblem: (text: string) => void, scope: string) {
   const t = useT()
-  const [items, setItems] = useState<Upload[]>([])
-  const itemsRef = useRef(items)
-  itemsRef.current = items
-  useEffect(() => () => { for (const i of itemsRef.current) if (i.preview) URL.revokeObjectURL(i.preview) }, [])
+  const drafts = useRef(new Map<string, Upload[]>())
+  const [, refresh] = React.useReducer(n => n + 1, 0)
+  const { httpBase: base, sessionToken: token } = api
+  React.useLayoutEffect(() => {
+    if (drafts.current.has(scope)) return
+    const kept = recalledUploads(base, scope)
+    if (kept.length) { drafts.current.set(scope, kept); refresh() }
+  }, [base, scope])
+  const items = drafts.current.get(scope) || []
+  const restored = items.flatMap(i => i.file && !i.file.url ? [i.file] : [])
+  useFileUrls(base, restored)
+  const shown = restored.length ? items.map(i => {
+    if (!i.file || i.file.url) return i
+    const address = addressOf(i.file)
+    if (!address.url) return i
+    return { ...i, file: { ...i.file, ...address }, preview: mediaKind(i.type, i.name) === 'image' ? fileSrc(base, address.url) : null }
+  }) : items
+  const setItems = useCallback((change: (items: Upload[]) => Upload[]) => {
+    const previous = drafts.current.get(scope) || []
+    const next = change(previous)
+    // A late network callback after unmount or removal no longer owns a draft.
+    if (!previous.length && !next.length) return
+    rememberUploads(base, token, scope, next)
+    if (next.length) drafts.current.set(scope, next)
+    else drafts.current.delete(scope)
+    refresh()
+  }, [base, token, scope])
+  useEffect(() => () => {
+    for (const list of drafts.current.values()) for (const i of list) if (i.preview) URL.revokeObjectURL(i.preview)
+    drafts.current.clear()
+  }, [])
+  const deadline = Math.min(...items.map(i => i.deadline ?? Infinity))
+  useEffect(() => {
+    if (!Number.isFinite(deadline)) return
+    const timer = setTimeout(() => {
+      setItems(list => list.map(i => i.deadline && i.deadline <= Date.now()
+        ? { ...i, state: 'failed', file: undefined, deadline: undefined } : i))
+    }, Math.max(0, deadline - Date.now()))
+    return () => clearTimeout(timer)
+  }, [deadline, setItems])
 
   const add = useCallback((files: File[], channel: string) => {
-    const room = MAX_FILES - itemsRef.current.length
+    const room = MAX_FILES - (drafts.current.get(scope)?.length || 0)
     if (files.length > room) onProblem(t('Up to {n} files in one message.', { n: MAX_FILES }))
     for (const f of files.slice(0, Math.max(0, room))) {
       // A photo over the limit may still go once it is redrawn smaller.
@@ -161,28 +238,28 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
             method: 'POST', headers: { 'x-session-token': api.sessionToken, 'content-type': ready.type }, body: ready.body,
           })
           const data = await res.json().catch(() => ({}))
-          if (!res.ok) throw new Error(data.message || '')
-          setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'done', file: data.file } : x)))
+          if (!res.ok || !data.file?.id) throw new Error(data.message || '')
+          setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'done', file: data.file, deadline: Date.now() + UPLOAD_LIFETIME } : x)))
         } catch (e) {
           setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'failed' } : x)))
           onProblem((e as Error).message || t('{name} did not upload. Try again.', { name: up.name }))
         }
       })()
     }
-  }, [api.httpBase, api.orgId, api.sessionToken, onProblem, t])
+  }, [api.httpBase, api.orgId, api.sessionToken, onProblem, t, scope, setItems])
 
   /// Files already up, back in the box: a message that did not go, being
   /// written again. Nothing to upload — they are named as they are — and,
   /// as for any file added, no more than a message can carry.
   const restore = useCallback((files: FileRef[]) => {
-    const room = MAX_FILES - itemsRef.current.length
+    const room = MAX_FILES - (drafts.current.get(scope)?.length || 0)
     if (files.length > room) onProblem(t('Up to {n} files in one message.', { n: MAX_FILES }))
     const back = files.slice(0, Math.max(0, room)).map((f): Upload => ({
       key: `${Date.now()}-${Math.random().toString(36).slice(2)}`, name: f.name, type: f.type, size: f.size,
-      preview: mediaKind(f.type, f.name) === 'image' ? fileSrc(api.httpBase, f.url) : null, state: 'done', file: f,
+      preview: mediaKind(f.type, f.name) === 'image' ? fileSrc(api.httpBase, f.url) : null, state: 'done', file: f, deadline: Date.now() + UPLOAD_LIFETIME,
     }))
     if (back.length) setItems((prev) => [...prev, ...back])
-  }, [api.httpBase, onProblem, t])
+  }, [api.httpBase, onProblem, t, scope, setItems])
 
   const remove = useCallback((key: string) => {
     setItems((prev) => {
@@ -190,13 +267,17 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
       if (gone?.preview) URL.revokeObjectURL(gone.preview)
       return prev.filter((x) => x.key !== key)
     })
-  }, [])
-  const clear = useCallback(() => {
-    setItems((prev) => { for (const i of prev) if (i.preview) URL.revokeObjectURL(i.preview); return [] })
-  }, [])
+  }, [setItems])
+  const clear = useCallback((key = scope) => {
+    for (const i of drafts.current.get(key) || []) if (i.preview) URL.revokeObjectURL(i.preview)
+    drafts.current.delete(key)
+    rememberUploads(base, token, key, [])
+    refresh()
+  }, [base, token, scope])
   const ids = items.filter((i) => i.state === 'done' && i.file).map((i) => i.file!.id)
   const busy = items.some((i) => i.state === 'up')
-  return { items, add, restore, remove, clear, ids, busy }
+  const invalid = () => items.some(i => i.state === 'failed' || (i.deadline != null && i.deadline <= Date.now()))
+  return { items: shown, add, restore, remove, clear, ids, busy, invalid }
 }
 
 /// What is going up, over the words, each with a way to take it back.
