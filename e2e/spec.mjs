@@ -1855,7 +1855,7 @@ await step('a message is edited, reacted to, answered in a thread, pinned and un
       .catch(() => { throw new Error('deleting a message did not ask which one, in the app') })
     await d.click('[data-delete-confirm]')
     await d.waitForSelector(oops, { state: 'detached', timeout: 10000 }).catch(() => { throw new Error('a deleted message is still there') })
-    // ⇧ on Delete skips the question, as in Discord.
+    // ⇧ on Delete asks as well: deleting one message always asks.
     await d.fill('.slk-input', 'typo, never mind')
     await d.keyboard.press('Enter')
     const typo = '.slk-msg:has-text("typo, never mind")'
@@ -1863,10 +1863,12 @@ await step('a message is edited, reacted to, answered in a thread, pinned and un
     await d.hover(typo)
     await d.click(`${typo} [aria-label="More actions"]`)
     await d.click(`${typo} .slk-menu button.danger`, { modifiers: ['Shift'] })
+    await d.waitForSelector('.cl-delete-dialog [data-delete-preview]:has-text("typo, never mind")', { timeout: 5000 })
+      .catch(() => { throw new Error('⇧ Delete did not ask') })
+    await d.click('[data-delete-confirm]')
     await d.waitForSelector(typo, { state: 'detached', timeout: 10000 }).catch(() => { throw new Error('⇧ Delete did not delete the message') })
-    if (await d.$('.cl-delete-dialog')) throw new Error('⇧ Delete still asked')
     // The letters the ⋯ menu shows: ↑ on the log picks the last message, E
-    // edits it and Esc hands focus back to it, ⌫ asks, ⇧⌫ does not.
+    // edits it and Esc hands focus back to it, ⌫ and ⇧⌫ both ask.
     await d.fill('.slk-input', 'said with the keys')
     // This scenario covers an acknowledged message. The separate scenario
     // below covers deleting while the POST is still in flight.
@@ -1918,6 +1920,8 @@ await step('a message is edited, reacted to, answered in a thread, pinned and un
     if (!(await d.$(keyed))) throw new Error('cancelling the question deleted the message')
     await onKeyed().catch(() => { throw new Error('focus did not come back to the message after the question') })
     await d.keyboard.press('Shift+Backspace')
+    await d.waitForSelector('[data-delete-confirm]', { timeout: 5000 }).catch(() => { throw new Error('⇧⌫ did not ask') })
+    await d.click('[data-delete-confirm]')
     await d.waitForSelector(keyed, { state: 'detached', timeout: 10000 }).catch(() => { throw new Error('⇧⌫ did not delete the picked message') })
     d.off('dialog', onNative)
     if (nativeAsked) throw new Error('deleting a message opened the browser’s own box')
