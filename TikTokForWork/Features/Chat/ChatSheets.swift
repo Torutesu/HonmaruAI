@@ -1444,6 +1444,18 @@ enum ChatPhotos {
         return (jpeg, image.width, image.height)
     }
 
+    /// Whether ImageIO can actually make a picture from these bytes: a tiny
+    /// thumbnail, so checking a pasted type costs next to nothing.
+    static func decodes(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) != nil else { return false }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 8,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) != nil
+    }
+
     /// The largest file the Worker keeps (MAX_FILE_BYTES).
     static let maxBytes = 25 * 1024 * 1024
 
@@ -1500,10 +1512,10 @@ enum ChatPhotos {
                         }
                     }
                     // UIKit's own com.apple.uikit.image is an archived
-                    // UIImage, not image bytes: skip anything ImageIO
-                    // cannot name and try the next type.
-                    if let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
-                       CGImageSourceGetType(source) != nil { return data }
+                    // UIImage, not image bytes, and some formats (HEIC on a
+                    // simulator) name a type ImageIO cannot decode here: keep
+                    // only data that really decodes, else try the next type.
+                    if let data, ChatPhotos.decodes(data) { return data }
                 }
                 if provider.canLoadObject(ofClass: UIImage.self) {
                     let image: UIImage? = await withCheckedContinuation { continuation in
@@ -1511,7 +1523,7 @@ enum ChatPhotos {
                             continuation.resume(returning: object as? UIImage)
                         }
                     }
-                    if let image { return await Task.detached(priority: .userInitiated) { image.pngData() }.value }
+                    if let image { return await Task.detached(priority: .userInitiated) { image.jpegData(compressionQuality: 0.95) }.value }
                 }
                 return nil
             }
