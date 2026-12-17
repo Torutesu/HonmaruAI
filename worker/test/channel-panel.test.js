@@ -311,3 +311,41 @@ test("with the Worker's key, a recording plays only by an address signed for som
   // Someone outside the workspace is given no address.
   expect((await post("/channels/jam/audio-url", outsider, { orgId: ORG, id }, KEYED)).status).toBe(403);
 });
+
+test("shared items page through live roots and replies within the reader's conversation", async () => {
+  const channel = "b:cafe", time = "2026-09-23T10:00:00.000Z";
+  const root = await say(channel, "toru", "", time);
+  const reply = await say(channel, "mika", "https://example.org/one, https://example.org/two https://cdn.test/files/id?e=1&s=secret https://user:password@example.org", time, { parentId: root });
+  for (const [id, source, type] of [["photo", root, "image/jpeg"], ["doc", reply, "application/pdf"]]) {
+    await env.DB.prepare("INSERT INTO message_files(id,org_id,channel,message_id,uploader,name,type,size,created_at) VALUES(?1,?2,?3,?4,'toru',?1,?5,100,?6)")
+      .bind(id, ORG, channel, source, type, time).run();
+  }
+  const gone = await say(channel, "toru", "https://gone.test", time);
+  await say(channel, "toru", "https://orphan.test", time, { parentId: gone });
+  await env.DB.prepare("UPDATE channel_messages SET deleted_at=?1 WHERE org_id=?2 AND id=?3").bind(time, ORG, gone).run();
+  await env.DB.prepare("INSERT INTO businesses (org_id,slug,name,private,created_at) VALUES (?1,'other','Other',1,?2)").bind(ORG, time).run();
+  await say("b:other", "toru", "https://private.test", time);
+  await say(channel, "toru", "plain text", time);
+  const page = (params = {}, token = mika) => get("/channels/details?" + q({ orgId: ORG, channel, shared: "1", limit: "1", ...params }), token);
+  const first = await (await page()).json();
+  expect(first.items).toEqual([expect.objectContaining({ id: reply, parentId: root, links: ["https://example.org/one", "https://example.org/two"], files: [expect.objectContaining({ id: "doc" })] })]);
+  expect(first.nextCursor).toBeTruthy();
+  const last = await (await page({ before: first.nextCursor })).json();
+  expect(last.items.map(item => item.id)).toEqual([root]);
+  expect(last.items[0].files[0].expiresAt).toBeGreaterThan(Date.now());
+  expect(last.nextCursor).toBeNull();
+  expect((await page({ before: "bad" })).status).toBe(400);
+  expect((await page({}, outsider)).ok).toBe(false);
+  expect((await page({ channel: "b:other" })).ok).toBe(false);
+});
+
+test("the gallery keeps files and links in retained replies but drops the deleted starter", async () => {
+  const channel = "b:cafe", time = "2026-09-23T10:00:00.000Z";
+  const root = await say(channel, "toru", "https://deleted.test", time);
+  const reply = await say(channel, "mika", "https://kept.test", time, { parentId: root });
+  await env.DB.prepare("INSERT INTO message_files(id,org_id,channel,message_id,uploader,name,type,size,created_at) VALUES('kept',?1,?2,?3,'mika','photo.jpg','image/jpeg',100,?4)")
+    .bind(ORG, channel, reply, time).run();
+  await env.DB.prepare("UPDATE channel_messages SET deleted_at=?1, keep_replies=1 WHERE org_id=?2 AND id=?3").bind(time, ORG, root).run();
+  const page = await (await get("/channels/details?" + q({ orgId: ORG, channel, shared: "1" }), mika)).json();
+  expect(page.items).toEqual([expect.objectContaining({ id: reply, parentId: root, links: ["https://kept.test"], files: [expect.objectContaining({ id: "kept" })] })]);
+});

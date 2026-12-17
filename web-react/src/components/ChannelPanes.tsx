@@ -1,3 +1,4 @@
+import { SharedItems } from './SharedItems'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AgentAvatar } from './AgentAvatar'
 import { useT } from '../utils/i18n'
@@ -212,7 +213,7 @@ export function ChannelDetails({
   onSettings: (() => void) | null
   onInvite: (managed?: boolean) => void
   onProfile: (ref: string) => void
-  onJump: (messageId: string) => void
+  onJump: (messageId: string, parentId: string | null) => void
   /// What the header counts, as the panel last read it.
   onCounts?: (counts: Details['counts']) => void
   onClose: () => void
@@ -355,7 +356,7 @@ export function ChannelDetails({
       <nav className="slk-tabs slk-details-tabs" role="tablist" aria-label={t('Channel details')}>
         {tabs.map(([key, label, n]) => (
           <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''} onClick={() => onTab(key)} data-tab={key}>
-            {label}<span className="slk-tab-count">{n}</span>
+            {label}{key !== 'attachments' && <span className="slk-tab-count">{n}</span>}
           </button>
         ))}
       </nav>
@@ -433,24 +434,8 @@ export function ChannelDetails({
           </>
         )}
         {d && tab === 'attachments' && (
-          d.attachments.length === 0
-            ? <p className="slk-empty">{t('Links shared here are collected here.')}</p>
-            : (
-              <ul className="slk-details-list">
-                {d.attachments.map((a) => (
-                  <li key={`${a.messageId}-${a.url}`} className="slk-attachment">
-                    <span className="slk-attachment-mark" aria-hidden="true">{a.host.charAt(0).toUpperCase()}</span>
-                    <span className="slk-member-main">
-                      <a className="slk-member-name" href={safeHref(a.url) ?? undefined} target="_blank" rel="noopener noreferrer" title={a.url}>{a.url.replace(/^https?:\/\/(www\.)?/, '')}</a>
-                      <span className="slk-member-title">
-                        {a.authorName || t('Your AI')} · {new Date(a.at).toLocaleDateString(locale, { month: 'short', day: 'numeric' })}
-                        {' · '}<button type="button" className="slk-link-button" onClick={() => onJump(a.messageId)}>{t('Go to the message')}</button>
-                      </span>
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )
+          <SharedItems key={JSON.stringify([api.httpBase, api.orgId, headers['x-session-token'], view])}
+            base={api.httpBase} orgId={api.orgId} headers={headers} view={view} locale={locale} onJump={onJump} />
         )}
         {d && tab === 'automations' && (
           <>

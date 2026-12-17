@@ -83,7 +83,7 @@ import { sha256Hex } from "./auth.js";
 import { applyAutoRule, listAutoRules, addAutoRule, removeAutoRule } from "./autorules.js";
 import { setStatus, rememberTimezone, redirectIfAway, setChannelPref, prefsFor, memberProfile } from "./people.js";
 import { scheduleMessage, listScheduled, cancelScheduled, saveForLater, listSaved, finishSaved, listSent } from "./later.js";
-import { channelDetails, setDescription, channelRow } from "./channelDetails.js";
+import { channelDetails, sharedItems, setDescription, channelRow } from "./channelDetails.js";
 import { channelJournal, forgetJournalDay, validDay, validZone } from "./journal.js";
 import { settleUsage } from "./ledger.js";
 import { readCapped } from "./media.js";
@@ -3190,6 +3190,12 @@ export async function handleChannels(request, env, url, { route, after }) {
     const orgId = url.searchParams.get("orgId");
     const ctx = await inChannel(env, request, { orgId, channel: url.searchParams.get("channel") });
     if (ctx.denied) return ctx.denied;
+    if (url.searchParams.get("shared") === "1") {
+      let page;
+      try { page = threadPageRequest(url.searchParams); }
+      catch { return json({ message: "Invalid page." }, 400); }
+      return json(await sharedItems(env.DB, orgId, ctx.resolved.key, ctx.members, page ?? { limit: 24 }));
+    }
     const locale = await loadCopy(env, ctx.who.user.locale || "en", { orgId });
     const details = await channelDetails(env.DB, orgId, { resolved: ctx.resolved, viewer: ctx.who.user, members: ctx.members, locale });
     const roomState = await roomRoleState(env.DB, orgId, ctx.resolved.key);

@@ -56,6 +56,8 @@ struct ConversationView: View {
     @State private var showThread = false
     @State private var mediaSelection = UUID()
     @State private var showPins = false
+    @State private var showShared = false
+    @State private var sharedSource: ChatSharedItems.Item?
     @State private var pins: [ChatMessage] = []
     @State private var profileRef: String?
     @State private var openCard: DecisionCard?
@@ -221,6 +223,13 @@ struct ConversationView: View {
         .sheet(item: $reactingTo) { m in ChatEmojiPicker { e in Task { await store.react(m, e) } } }
         .onDisappear { mediaSelection = UUID(); attached = []; uploading = 0 }
         .sheet(isPresented: $showThread, onDismiss: { store.closeThread() }) { ChatThreadSheet(store: store, onOpenCard: open(card:)) }
+        .sheet(isPresented: $showShared, onDismiss: openSharedSource) {
+            if let orgId = appState.currentUser?.teamID, let base = appState.backendBaseURL {
+                ChatSharedItems(channel: view, orgId: orgId, base: base) { sharedSource = $0 }
+                    .environment(\.chatAssets, store.assets)
+                    .id("\(appState.currentUser?.id ?? "")|\(orgId)|\(base)|\(view)")
+            }
+        }
         .sheet(isPresented: $showPins) { pinsSheet }
         .sheet(isPresented: $canvasOpen) { ChatCanvasSheet(view: view, title: title).environmentObject(appState) }
         .sheet(isPresented: $agentsOpen) { ChatChannelAgentsSheet(store: store, view: view, title: title) }
@@ -845,6 +854,7 @@ struct ConversationView: View {
             } label: { Image(systemName: "pin") }
                 .accessibilityLabel("Pinned messages")
             Menu {
+                Button { showShared = true } label: { Label("Photos, files and links", systemImage: "photo.on.rectangle") }
                 Button { canvasOpen = true } label: { Label("Canvas", systemImage: "doc.richtext") }
                 if let c = conversation, c.kind == .channel || c.kind == .group {
                     Button { agentsOpen = true } label: { Label("Agents in this conversation", systemImage: "sparkles.rectangle.stack") }
@@ -887,6 +897,19 @@ struct ConversationView: View {
             } label: { Image(systemName: store.prefs[view] == "mute" ? "bell.slash" : "ellipsis.circle") }
                 .accessibilityLabel("Conversation settings")
         }
+    }
+
+    private func openSharedSource() {
+        guard let item = sharedSource else { return }
+        sharedSource = nil
+        if item.parentId == nil && list.contains(where: { $0.id == item.id }) {
+            quoteJump = item.id
+            return
+        }
+        // A thread can open directly even when its root is years back.
+        store.threadJump = item.parentId == nil ? nil : item.id
+        showThread = true
+        Task { await store.openThread(channel: view, parentId: item.parentId ?? item.id) }
     }
 
     private var pinsSheet: some View {
