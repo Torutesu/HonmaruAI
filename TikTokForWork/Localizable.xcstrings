@@ -22337,6 +22337,90 @@
         }
       }
     },
+    "Reply not confirmed": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信を確認できませんでした"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Respuesta sin confirmar"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réponse non confirmée"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antwort nicht bestätigt"
+          }
+        }
+      }
+    },
+    "Reply not confirmed. Expand to try again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信を確認できませんでした。通知を展開して再試行してください。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Respuesta sin confirmar. Amplía la notificación para volver a intentarlo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réponse non confirmée. Développez la notification pour réessayer."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antwort nicht bestätigt. Erweitere die Mitteilung, um es erneut zu versuchen."
+          }
+        }
+      }
+    },
+    "Reply not sent. Check your account and workspace in Honmaru.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返信できませんでした。Honmaru でアカウントとワークスペースを確認してください。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Respuesta no enviada. Comprueba tu cuenta y espacio de trabajo en Honmaru."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réponse non envoyée. Vérifiez votre compte et votre espace de travail dans Honmaru."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antwort nicht gesendet. Prüfe dein Konto und deinen Arbeitsbereich in Honmaru."
+          }
+        }
+      }
+    },
     "Reply": {
       "localizations": {
         "ja": {

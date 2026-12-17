@@ -317,7 +317,8 @@ async function deliverMessagePush(env, job, { now = Date.now(), membersOf = new 
   // got neither the laptop's banner (it was in front) nor the phone's.
   // Out of the workspace in the minute since it was queued: a channel's
   // key is the same for everyone, so nothing below would stop it.
-  if (!members.some((m) => m.login === job.login)) return { skipped: true };
+  const recipient = members.find((m) => m.login === job.login);
+  if (!recipient) return { skipped: true };
   const view = viewOf(msg.channel, job.login, members);
   if (!view) return { skipped: true };
   const where = msg.channel.startsWith("b:")
@@ -331,7 +332,7 @@ async function deliverMessagePush(env, job, { now = Date.now(), membersOf = new 
   const translated = msg.body ? await textFor(env, job.org_id, msg, job.login).catch(() => msg.body) : "";
   const said = pushWords(msg.body, translated);
   const body = said ? pushPreview(said) : files;
-  return pushMessage(env, job.login, { deliveryJobId, title, body, orgId: job.org_id, channel: view, messageId: msg.id, parentId: msg.parent_id || null, at: msg.created_at });
+  return pushMessage(env, job.login, { recipientRef: recipient.ref, deliveryJobId, title, body, orgId: job.org_id, channel: view, messageId: msg.id, parentId: msg.parent_id || null, at: msg.created_at });
 }
 
 async function deliverAppNotificationPush(env,job,parts,{now=Date.now(),deliveryJobId}={}){
@@ -514,7 +515,7 @@ export async function clearDeliveredMessages(env, orgId, login, messageIds) {
 
 /// One message to every phone and browser this person has: iPhones through
 /// APNs, Android phones through FCM, each only when its key is set.
-async function pushMessage(env, login, { title, body, orgId, channel, messageId, parentId, at = null, deliveryJobId }) {
+async function pushMessage(env, login, { recipientRef, title, body, orgId, channel, messageId, parentId, at = null, deliveryJobId }) {
   let delivered = 0; let retry = false;
   const devices = (apnsConfigured(env) || isFcmConfigured(env)) ? await devicesForLogin(env.DB, login) : [];
   if (isFcmConfigured(env)) {
@@ -540,7 +541,10 @@ async function pushMessage(env, login, { title, body, orgId, channel, messageId,
         // Grouped by workspace and conversation: two teams' #general are not one thread.
         // `at`: when it was said, so a late "read" push takes down only what
         // was read (TikTokForWork PushService.clearDelivered), not newer ones.
-        payload: { aps: { alert: { title, body }, sound: "default", "thread-id": `${orgId}|${channel}` }, kind: "message", orgId, channel, messageId, parentId, ...(at ? { at } : {}) },
+        payload: {
+          aps: { alert: { title, body }, sound: "default", "thread-id": `${orgId}|${channel}`, category: "HONMARU_CHAT" },
+          kind: "message", recipientRef, orgId, channel, messageId, parentId, ...(at ? { at } : {}),
+        },
       }));
       retry ||= retryable(result);
       if (result.ok) delivered += 1;
