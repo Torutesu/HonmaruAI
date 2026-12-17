@@ -10,6 +10,12 @@ import UniformTypeIdentifiers
 struct ChatThreadSheet: View {
     @ObservedObject var store: ChatStore
     let onOpenCard: (String) -> Void
+    @Environment(\.openTeammateDM) private var onMessage
+    @State private var profile: IdentifiedRef?
+    @State private var messageRef: String?
+    @State private var editing: ChatMessage?
+    @State private var forwarding: ChatMessage?
+    @State private var copyFailed = false
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
     /// "Also send to the conversation": for the next reply only.
@@ -246,6 +252,17 @@ struct ChatThreadSheet: View {
             .onChange(of: draft) { _, text in
                 if let id = store.thread?.parent.id { store.setDraft("thread:\(id)", text) }
             }
+            .sheet(item: $profile, onDismiss: {
+                if let ref = messageRef, let onMessage {
+                    dismiss()
+                    onMessage(ref)
+                }
+            }) { person in
+                ChatProfileSheet(store: store, ref: person.ref, onMessage: { messageRef = $0 })
+            }
+            .sheet(item: $editing) { message in ChatThreadEditSheet(store: store, message: message) }
+            .sheet(item: $forwarding) { message in ChatForwardSheet(store: store, message: message) }
+            .alert("Couldn’t copy the image.", isPresented: $copyFailed) { Button("OK", role: .cancel) {} }
             .sheet(item: $reactingTo) { m in ChatEmojiPicker { e in Task { await store.react(m, e) } } }
             .sheet(item: $store.threadReference, onDismiss: { referenceButtonFocused = true }) { message in
                 ChatThreadReferenceSheet(message: message) { store.threadReference = nil }
@@ -346,7 +363,7 @@ struct ChatThreadSheet: View {
         ChatMessageRow(message: m, inThread: true, highlighted: highlight == m.id, nameOf: store.nameOf(ref:),
                        onReact: { e in Task { await store.react(m, e) } },
                        onAddReaction: { reactingTo = m },
-                       onOpenThread: {}, onOpenCard: onOpenCard, onProfile: { _ in },
+                       onOpenThread: {}, onOpenCard: onOpenCard, onProfile: { profile = IdentifiedRef(ref: $0) },
                        onOpenQuote: { quoteJump = $0 })
             .modifier(ChatSendState(message: m))
             // Swiped to the left: answered, as in the conversation (#237).
@@ -356,7 +373,11 @@ struct ChatThreadSheet: View {
                 if !m.isDeleted && !m.id.hasPrefix("tmp-") {
                     Button { startReply(m) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
                     Button { reactingTo = m } label: { Label("Add reaction", systemImage: "face.smiling") }
-                    Button { UIPasteboard.general.string = m.body } label: { Label("Copy text", systemImage: "doc.on.doc") }
+                    if m.canEditText {
+                        Button { editing = m } label: { Label("Edit message", systemImage: "pencil") }
+                    }
+                    ChatCopyActions(message: m, store: store, failed: $copyFailed)
+                    Button { forwarding = m } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
                     Button {
                         Task { if let url = await store.messageLink(m) { UIPasteboard.general.url = url; UIPasteboard.general.string = url.absoluteString } }
                     } label: { Label("Copy link", systemImage: "link") }
@@ -368,11 +389,94 @@ struct ChatThreadSheet: View {
     }
 }
 
+/// Both menus offer the same clipboard actions. Multiple pictures get
+/// separate choices so copying a photo never silently picks the first.
+struct ChatCopyActions: View {
+    let message: ChatMessage
+    let store: ChatStore
+    @Binding var failed: Bool
+
+    var body: some View {
+        if let text = message.copyableText {
+            Button { UIPasteboard.general.string = text } label: { Label("Copy text", systemImage: "doc.on.doc") }
+        }
+        let photos = message.copyableImages
+        if photos.count == 1, let photo = photos.first {
+            Button { copy(photo) } label: { Label("Copy image", systemImage: "photo") }
+        } else if photos.count > 1 {
+            Menu {
+                ForEach(Array(photos.enumerated()), id: \.element.id) { index, photo in
+                    Button { copy(photo) } label: { Text(verbatim: "\(index + 1). \(photo.name)") }
+                }
+            } label: { Label("Copy image", systemImage: "photo") }
+        }
+    }
+
+    private func copy(_ file: ChatFile) {
+        guard let origin = store.mediaScope(message.channel) else { failed = true; return }
+        let clipboard = UIPasteboard.general
+        let before = clipboard.changeCount
+        Task {
+            let data = await store.readAttachment(file, origin: origin)
+            guard store.isCurrent(origin), clipboard.changeCount == before else { return }
+            guard let data, let type = UTType(mimeType: file.type), type.conforms(to: .image),
+                  CGImageSourceCreateWithData(data as CFData, nil) != nil else { failed = true; return }
+            clipboard.setData(data, forPasteboardType: type.identifier)
+            Haptics.success()
+        }
+    }
+}
+
+/// A text edit is separate from the pending reply, its quote and its files.
+private struct ChatThreadEditSheet: View {
+    let store: ChatStore
+    let message: ChatMessage
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @State private var busy = false
+    @State private var failed = false
+    @FocusState private var focused: Bool
+
+    init(store: ChatStore, message: ChatMessage) {
+        self.store = store
+        self.message = message
+        _text = State(initialValue: message.body)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading) {
+                if failed { Label("That did not save.", systemImage: "exclamationmark.triangle").foregroundStyle(Theme.Colors.reject) }
+                TextEditor(text: $text).focused($focused).disabled(busy)
+            }
+            .padding()
+            .navigationTitle("Edit message").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        busy = true
+                        Task {
+                            if await store.edit(message, to: text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                dismiss()
+                            } else { failed = true }
+                            busy = false
+                        }
+                    }.disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear { focused = true }
+        }
+        .interactiveDismissDisabled(busy)
+        .presentationDetents([.medium, .large])
+    }
+}
+
 /// A teammate: who, their clock, how they are with decisions.
 struct ChatProfileSheet: View {
     @ObservedObject var store: ChatStore
     let ref: String
-    var onMessage: ((String) -> Void)? = nil
+    let onMessage: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var profile: ChatProfile?
     /// Nothing kept and nothing read: said so, with a way to try again.
@@ -411,7 +515,7 @@ struct ChatProfileSheet: View {
                         .padding(.vertical, 12)
                         .glassPanel(cornerRadius: 18)
                         .padding(.horizontal, 20)
-                        if p.mine != true, let onMessage {
+                        if p.mine != true, p.ref != store.myRef {
                             Button { dismiss(); onMessage(p.ref) } label: {
                                 Label("Message", systemImage: "bubble.left").frame(maxWidth: .infinity).padding(.vertical, 12)
                             }.buttonStyle(.borderedProminent).tint(Theme.Colors.accent).padding(.horizontal, 20)

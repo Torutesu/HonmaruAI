@@ -85,6 +85,9 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     /// An inline reply: the message it answers, as that message is now.
     var replyTo: ChatQuote?
 
+    var canEditText: Bool { mine && kind == "message" && !isDeleted && !id.hasPrefix("tmp-") }
+    var copyableText: String? { isDeleted || body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : body }
+    var copyableImages: [ChatFile] { isDeleted ? [] : (files ?? []).filter(\.isPicture) }
     var isAI: Bool { kind == "ai" }
     /// Written by an agent the team made ("@hayao"), not by a person.
     var isAgent: Bool { kind == "agent" }

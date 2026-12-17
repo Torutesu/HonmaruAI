@@ -60,6 +60,8 @@ struct ConversationView: View {
     @State private var sharedSource: ChatSharedItems.Item?
     @State private var pins: [ChatMessage] = []
     @State private var profileRef: String?
+    @State private var directMessage: String?
+    @State private var copyFailed = false
     @State private var openCard: DecisionCard?
     @State private var clip: [ChatMessage] = []
     @State private var notes: [String] = []
@@ -236,7 +238,7 @@ struct ConversationView: View {
         .sheet(isPresented: $recordOpen) { ChannelRecordSheet(view: view, title: title).environmentObject(appState) }
         .sheet(item: $guestInvite) { invite in ChatGuestInviteSheet(invite: invite, channel: conversation?.name ?? title) }
         .sheet(item: Binding(get: { profileRef.map { IdentifiedRef(ref: $0) } }, set: { profileRef = $0?.ref })) { r in
-            ChatProfileSheet(store: store, ref: r.ref)
+            ChatProfileSheet(store: store, ref: r.ref, onMessage: messageTeammate)
         }
         .sheet(item: $openCard) { card in
             // Whoever may take it back does it here too, as on the feed.
@@ -258,6 +260,10 @@ struct ConversationView: View {
             }
             Button("Cancel", role: .cancel) { newSectionName = "" }
         }
+        .environment(\.openTeammateDM, messageTeammate)
+        .navigationDestination(item: $directMessage) { channel in ConversationView(view: channel, store: store) }
+        .alert("Couldn’t copy the image.", isPresented: $copyFailed) { Button("OK", role: .cancel) {} }
+        .environment(\.chatDataRuleAlerts, forwarding == nil && !showThread)
         .fullScreenCover(isPresented: $jamOpen) {
             ChatJamSheet(view: view, title: title, base: store.baseURL, orgId: appState.currentUser?.teamID)
         }
@@ -266,6 +272,12 @@ struct ConversationView: View {
                             : "Delete this message? This cannot be undone."), isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }), titleVisibility: .visible) {
             Button("Delete message", role: .destructive) { if let m = confirmDelete { Task { await store.delete(m) } }; confirmDelete = nil }
         }
+    }
+
+    private func messageTeammate(_ ref: String) {
+        let channel = "dm:\(ref)"
+        if channel == view { focused = true }
+        else { directMessage = channel }
     }
 
     // MARK: Messages
@@ -376,10 +388,10 @@ struct ConversationView: View {
         }
         Button { startReply(m) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
         Button { Task { await store.openThread(m) }; showThread = true } label: { Label("Reply in thread", systemImage: "bubble.left.and.bubble.right") }
-        if m.mine && m.kind == "message" {
+        if m.canEditText {
             Button { beginEdit(m) } label: { Label("Edit message", systemImage: "pencil") }
         }
-        Button { UIPasteboard.general.string = m.body } label: { Label("Copy text", systemImage: "doc.on.doc") }
+        ChatCopyActions(message: m, store: store, failed: $copyFailed)
         Button {
             Task { if let url = await store.messageLink(m) { UIPasteboard.general.url = url; UIPasteboard.general.string = url.absoluteString } }
         } label: { Label("Copy link", systemImage: "link") }
@@ -979,18 +991,26 @@ enum ChatTimes {
     }
 }
 
+// Only the sheet sending the message should handle a warning. A forward
+// confirmed from there must leave the conversation draft intact.
+extension EnvironmentValues {
+    @Entry var chatDataRuleAlerts = true
+    @Entry var openTeammateDM: ((String) -> Void)?
+}
+
 /// What the workspace's data rules say about a message: a warning the person
 /// may send through, or a block. Its own modifier, so the conversation's body
 /// stays small enough to type-check.
-private struct DataRuleAlerts: ViewModifier {
+struct DataRuleAlerts: ViewModifier {
     @ObservedObject var store: ChatStore
+    @Environment(\.chatDataRuleAlerts) private var active
     let onSent: () -> Void
 
     private var warning: Binding<Bool> {
-        Binding(get: { store.dataWarning != nil }, set: { if !$0 { store.dataWarning = nil } })
+        Binding(get: { active && store.dataWarning != nil }, set: { if !$0 { store.dataWarning = nil } })
     }
     private var blocked: Binding<Bool> {
-        Binding(get: { store.dataBlocked != nil }, set: { if !$0 { store.dataBlocked = nil } })
+        Binding(get: { active && store.dataBlocked != nil }, set: { if !$0 { store.dataBlocked = nil } })
     }
     private static func names(_ rules: [String]) -> String {
         rules.map { NSLocalizedString($0, comment: "") }.joined(separator: ", ")

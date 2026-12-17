@@ -611,24 +611,82 @@ final class ChatStore: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    /// Forward into another conversation. From a DM, a group or a private
-    /// channel only a link goes; whoever can read the original opens it.
+    /// An unknown source stays link-only until its visibility is known.
     func isClosed(_ view: String) -> Bool {
-        view.hasPrefix("dm:") || view.hasPrefix("g:") || view.hasPrefix("ag:") || (conversation(for: view)?.isPrivate ?? false)
+        guard let source = conversation(for: view) else { return true }
+        return source.kind != .channel || source.isPrivate
     }
-    func forward(_ m: ChatMessage, to target: String, comment: String, webLink: String?) async -> Bool {
-        let link = webLink ?? ""
+
+    /// Fetch only a fresh, authorized address. The signed request needs no session header.
+    func readAttachment(_ file: ChatFile, origin: MediaScope) async -> Data? {
+        guard isCurrent(origin), file.size > 0, file.size <= 25 * 1024 * 1024,
+              let addresses = try? await ChatService.freshFileURLs(orgId: origin.orgId, ids: [file.id], base: origin.base),
+              isCurrent(origin), let address = addresses[file.id],
+              let url = URL(string: address.url, relativeTo: origin.base)?.absoluteURL,
+              url.scheme == "https" || url.host == "127.0.0.1" || url.host == "localhost",
+              let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count == file.size,
+              isCurrent(origin) else { return nil }
+        return data
+    }
+
+    struct ForwardLink {
+        let url: URL
+        let messageId: String
+        let origin: MediaScope
+    }
+
+    func forwardLink(for message: ChatMessage) async -> ForwardLink? {
+        guard let origin = mediaScope(message.channel), let url = await messageLink(message),
+              isCurrent(origin), url.host != nil else { return nil }
+        return ForwardLink(url: url, messageId: message.id, origin: origin)
+    }
+
+    struct Forward {
         let body: String
-        if isClosed(m.channel) {
-            body = [comment, link].filter { !$0.isEmpty }.joined(separator: "\n")
-        } else {
-            let quoted = m.body.isEmpty ? "> 📎" : m.body.prefix(600).split(separator: "\n", omittingEmptySubsequences: false).map { "> \($0)" }.joined(separator: "\n")
-            let from = conversation(for: m.channel)
-            let who = m.isAI ? String(localized: "Your AI") : (m.authorName ?? String(localized: "a teammate"))
-            let whereFrom = from.map { $0.kind == .channel ? ", #\($0.name)" : "" } ?? ""
-            body = [comment, quoted, "— \(who)\(whereFrom)", link].filter { !$0.isEmpty }.joined(separator: "\n")
+        let files: [ChatFile]
+
+        init(_ message: ChatMessage, source: ChatConversation?, comment: String, link: URL, showPrivate: Bool) {
+            var lines = [comment.trimmingCharacters(in: .whitespacesAndNewlines)]
+            if let source, source.view == message.channel, (source.kind == .channel && !source.isPrivate) || showPrivate {
+                if !message.body.isEmpty {
+                    lines.append(message.body.components(separatedBy: "\n").map { "> \($0)" }.joined(separator: "\n"))
+                }
+                let who = message.isAI ? String(localized: "Your AI") : (message.authorName ?? String(localized: "a teammate"))
+                lines.append(source.kind == .channel ? "— \(who), #\(source.name)" : "— \(who)")
+                files = message.files ?? []
+            } else {
+                files = []
+            }
+            lines.append(link.absoluteString)
+            body = lines.filter { !$0.isEmpty }.joined(separator: "\n")
         }
-        return await send(target, text: body)
+    }
+
+    func forward(_ m: ChatMessage, to target: String, comment: String, webLink: ForwardLink?, showPrivate: Bool = false) async -> Bool {
+        guard let webLink, webLink.messageId == m.id, webLink.origin.channel == m.channel,
+              isCurrent(webLink.origin), let destination = mediaScope(target), target != m.channel else { return false }
+        let source = conversation(for: m.channel)
+        let post = Forward(m, source: source, comment: comment, link: webLink.url, showPrivate: showPrivate)
+        func stillValid() -> Bool {
+            let latest = messageChanges["\(m.channel)|\(m.id)"]?.message ?? currentMessage(m) ?? m
+            return isCurrent(destination) && !latest.isDeleted && latest.body == m.body
+                && latest.files?.map(\.id) == m.files?.map(\.id)
+                && conversation(for: m.channel)?.isPrivate == source?.isPrivate
+        }
+        guard stillValid() else { return false }
+
+        // Upload ids belong to one conversation. Request fresh read access
+        // and copy files one at a time. Never send a partial set or a signed URL.
+        var copies: [ChatFile] = []
+        for file in post.files {
+            guard stillValid(), let data = await readAttachment(file, origin: webLink.origin),
+                  stillValid(), let copy = await upload(destination, data: data, type: file.type, name: file.name,
+                                                       width: file.width, height: file.height) else { return false }
+            copies.append(copy)
+        }
+        guard stillValid() else { return false }
+        return await send(target, text: post.body, files: copies)
     }
 
     func loadInbox() async {

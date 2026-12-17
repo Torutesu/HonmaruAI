@@ -734,6 +734,89 @@ final class ChatStoreFailureTests: XCTestCase {
         XCTAssertTrue(store.messages.isEmpty)
     }
 
+    func testForwardWaitsForALinkEvenWithAPhotoAndNote() async throws {
+        let (store, app) = offline()
+        var message = try mine("m1", "")
+        message.files = [ChatFile(id: "one", name: "photo.jpg", type: "image/jpeg", size: 4,
+                                  width: 1, height: 1, url: "/files/one")]
+        let sent = await store.forward(message, to: "b:other", comment: "See this", webLink: nil)
+        XCTAssertFalse(sent)
+        XCTAssertNil(store.error, "An incomplete forward must stop before attempting a send")
+        XCTAssertEqual(app.currentUser?.teamID, "org-offline")
+    }
+
+    func testPhotoOnlyForwardIncludesEveryFileWithoutSigningLinksIntoText() throws {
+        var message = try mine("m1", "")
+        message.authorName = "Sam"
+        message.files = ["a", "b"].map { ChatFile(id: $0, name: "\($0).jpg", type: "image/jpeg", size: 6,
+                                                   width: 1, height: 2, url: "/files/\($0)?signature=private") }
+        let link = try XCTUnwrap(URL(string: "https://example.org/#/m/m1/team"))
+        let channel = ChatConversation(kind: .channel, view: message.channel, name: "general")
+        let post = ChatStore.Forward(message, source: channel, comment: "  Look  ", link: link, showPrivate: false)
+        XCTAssertEqual(post.files.map(\.id), ["a", "b"])
+        XCTAssertEqual(post.body, "Look\n— Sam, #general\n\(link.absoluteString)")
+    }
+
+    func testPrivateForwardNeedsAnExplicitChoiceBeforeItCopiesTextOrFiles() throws {
+        var message = try mine("m1", "first line")
+        message.body += "\nsecond line"
+        message.authorName = "Sam"
+        message.files = [ChatFile(id: "one", name: "photo.jpg", type: "image/jpeg", size: 4,
+                                  width: 1, height: 1, url: "/files/one")]
+        let link = try XCTUnwrap(URL(string: "https://example.org/#/m/m1/team"))
+        for source in [ChatConversation(kind: .channel, view: "b:secret", name: "secret", isPrivate: true),
+                       ChatConversation(kind: .person, view: "dm:person", name: "Person"),
+                       ChatConversation(kind: .group, view: "g:project", name: "Project")] {
+            message.channel = source.view
+            let onlyLink = ChatStore.Forward(message, source: source, comment: "Note", link: link, showPrivate: false)
+            XCTAssertEqual(onlyLink.body, "Note\n\(link.absoluteString)")
+            XCTAssertTrue(onlyLink.files.isEmpty)
+            let copy = ChatStore.Forward(message, source: source, comment: "", link: link, showPrivate: true)
+            XCTAssertTrue(copy.body.hasPrefix("> first line\n> second line\n— Sam"))
+            XCTAssertEqual(copy.files.map(\.id), ["one"])
+        }
+        let unknown = ChatStore.Forward(message, source: nil, comment: "", link: link, showPrivate: true)
+        XCTAssertEqual(unknown.body, link.absoluteString)
+        XCTAssertTrue(unknown.files.isEmpty)
+    }
+
+    func testUnknownSourceNeverDefaultsToSharingContent() {
+        let store = ChatStore()
+        XCTAssertTrue(store.isClosed("b:unknown"))
+        XCTAssertTrue(store.isClosed("dm:someone"))
+        XCTAssertTrue(store.isClosed("g:group"))
+    }
+
+    func testImageAndTextActionsOnlyCopyWhatIsThere() throws {
+        var photo = try mine("m1", "   ")
+        let image = ChatFile(id: "1", name: "one.png", type: "image/png", size: 12, width: 2, height: 2, url: "/one")
+        let document = ChatFile(id: "2", name: "one.pdf", type: "application/pdf", size: 9, width: nil, height: nil, url: "/two")
+        photo.files = [document, image]
+        XCTAssertNil(photo.copyableText)
+        XCTAssertEqual(photo.copyableImages, [image])
+        photo.body = " See this "
+        XCTAssertEqual(photo.copyableText, " See this ")
+        photo.deleted = true
+        XCTAssertNil(photo.copyableText)
+        XCTAssertTrue(photo.copyableImages.isEmpty)
+    }
+
+    func testOnlyMySentMessagesCanBeEditedInAThread() throws {
+        var mine = try mine("m1", "Text")
+        mine.parentId = "parent"
+        XCTAssertTrue(mine.canEditText)
+        mine.mine = false
+        XCTAssertFalse(mine.canEditText)
+        mine.mine = true
+        mine.kind = "ai"
+        XCTAssertFalse(mine.canEditText)
+        mine.kind = "message"
+        mine.deleted = true
+        XCTAssertFalse(mine.canEditText)
+        let pending = try self.mine("tmp-1", "Text")
+        XCTAssertFalse(pending.canEditText)
+    }
+
     func testAMessageThatCannotBeReachedIsReportedNotFound() async {
         let (store, app) = offline()
         await store.open("b:general")
