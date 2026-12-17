@@ -725,3 +725,20 @@ test('retrying a group request after removal does not restore membership', async
   await expect(call('create_conversation', args, expanded)).rejects.toThrow('No accessible conversation');
   expect(await env.DB.prepare('SELECT 1 FROM conversation_members WHERE org_id=?1 AND channel=?2 AND login=?3').bind(orgId, conversation.id, actor.login).first()).toBeNull();
 });
+
+test('replies kept under a starter deleted on its own stay readable to MCP tools, without the starter', async () => {
+  const { deleteMessage } = await import('../src/channels.js');
+  const parent = await seed('b:general', 'starter secret words');
+  const reply = (await postMessage(env.DB, { orgId, key: 'b:general', authorLogin: 'beth', body: 'kept needle reply', parentId: parent.id, alsoChannel: true })).row;
+  expect((await deleteMessage(env.DB, { orgId, id: parent.id, authorLogin: 'alex', keepReplies: true })).error).toBeUndefined();
+  expect((await call('get_message', { messageId: reply.id })).message).toMatchObject({ id: reply.id, body: 'kept needle reply' });
+  expect((await call('search_messages', { query: 'needle' })).messages.map(message => message.id)).toEqual([reply.id]);
+  expect((await call('read_channel', { conversationId: 'b:general' })).messages.map(message => message.id)).toContain(reply.id);
+  const thread = await call('read_thread', { conversationId: 'b:general', threadId: parent.id });
+  expect(thread.replies.map(message => message.id)).toEqual([reply.id]);
+  expect(thread.parent).toMatchObject({ id: parent.id, deleted: true, body: '' });
+  expect((await call('add_reaction', { messageId: reply.id, emoji: '👍' })).reactions).toMatchObject([{ emoji: '👍', count: 1 }]);
+  expect(JSON.stringify(await call('get_message', { messageId: reply.id }))).not.toContain('starter secret');
+  await expect(call('get_message', { messageId: parent.id })).rejects.toThrow('No accessible message');
+  await expect(call('send_message', { conversationId: 'b:general', body: 'late', threadId: parent.id, requestId: 'kept-late' })).rejects.toThrow();
+});

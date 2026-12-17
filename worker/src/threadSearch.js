@@ -1,4 +1,4 @@
-import { getMessage, present } from "./channels.js";
+import { getMessage, present, threadReadable } from "./channels.js";
 
 export async function searchThread(db, orgId, key, id, login, view, members, query, before) {
   if (typeof query !== "string" || !query.trim() || query.length > 200)
@@ -6,7 +6,7 @@ export async function searchThread(db, orgId, key, id, login, view, members, que
   if (before !== null && (!/^\d{1,15}$/.test(before) || !Number.isSafeInteger(Number(before))))
     return { error: "Invalid search cursor.", status: 400 };
   const root = await getMessage(db, orgId, id);
-  if (!root || root.deleted_at || root.parent_id || root.channel !== key)
+  if (!await threadReadable(db, orgId, root, key))
     return { error: "No such thread.", status: 404 };
   const pattern = `%${query.trim().replace(/[\\%_]/g, value => `\\${value}`)}%`;
   const { results = [] } = await db.prepare(`SELECT m.*, m.rowid AS position, u.name AS author_name

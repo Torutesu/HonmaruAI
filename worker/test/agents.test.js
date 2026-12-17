@@ -1447,6 +1447,30 @@ test('Harness agent tool traces are safe, reply-scoped, and filtered by the curr
   expect((await get(`/channels/agent-tool-traces?${q({orgId: ORG, channel: 'b:cafe', messageId: answer.id})}`, mika)).status).toBe(404);
 });
 
+test('an Agent reply kept under a starter deleted on its own keeps its trace; an orphan does not', async () => {
+  const {agent} = await (await send('POST', '/channels/agents', toru, {orgId: ORG, markdown: HAYAO})).json();
+  const {setMode} = await import('../src/harness/mode.js');
+  const {postMessage, deleteMessage} = await import('../src/channels.js');
+  const {storeAgentToolTrace} = await import('../src/harness/agentToolTraces.js');
+  await setMode(env.DB, ORG, 'harness', '8801');
+  const trace = {startedAt: '2026-11-07T00:00:00.000Z', finishedAt: '2026-11-07T00:00:00.010Z', elapsedMs: 10, steps: [{name: 'lookup', status: 'completed', elapsedMs: 10}]};
+  const answerUnder = async (body) => {
+    const {row: root} = await postMessage(env.DB, {orgId: ORG, key: 'b:cafe', authorLogin: 'mika', body});
+    const {row: answer} = await postMessage(env.DB, {orgId: ORG, key: 'b:cafe', authorLogin: `agent:${agent.id}`, body: 'Done', kind: 'agent', parentId: root.id});
+    await storeAgentToolTrace(env.DB, {orgId: ORG, messageId: answer.id, channel: 'b:cafe', agentId: agent.id, runBy: '8802', trace});
+    return {root, answer};
+  };
+  const traceOf = (id) => get(`/channels/agent-tool-traces?${q({orgId: ORG, channel: 'b:cafe', messageId: id})}`, mika);
+  const kept = await answerUnder('Kept thread');
+  expect((await deleteMessage(env.DB, {orgId: ORG, id: kept.root.id, authorLogin: 'mika', keepReplies: true})).error).toBeUndefined();
+  expect((await traceOf(kept.answer.id)).status).toBe(200);
+  // A starter that went without keep_replies (an interrupted thread deletion)
+  // leaves nothing readable under it.
+  const orphan = await answerUnder('Orphaned thread');
+  await env.DB.prepare('UPDATE channel_messages SET deleted_at=?1 WHERE org_id=?2 AND id=?3').bind(new Date().toISOString(), ORG, orphan.root.id).run();
+  expect((await traceOf(orphan.answer.id)).status).toBe(404);
+});
+
 test('workspace admins cannot read a personal Agent trace outside its audience', async () => {
   const {agent} = await (await send('POST', '/channels/agents', toru, {orgId: ORG, markdown: HAYAO.replace('scope: team', 'scope: personal')})).json();
   const {setMode} = await import('../src/harness/mode.js');

@@ -123,7 +123,9 @@ function decorate(env, actor, messages, request) {
     url: messageLink(env, actor.orgId, message.channel, message.id),
   }));
 }
-const liveMessage = `m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS(SELECT 1 FROM channel_messages parent WHERE parent.org_id=m.org_id AND parent.channel=m.channel AND parent.id=m.parent_id AND parent.parent_id IS NULL AND parent.deleted_at IS NULL))`;
+// A live reply stays readable after its starter alone was deleted (keep_replies),
+// as in the app; a starter that went with its thread takes its replies along.
+const liveMessage = `m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS(SELECT 1 FROM channel_messages parent WHERE parent.org_id=m.org_id AND parent.channel=m.channel AND parent.id=m.parent_id AND parent.parent_id IS NULL AND (parent.deleted_at IS NULL OR parent.keep_replies=1)))`;
 async function accessibleMessage(env, actor, messageId) {
   const context = await mcpConversationContext(env, actor);
   const row = await getMessage(env.DB, actor.orgId, messageId);

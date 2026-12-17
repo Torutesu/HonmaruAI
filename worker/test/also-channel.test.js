@@ -246,3 +246,27 @@ test("single-message deletion never sweeps up a reply arriving during the delete
   expect(gone.replies).toEqual([]);
   expect((await thread(mika, root.id)).replies).toMatchObject([{ body: "late" }]);
 });
+
+test("a link to a starter deleted on its own still finds the thread while a reply is live", async () => {
+  const root = await say(toru, "Starter words nobody should see");
+  const reply = await say(mika, "A kept reply", { parentId: root.id });
+  const params = { orgId: ORG, channel: "b:cafe" };
+  const remove = (token, messageId) => del("/channels/messages/single", token, { ...params, messageId });
+  const where = (token, id) => get(`/channels/locate?${q({ orgId: ORG, messageId: id })}`, token);
+  expect((await remove(toru, root.id)).status).toBe(200);
+  const found = await where(kenji, root.id);
+  expect(found.status).toBe(200);
+  const body = await found.json();
+  expect(body).toEqual({ view: "b:cafe", id: root.id, parentId: null });
+  expect(JSON.stringify(body)).not.toContain("Starter words");
+  expect(await (await where(kenji, reply.id)).json()).toEqual({ view: "b:cafe", id: reply.id, parentId: root.id });
+  // Nothing new can land under it.
+  expect((await send(mika, "late", { parentId: root.id })).status).not.toBe(201);
+  expect((await remove(mika, reply.id)).status).toBe(200);
+  expect((await where(kenji, root.id)).status).toBe(404);
+  // A starter deleted with its thread (no kept replies) is gone for links too.
+  const bulk = await say(toru, "Bulk");
+  await say(toru, "Bulk reply", { parentId: bulk.id });
+  expect((await del("/channels/messages", toru, { ...params, messageId: bulk.id })).status).toBe(200);
+  expect((await where(kenji, bulk.id)).status).toBe(404);
+});
