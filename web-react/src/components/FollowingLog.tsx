@@ -46,7 +46,12 @@ export function FollowingLog({ openKey, said, onHandOn, children, ...div }: {
   useEffect(() => {
     const el = ref.current
     if (!el) return
-    const settle = () => { if (pinned.current) el.scrollTop = el.scrollHeight }
+    // A log that comes to show its end without a scroll (a taller window, a
+    // row taken out) fires no scroll event: the reader is at the bottom again.
+    const settle = () => {
+      if (pinned.current) el.scrollTop = el.scrollHeight
+      else if (isAtBottom(el)) { pinned.current = true; setSince(null) }
+    }
     const changed = typeof MutationObserver !== 'undefined' ? new MutationObserver(settle) : null
     changed?.observe(el, { childList: true, subtree: true, characterData: true })
     const sized = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(settle) : null
