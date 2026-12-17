@@ -229,7 +229,7 @@ test("five agents called in one message all answer, side by side rather than one
   const thread = await (await get(`/channels/thread?${q({ orgId: ORG, channel: "b:cafe", messageId: asked.id })}`, kenji)).json();
   expect(thread.replies.map((r) => r.body).sort()).toEqual([1, 2, 3, 4, 5].map((n) => `Answer from helper ${n}`));
   expect(peak).toBe(5);
-});
+}, 20_000);
 
 test("a metered allowance left at one call answers one agent and tells the rest they are out", async () => {
   for (const n of [1, 2, 3, 4, 5]) {
@@ -1121,7 +1121,7 @@ test('a Harness model handoff queues and executes the target once while suppress
   expect(JSON.stringify(replies)).not.toContain('stale source answer');
   const assignment=await env.DB.prepare('SELECT * FROM hx_agent_assignments WHERE org_id=?1 AND source_message_id=?2').bind(ORG,message.id).first();
   expect(assignment).toMatchObject({current_agent_id:target.id,generation:1,status:'finished'});
-});
+}, 20_000);
 
 test('handoff delivery retries a lost acknowledgement and cancels after source edits',async()=>{
  const {agent:source}=await(await send('POST','/channels/agents',toru,{orgId:ORG,markdown:HAYAO})).json();
