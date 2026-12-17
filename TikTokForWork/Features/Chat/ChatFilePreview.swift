@@ -266,7 +266,15 @@ struct ChatSharedItems: View {
                     Text("Could not load shared items.")
                     Button("Try again") { reload() }
                 } else if cursor != nil {
-                    Button("Load more") { reload() }
+                    // A request reads a bounded stretch of history, so a page can
+                    // come back empty with more to read; say so instead of
+                    // offering a lone "Load more".
+                    if items.isEmpty {
+                        Text("Nothing shared in recent messages").foregroundStyle(.secondary)
+                        Button("Look further back") { reload() }
+                    } else {
+                        Button("Load more") { reload() }
+                    }
                 }
             }
             .overlay {

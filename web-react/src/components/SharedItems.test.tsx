@@ -35,3 +35,24 @@ test('pages through files and reply links, dropping results after losing access'
     expect(JSON.stringify(tree.toJSON())).toContain('Nothing shared yet')
   } finally { act(() => tree?.unmount()); vi.unstubAllGlobals() }
 })
+
+test('an empty page that still has a cursor says nothing was found recently and offers to look further back', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [], nextCursor: 'older' }) })
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [{ id: 'old', parentId: null, at: '2026-01-01', links: ['https://old.test'], files: [] }], nextCursor: null }) })
+  vi.stubGlobal('fetch', fetcher)
+  vi.stubGlobal('window', new EventTarget())
+  let tree!: ReturnType<typeof create>
+  try {
+    await act(async () => { tree = create(<SharedItems base="https://example.test" orgId="one" view="b:cafe" headers={{}} locale="en" onJump={() => {}} />) })
+    const text = JSON.stringify(tree.toJSON())
+    expect(text).toContain('Nothing shared in recent messages')
+    expect(text).not.toContain('Nothing shared yet')
+    const buttons = tree.root.findAllByType('button').map(b => b.children.join(''))
+    expect(buttons).toEqual(['Look further back'])
+    await act(async () => { tree.root.findAllByType('button')[0].props.onClick() })
+    expect(fetcher.mock.calls[1][0]).toContain('before=older')
+    expect(tree.root.findAllByType('a').map(a => a.props.href)).toEqual(['https://old.test/'])
+    expect(JSON.stringify(tree.toJSON())).not.toContain('Nothing shared in recent messages')
+  } finally { act(() => tree?.unmount()); vi.unstubAllGlobals() }
+})

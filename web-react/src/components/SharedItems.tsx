@@ -84,8 +84,12 @@ export function SharedItems({ base, orgId, view, headers, locale, onJump }: {
       </ul>
       {status === 'loading' && <p className="slk-empty" role="status">{t('Loading…')}</p>}
       {status === 'error' && <p className="cl-problem" role="alert">{t('Could not load shared items.')} <button type="button" className="slk-link-button" onClick={() => setRequest({})}>{t('Try again')}</button></p>}
+      {/* The server reads a bounded stretch of history per request, so a long
+          stretch with nothing shared returns no items and a cursor. Say so,
+          rather than offering a lone "Load more" under an empty list. */}
+      {status === 'ready' && next && !items.length && <p className="slk-empty">{t('Nothing shared in recent messages')}</p>}
       {status === 'ready' && (next
-        ? <button type="button" className="cl-nudge" onClick={() => setRequest({ before: next })}>{t('Load more')}</button>
+        ? <button type="button" className="cl-nudge" onClick={() => setRequest({ before: next })}>{items.length ? t('Load more') : t('Look further back')}</button>
         : !items.length && <p className="slk-empty">{t('Nothing shared yet')}</p>)}
     </section>
   )
