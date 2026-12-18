@@ -11,13 +11,13 @@ struct RootView: View {
             if appState.isAwaitingAIConsent {
                 AIDataConsentView { appState.resolveAIConsent($0) }
             } else if appState.isBootstrapping {
-                VStack(spacing: Theme.Spacing.md) {
-                    ProgressView()
-                        .tint(Theme.Colors.accent)
-                    Text("Restoring session…")
-                        .font(Theme.TypeScale.caption)
-                        .foregroundStyle(Theme.Colors.textTertiary)
-                }
+                ProgressView("Restoring session…")
+                    .tint(Theme.Colors.accent)
+                    .font(Theme.TypeScale.caption)
+                    .foregroundStyle(Theme.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, Theme.Spacing.screen)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if appState.isAuthenticated, appState.currentUser != nil {
                 AppShell()
             } else {
