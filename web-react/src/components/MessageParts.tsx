@@ -1103,7 +1103,7 @@ export const SchedulePicker: React.FC<{ onPick: (at: string) => void; onClose: (
       {opt(t('Tomorrow at 9:00'), tomorrowAt(9))}
       {opt(t('Monday at 9:00'), nextMondayAt(9))}
       <div className="slk-menu-sep" />
-      <form className="slk-schedule-custom" onSubmit={(e) => { e.preventDefault(); if (custom) { onPick(new Date(custom).toISOString()); onClose() } }}>
+      <form className="slk-schedule-custom" onSubmit={(e) => { e.preventDefault(); e.stopPropagation(); if (custom) { onPick(new Date(custom).toISOString()); onClose() } }}>
         <input type="datetime-local" value={custom} onChange={(e) => setCustom(e.target.value)} aria-label={t('Custom time')} />
         <button type="submit" disabled={!custom}>{t('Schedule')}</button>
       </form>

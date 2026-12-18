@@ -2291,16 +2291,13 @@ export const ClassicList: React.FC<Props> = ({
   /// double tap before the box has cleared does not send them twice. Said
   /// again on purpose, they go again (isDoubleSend).
   const justSent = useRef(new Map<string, number>())
-  /// A message for later, waiting for the server's answer: the box still
-  /// holds it until then, so Enter again meanwhile does not schedule it twice.
-  const scheduling = useRef(new Set<string>())
   const goingKey = (o: Pick<Outgoing, 'channel' | 'parentId' | 'body' | 'files'>) => [o.channel, o.parentId || '', o.body, o.files.map((f) => f.id).join(',')].join('\n')
   /// A conversation's messages go one after another, in the order they were
   /// sent — as they did from the box that locked — or two sent in a blink
   /// could reach the server, and be kept, the other way round.
   const inLine = useRef(new Map<string, Promise<unknown>>())
 
-  const send = async (channel: string, decide: boolean, parentId?: string, sendAt?: string) => {
+  const send = async (channel: string, decide: boolean, parentId?: string) => {
     if (parentId && thread?.parent.deleted) return
     let body = (parentId ? threadDraft : draft).trim()
     const up = parentId ? threadUploads : uploads
@@ -2309,7 +2306,7 @@ export const ClassicList: React.FC<Props> = ({
     if (up.busy) { setProblem(t('Wait for the files to finish uploading.')); return }
     if (harness && resourceBuild?.channel === channel && !parentId) {
       if (resourceBuildLock.current) return
-      if (sendAt || up.ids.length) { setProblem(t('Describe the resource without attachments or scheduled sending.')); return }
+      if (up.ids.length) { setProblem(t('Describe the resource without attachments or scheduled sending.')); return }
       resourceBuildLock.current = true; setResourceBuilding(true); setProblem(null)
       const clearGeneratedDraft = () => {
         try {
@@ -2351,9 +2348,8 @@ export const ClassicList: React.FC<Props> = ({
       finally { resourceBuildLock.current = false; setResourceBuilding(false) }
       return
     }
-    if (sendAt && up.ids.length) { setProblem(t('A scheduled message cannot carry files yet.')); return }
     // A command, not a message: done here, with a note only you see.
-    const cmd = !parentId && !sendAt ? /^\/(\w+)\s*([\s\S]*)$/.exec(body) : null
+    const cmd = !parentId ? /^\/(\w+)\s*([\s\S]*)$/.exec(body) : null
     if (cmd) {
       const [, name, rest] = cmd
       const done = await runCommand(channel, name.toLowerCase(), rest.trim())
@@ -2364,25 +2360,8 @@ export const ClassicList: React.FC<Props> = ({
     }
     const files = up.items.flatMap((i) => (i.state === 'done' && i.file ? [i.file] : []))
     const key = goingKey({ channel, parentId, body, files })
-    if (sendAt ? scheduling.current.has(key) : isDoubleSend(justSent.current, key)) return
+    if (isDoubleSend(justSent.current, key)) return
     setProblem(null)
-    // Written now, sent later: nothing shows in the conversation until it
-    // goes, so this one still waits for the server's answer.
-    if (sendAt) {
-      scheduling.current.add(key)
-      const res = await fetch(`${api.httpBase}/channels/messages`, {
-        method: 'POST',
-        headers: { ...authHeaders, 'content-type': 'application/json' },
-        body: JSON.stringify({ orgId: api.orgId, channel, body, decide, ...(parentId ? { parentId, ...(threadAlso ? { alsoChannel: true } : {}) } : {}), sendAt }),
-      }).catch(() => null)
-      const data = res ? await res.json().catch(() => ({})) : {}
-      scheduling.current.delete(key)
-      if (!res?.ok || !data.scheduled) { setProblem(res && !res.ok ? refusal(data) : t('That did not send. Try again.')); return }
-      if (parentId) { setThreadDraft(''); setThreadAlso(false) } else clearDraftOf(channel)
-      setScheduled((prev) => [...prev, data.scheduled].sort((a, b) => a.sendAt.localeCompare(b.sendAt)))
-      note(channel, t('Scheduled for {when}.', { when: new Date(data.scheduled.sendAt).toLocaleString(locale, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }))
-      return
-    }
     // In the conversation at once, marked as on its way, and the box free
     // for the next line while it goes — the files in it are already up.
     // The conversation's own box answers the message it is replying to, and
@@ -2642,6 +2621,8 @@ export const ClassicList: React.FC<Props> = ({
 
   const [scheduled, setScheduled] = useState<Array<{ id: string; body: string; sendAt: string; channel: string; parentId?: string | null }>>([])
   const [scheduleOpen, setScheduleOpen] = useState(false)
+  // The draft stays in the box until the server has saved it.
+  const scheduling = useRef(new Set<string>())
   const [scheduledOpen, setScheduledOpen] = useState(false)
   const loadScheduled = useCallback(() => {
     fetch(`${api.httpBase}/channels/scheduled?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
@@ -2733,7 +2714,6 @@ export const ClassicList: React.FC<Props> = ({
     if (name === 'schedule') {
       const p = parseScheduleCommand(rest)
       if (!p) { note(channel, t('Try /schedule 30m …, /schedule 2h …, /schedule tomorrow … or /schedule monday …')); return true }
-      setDraft(p.text)
       await sendAtTime(channel, p.at, p.text)
       return 'send-later'
     }
@@ -2748,17 +2728,30 @@ export const ClassicList: React.FC<Props> = ({
   const sendAtTime = async (channel: string, at: string, text?: string) => {
     const body = (text ?? draft).trim()
     if (!body) return
+    if (uploads.items.length) { setProblem(t('A scheduled message cannot carry files yet.')); return }
     // Said, not dropped: a scheduled message would go without its quote.
     if (replyingTo?.view === channel) { setProblem(t('A scheduled message cannot be a reply yet.')); return }
-    const res = await fetch(`${api.httpBase}/channels/messages`, {
-      method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' },
-      body: JSON.stringify({ orgId: api.orgId, channel, body, sendAt: at }),
-    }).catch(() => null)
-    const data = res ? await res.json().catch(() => ({})) : {}
-    if (!res?.ok) { setProblem(refusal(data)); return }
-    clearDraftOf(channel)
-    setScheduled((prev) => [...prev, data.scheduled].sort((a, b) => a.sendAt.localeCompare(b.sendAt)))
-    note(channel, t('Scheduled for {when}.', { when: new Date(data.scheduled.sendAt).toLocaleString(locale, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }))
+    const key = draftKey(channel)
+    if (scheduling.current.has(key)) return
+    scheduling.current.add(key)
+    setProblem(null)
+    try {
+      const res = await fetch(`${api.httpBase}/channels/messages`, {
+        method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ orgId: api.orgId, channel, body, sendAt: at }),
+      }).catch(() => null)
+      const data = res ? await res.json().catch(() => ({})) : {}
+      if (cacheScope.current !== messageCache) return
+      if (!res?.ok || !data.scheduled) { setProblem(refusal(data)); return }
+      try {
+        const kept = draftView.current === channel ? boxes.current.draft : localStorage.getItem(key)
+        if (kept === draft) clearDraftOf(channel)
+      } catch { /* A newer or inaccessible draft is retained. */ }
+      setScheduled((prev) => [...prev, data.scheduled].sort((a, b) => a.sendAt.localeCompare(b.sendAt)))
+      note(channel, t('Scheduled for {when}.', { when: new Date(data.scheduled.sendAt).toLocaleString(locale, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }))
+    } finally {
+      scheduling.current.delete(key)
+    }
   }
 
   // ---- What you can do to a message ----
