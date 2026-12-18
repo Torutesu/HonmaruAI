@@ -24,6 +24,7 @@ const fresh = new Map<string, Fresh>()
 const listeners = new Set<() => void>()
 let api: { httpBase: string; orgId: string; sessionToken: string } | null = null
 let scope = 0
+let sessionRejected = false
 let queued = new Map<string, number>()
 let timer: ReturnType<typeof setTimeout> | null = null
 const asked = new Map<string, number>()
@@ -83,9 +84,10 @@ export function configureMediaUrls(next: { httpBase: string; orgId: string; sess
   if (timer) clearTimeout(timer)
   timer = null
   api = next
+  if (next) sessionRejected = false
   scope += 1
   photos.clear(); loading.clear(); photoBytes = 0
-  if (api) for (const fn of listeners) fn()
+  for (const fn of listeners) fn()
 }
 
 /// How early to renew: a minute before it runs out.
@@ -107,17 +109,31 @@ async function flush() {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-session-token': current.sessionToken },
       body: JSON.stringify({ orgId: current.orgId, ids: chunk }),
     }).catch(() => null)
-    const data = res?.ok ? await res.json().catch(() => null) : null
+    const data = res?.ok || res?.status === 401 ? await res.json().catch(() => null) : null
     // An account or workspace change must not take up the previous reader's result.
     if (api !== current) return
-    const files = (data?.files || {}) as Record<string, Fresh>
+    if (res?.status === 401) {
+      // Reauthentication and SSO challenges have their own handling in authGuard.
+      const rejected = data?.code === 'session-policy' || (!data?.code && data?.message === 'Please sign in.')
+      if (rejected) {
+        sessionRejected = true
+        configureMediaUrls(null)
+        if (data?.code !== 'session-policy' && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('honmaru:session-rejected', {
+            detail: { base: current.httpBase, orgId: current.orgId },
+          }))
+        }
+        return
+      }
+    }
+    const files = (res?.ok && data?.files || {}) as Record<string, Fresh>
     for (const id of chunk) {
       const f = files[id]
       if (f?.url) {
         fresh.set(id, { url: f.url, expiresAt: Number(f.expiresAt) || 0 })
         failed.delete(id); refused.delete(id)
       }
-      else if (data || res?.status === 403 || res?.status === 404) {
+      else if ((res?.ok && data) || res?.status === 403 || res?.status === 404) {
         failed.delete(id); refused.set(id, batch.get(id) || Date.now() + EARLY); forgetPhoto(id)
       }
       else {
@@ -170,7 +186,7 @@ function addressDenied(file: FileRef) {
 /// One whose renewal failed waits its turn to be tried again.
 export function renewalAt(file: FileRef): number | null {
   const { expiresAt } = addressOf(file)
-  if (!expiresAt) return null
+  if (!expiresAt || sessionRejected) return null
   if (addressDenied(file)) return null
   return Math.max(expiresAt - EARLY, failed.get(file.id)?.at || 0)
 }
@@ -211,7 +227,7 @@ export function useFileUrls(base: string, files: FileRef[] | undefined) {
     photoScope: scope,
     photo: (f: FileRef): PhotoAddress => {
       const current = addressOf(f)
-      const denied = addressDenied(f)
+      const denied = sessionRejected || addressDenied(f)
       const allowed = !denied && (!current.expiresAt || current.expiresAt > Date.now())
       return { denied, src: allowed ? fileSrc(base, current.url) : undefined, expiresAt: current.expiresAt, cacheable: Boolean(api?.httpBase === base && current.expiresAt) }
     },

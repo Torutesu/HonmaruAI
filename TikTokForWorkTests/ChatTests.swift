@@ -452,6 +452,30 @@ final class ChannelRecordTests: XCTestCase {
         XCTAssertEqual(downloads.count, 2)
     }
 
+    @MainActor
+    func testPhotoPreviewRequiresAnUnexpiredAddressAndActiveSession() throws {
+        let media = ChatMediaURLs()
+        let base = try XCTUnwrap(URL(string: "https://api.example.com"))
+        let now = Date().timeIntervalSince1970 * 1000
+        var file = ChatFile(id: "f_photo", name: "photo.png", type: "image/png", size: 200,
+                            width: 1, height: 1, url: "/files/photo?s=one", expiresAt: now - 1)
+        XCTAssertNil(media.previewAddress(file, base: base))
+
+        file.expiresAt = now + 60_000
+        XCTAssertNotNil(media.previewAddress(file, base: base))
+        var signedOut = false
+        media.onSessionRejected = { signedOut = true }
+        media.rejectSession()
+        XCTAssertTrue(signedOut)
+        XCTAssertNil(media.previewAddress(file, base: base))
+        XCTAssertNil(media.photoSource(file, base: base))
+
+        file.expiresAt = nil
+        XCTAssertNil(media.previewAddress(file, base: base))
+        media.reset()
+        XCTAssertNotNil(media.previewAddress(file, base: base))
+    }
+
     func testAFailedRenewalIsTriedAgainSoonAndNeverLeftForGood() {
         XCTAssertEqual(ChatMediaURLs.retryDelay(afterFailures: 1), 10)
         XCTAssertEqual(ChatMediaURLs.retryDelay(afterFailures: 2), 20)

@@ -308,24 +308,34 @@ const ChatPicture: React.FC<{
 }> = ({ file, src, expiresAt = 0, scope, cacheable, lazy, onStale, onClick }) => {
   const img = useRef<HTMLImageElement>(null)
   const [visible, setVisible] = useState(!lazy)
+  const inView = useRef(!lazy)
   const [photo, setPhoto] = useState<Blob | null>(null)
   const [local, setLocal] = useState<string>()
   const [failed, setFailed] = useState<string>()
   const [loaded, setLoaded] = useState<string>()
   const useCache = cacheable && typeof IntersectionObserver !== 'undefined'
   useEffect(() => {
-    if (!useCache || visible || !img.current) return
+    if (!useCache || !lazy || !img.current) return
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) setVisible(true)
+      const nearby = entries[entries.length - 1]?.isIntersecting
+      if (nearby === undefined) return
+      inView.current = nearby
+      setVisible(nearby)
+      if (!nearby) {
+        // Offscreen rows can stay mounted. Only the bounded cache keeps their bytes.
+        setPhoto(null)
+        setLocal(undefined)
+        setLoaded(undefined)
+      }
     }, { rootMargin: '300px' })
     observer.observe(img.current)
     return () => observer.disconnect()
-  }, [useCache, visible])
+  }, [useCache, lazy])
   useEffect(() => {
     if (!useCache || !visible || !src || photo) return
     let active = true
     void loadChatPhoto(file.id, src, expiresAt, scope).then((bytes) => {
-      if (!active) return
+      if (!active || !inView.current) return
       if (bytes) setPhoto(bytes)
       else setFailed(src)
     })
@@ -337,7 +347,9 @@ const ChatPicture: React.FC<{
     setLocal(url)
     return () => URL.revokeObjectURL(url)
   }, [photo])
-  const source = src ? local || loaded || (!useCache || failed === src ? src : undefined) : undefined
+  const source = src && (!useCache || visible)
+    ? (photo && local) || loaded || (!useCache || failed === src ? src : undefined)
+    : undefined
   return <img ref={img} src={source} alt={file.name} loading={lazy ? 'lazy' : undefined}
     referrerPolicy="no-referrer" onClick={onClick}
     onLoad={() => { if (source && source !== local) setLoaded(source) }}

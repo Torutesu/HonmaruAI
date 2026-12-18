@@ -254,6 +254,7 @@ final class ChatStore: ObservableObject {
     func bind(_ appState: AppState) {
         guard self.appState !== appState else { return }
         self.appState = appState
+        ChatMediaURLs.shared.onSessionRejected = { [weak appState] in appState?.signOut() }
         ChatSends.shared.retry = { [weak self] id in Task { await self?.sendAgain(id) } }
         ChatSends.shared.discard = { [weak self] id in self?.throwAway(id) }
         // Told before the account or workspace changes, with the new one:
@@ -278,7 +279,7 @@ final class ChatStore: ObservableObject {
         guard next != scope else { return }
         scope = next
         scopeGeneration = UUID()
-        ChatMediaURLs.shared.reset()
+        ChatMediaURLs.shared.reset(sessionRejected: next.hasPrefix("|"))
         loadDrafts()
         threadNavigation = UUID()
         threadTarget = nil
