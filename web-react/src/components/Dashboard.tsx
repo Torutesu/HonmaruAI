@@ -47,6 +47,7 @@ import type { ChannelMessage } from '../types/card'
 import { ForYou } from '../utils/forYou'
 import { harnessApi, useWorkspaceMode } from '../utils/harness'
 import { openAppActivityPush } from './DashboardPushNavigation'
+import { connectionAbandoned, connectionFailed, connectionRecovered } from '../utils/connectionFailures'
 
 // The screens a person opens now and then load when they are opened: the
 // first page is the conversation, not the settings behind it.
@@ -482,6 +483,8 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     // "you belong somewhere else now", go there; otherwise say so and stop.
     wsClient.onRefused = (message, code) => {
       if (ignore) return
+      // Refused is an answer, not a failure to reach the relay.
+      connectionAbandoned('relay')
       setError(message)
       addDebugLog(`Refused: ${code || 'no code'} — ${message}`)
       if (code === 'not-a-member' || code === 'sign-in-required') onLeft()
@@ -508,6 +511,11 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       // someone comes or goes, and whoever went while the socket was down
       // would stay green. The relay says who is here again on the next join.
       else setPresence({})
+      // How long the relay could not be reached, and why, kept until it can
+      // be sent (connectionFailures.ts). Every failed retry lands here too;
+      // only the first opens the outage.
+      if (connected) connectionRecovered('relay')
+      else void connectionFailed('relay', relayUrl.replace(/^ws/, 'http'))
       addDebugLog(connected ? `Connected to ${relayUrl}` : 'Disconnected — will retry')
       if (back(connected)) window.dispatchEvent(new Event('honmaru:resync'))
     }
@@ -548,6 +556,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     window.addEventListener('honmaru:typing-send', typingSend)
     return () => {
       ignore = true
+      connectionAbandoned('relay')
       window.removeEventListener('honmaru:jam-send', jamSend)
       window.removeEventListener('honmaru:desktop-join', desktopJoin)
       window.removeEventListener('honmaru:desktop-control', desktopControl)

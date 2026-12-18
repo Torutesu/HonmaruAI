@@ -14,6 +14,9 @@ export type PerfKind =
   | 'send.queue' | 'send.depth' | 'send.http' | 'send.server'
   | 'open.fresh' | 'open.revalidate' | 'open.cold' | 'open.remount'
   | 'thread.pages' | 'read.server'
+  // How long this browser could not reach the server, by why
+  // (connectionFailures.ts).
+  | 'conn.network' | 'conn.unreadable' | 'conn.server' | 'conn.timeout' | 'conn.socket'
 
 const MAX_BUFFER = 200
 const BATCH = 50
@@ -34,11 +37,13 @@ export function configurePerfSamples(next: { httpBase: string; sessionToken: str
   }
 }
 
-export function perfSample(k: PerfKind, v: number) {
-  if (!target || !Number.isFinite(v) || v < 0) return
-  if (buffer.length >= MAX_BUFFER) return
+/// Whether the sample was taken: not while signed out, nor with a full buffer.
+export function perfSample(k: PerfKind, v: number): boolean {
+  if (!target || !Number.isFinite(v) || v < 0) return false
+  if (buffer.length >= MAX_BUFFER) return false
   buffer.push({ k, v: Math.round(v) })
   if (!timer) timer = setTimeout(() => { timer = null; flushPerfSamples() }, EVERY_MS)
+  return true
 }
 
 /// The server's own total for a response, from its Server-Timing header.

@@ -26,6 +26,13 @@ export const PERF_KINDS = {
   "open.remount": 600_000, // read again because the chat screen was left and re-entered: ms
   "thread.pages": 100, // pages read to refresh a thread after a reconnect
   "read.server": 600_000, // the server's own total for a page of messages (Server-Timing)
+  // How long an app could not reach the server, by why, sent once it could
+  // again (web-react/src/utils/connectionFailures.ts). ms, up to a week.
+  "conn.network": 604_800_000, // nothing answered: no route, DNS, a block that drops
+  "conn.unreadable": 604_800_000, // something answered without CORS: an error page, a filter
+  "conn.server": 604_800_000, // the server answered, with a 5xx
+  "conn.timeout": 604_800_000, // nothing in time
+  "conn.socket": 604_800_000, // HTTP answered, the relay socket would not open
 };
 const CLIENTS = new Set(["web", "desktop", "mobile"]);
 const MAX_SAMPLES = 50;

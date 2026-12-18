@@ -35,6 +35,7 @@ import {ExternalSharedFile} from './screens/ExternalSharedFile'
 import {externalThreadAccessFromInvite,externalThreadHash} from './utils/externalThreadInvite'
 import {rememberExternalThreadAuthReturn,takeExternalThreadAuthReturn} from './utils/externalThreadAuthReturn'
 import {PublicAppShare} from './screens/PublicAppShare'
+import {connectionFailed,connectionRecovered} from './utils/connectionFailures'
 
 // The web client talks to the backend over HTTP for auth and WebSocket for the
 // feed. We store one base host and derive both.
@@ -211,10 +212,16 @@ function AccountApp() {
     if (!savedToken || !savedUser) { warnDiscardedSidebar(clearSidebarSessionQueues()); setRestoring(false); return () => controller.abort() }
     setRestoring(true)
     let answered = false
+    // Nothing in fifteen seconds is an outage of its own kind (recorded,
+    // not acted on: the request keeps waiting).
+    const asked = Date.now()
+    const slow = setTimeout(() => { if (!answered) void connectionFailed('http', httpBase(savedHost), 'timeout', asked) }, 15_000)
     fetch(`${httpBase(savedHost)}/me`, { headers: { 'x-session-token': savedToken }, signal: controller.signal })
       .then(async (response) => {
         if (controller.signal.aborted) return
         answered = true
+        clearTimeout(slow)
+        if (response.status < 500) connectionRecovered('http')
         if (response.status === 401 || response.status === 409) {
           warnDiscardedSidebar(clearSidebarSessionQueues())
           // The session is over: this browser stops taking its pushes too.
@@ -252,6 +259,10 @@ function AccountApp() {
           setStage(needsOnboarding(localStorage, httpBase(savedHost), savedUser) ? 'onboarding' : 'app')
           setRestoring(false)
         } else {
+          clearTimeout(slow)
+          // Kept until this browser reaches the server again, then sent
+          // as how long it could not, and why (connectionFailures.ts).
+          void connectionFailed('http', httpBase(savedHost), answered ? 'server' : undefined)
           // The server answered, so the network is fine, and saying it could
           // not be reached sends people to check the wrong thing.
           setRestoreError(answered ? 'server' : 'unreachable')
@@ -259,7 +270,7 @@ function AccountApp() {
       })
     const revalidate = () => setRestoreAttempt((value) => value + 1)
     window.addEventListener('online', revalidate)
-    return () => { controller.abort(); window.removeEventListener('online', revalidate) }
+    return () => { controller.abort(); clearTimeout(slow); window.removeEventListener('online', revalidate) }
   }, [restoreAttempt])
 
   // A guest invitation opened while signed in, waiting for Accept or Cancel.
