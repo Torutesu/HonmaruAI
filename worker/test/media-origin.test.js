@@ -107,7 +107,9 @@ test("a picture sent is shown from the media origin, by an address good for ten 
 test("an address altered, from another key, or out of its window opens nothing", async () => {
   const up = await (await upload(mika, "b:cafe")).json();
   const good = new URL(up.file.url);
-  const now = Date.now();
+  // Times from the start of the window it was signed in, so a window
+  // boundary between the upload and this line cannot shift them.
+  const now = Number(good.searchParams.get("w")) * WINDOW_SECONDS * 1000;
   const swapped = new URL(good); swapped.searchParams.set("t", "text/html");
   expect((await fetchMedia(swapped.toString())).status).toBe(404);
   const renamed = new URL(good); renamed.searchParams.set("n", "evil.html");
