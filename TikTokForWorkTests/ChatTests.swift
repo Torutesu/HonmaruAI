@@ -715,6 +715,51 @@ final class ChatOutboxTests: XCTestCase {
     }
 }
 
+@MainActor
+final class ChatListRefreshTests: XCTestCase {
+    func testTabVisitsShareFreshReadsAndLiveChangesGetAnotherRead() async {
+        var now = ContinuousClock.Instant.now
+        let refresh = ChatListRefresh(now: { now })
+        var overviewReads = 0
+        let readOverview: @MainActor () async -> Bool = {
+            overviewReads += 1
+            return true
+        }
+
+        let first = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        let duplicate = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        await duplicate?.value
+        await first?.value
+        XCTAssertEqual(overviewReads, 1)
+        XCTAssertNil(refresh.request(.overview, policy: .ifStale, read: readOverview))
+
+        var inboxReads = 0
+        let inbox = refresh.request(.inbox, policy: .ifStale) {
+            inboxReads += 1
+            if inboxReads == 1 {
+                _ = refresh.request(.inbox, policy: .changed) {
+                    XCTFail("Live changes should share the running read")
+                    return false
+                }
+            }
+            return true
+        }
+        await inbox?.value
+        XCTAssertEqual(inboxReads, 2)
+        XCTAssertEqual(overviewReads, 1)
+        XCTAssertNil(refresh.request(.inbox, policy: .ifStale) { false })
+
+        let pulled = refresh.request(.overview, policy: .now, read: readOverview)
+        await pulled?.value
+        XCTAssertEqual(overviewReads, 2)
+
+        now = now.advanced(by: .seconds(15))
+        let staleVisit = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        await staleVisit?.value
+        XCTAssertEqual(overviewReads, 3)
+    }
+}
+
 /// What the chat store does when the server cannot be reached. With no
 /// session on the phone every request fails before it leaves it.
 @MainActor

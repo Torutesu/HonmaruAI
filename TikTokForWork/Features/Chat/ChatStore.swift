@@ -95,6 +95,53 @@ struct ChatOutbox {
     }
 }
 
+/// A short window for tab visits. The store owns the reads so leaving a
+/// tab cannot cancel a request another tab or the badge still needs.
+@MainActor
+final class ChatListRefresh {
+    enum List: String { case overview, channels, emoji, userGroups, sidebar, threads, inbox, later, scheduled }
+    enum Policy { case ifStale, now, changed }
+
+    private let now: () -> ContinuousClock.Instant
+    private var readAt: [List: ContinuousClock.Instant] = [:]
+    private var pending: [List: Task<Void, Never>] = [:]
+    private var invalidated: Set<List> = []
+    private(set) var requested: Set<List> = []
+
+    init(now: @escaping () -> ContinuousClock.Instant = { .now }) {
+        self.now = now
+    }
+
+    func request(_ list: List, policy: Policy, read: @escaping @MainActor () async -> Bool) -> Task<Void, Never>? {
+        if policy == .changed { invalidateInFlight(list) }
+        if let task = pending[list] { return task }
+        if policy == .ifStale, let at = readAt[list], at.duration(to: now()) < .seconds(15) { return nil }
+
+        requested.insert(list)
+        let task = Task {
+            defer { pending[list] = nil }
+            repeat {
+                invalidated.remove(list)
+                let succeeded = await read()
+                guard !Task.isCancelled else { return }
+                readAt[list] = succeeded ? now() : nil
+                // A live change can arrive after the server took this snapshot.
+                // One more read covers all changes since the request began.
+            } while invalidated.contains(list)
+        }
+        pending[list] = task
+        return task
+    }
+
+    func invalidateInFlight(_ list: List) {
+        if pending[list] != nil { invalidated.insert(list) }
+    }
+
+    func cancel() {
+        for task in pending.values { task.cancel() }
+    }
+}
+
 /// Everything the chat tab knows, kept current by the relay's channel events.
 @MainActor
 final class ChatStore: ObservableObject {
@@ -198,6 +245,9 @@ final class ChatStore: ObservableObject {
     private weak var appState: AppState?
     private var bag = Set<AnyCancellable>()
     private let page = 150
+    private var listRefresh = ChatListRefresh()
+    private var connectionWatch: AnyCancellable?
+    private var connectedGeneration: UUID?
 
     init() {
         NotificationCenter.default.publisher(for: .chatMessageEvent)
@@ -211,7 +261,15 @@ final class ChatStore: ObservableObject {
         // Somebody joined or left: "@" and the people list know them now.
         NotificationCenter.default.publisher(for: .chatMembersChanged)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in Task { await self?.refresh(); await self?.appState?.refreshWorkspaceMembers() } }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.refreshAfterChange([.overview, .channels, .userGroups])
+                Task { await self.appState?.refreshWorkspaceMembers() }
+            }
+            .store(in: &bag)
+        NotificationCenter.default.publisher(for: .chatActivityChanged)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshAfterChange([.inbox]) }
             .store(in: &bag)
         NotificationCenter.default.publisher(for: .chatReadsChanged)
             .receive(on: RunLoop.main)
@@ -223,6 +281,8 @@ final class ChatStore: ObservableObject {
     /// the notifications this phone still shows for it come down.
     func readElsewhere(_ value: [AnyHashable: Any]) {
         if let items = value["items"] as? [String] {
+            listRefresh.invalidateInFlight(.inbox)
+            listRefresh.invalidateInFlight(.threads)
             let keys = Set(items)
             inbox = inbox.map { var i = $0; if i.unread && keys.contains(i.id) { i.unread = false }; return i }
             let read = (value["threads"] as? [[String: Any]] ?? []).compactMap { t -> ChatService.ThreadRead? in
@@ -239,13 +299,17 @@ final class ChatStore: ObservableObject {
         if view.hasPrefix("app:") { AppReads.shared.merge([view: at]); return }
         let unread = value["unread"] as? Bool == true
         if let parentId = value["thread"] as? String {
-            if unread { Task { await loadThreads() }; return }
+            if unread { refreshAfterChange([.threads, .inbox]); return }
+            listRefresh.invalidateInFlight(.threads)
+            listRefresh.invalidateInFlight(.inbox)
             if let i = threads.firstIndex(where: { $0.parent.id == parentId }) { threads[i].unread = false }
             inbox = inbox.map { var i = $0; if i.unread && ((i.message.parentId == parentId && i.message.createdAt <= at) || (i.message.id == parentId && i.type != "reaction")) { i.unread = false }; return i }
             PushService.clearDelivered(channel: view, parentId: parentId, orgId: orgId)
             return
         }
+        listRefresh.invalidateInFlight(.overview)
         if unread { reads[view] = at; return }
+        listRefresh.invalidateInFlight(.inbox)
         if at > (reads[view] ?? "") { reads[view] = at }
         inbox = inbox.map { var i = $0; if i.unread && i.message.channel == view && i.message.parentId == nil && i.message.createdAt <= at { i.unread = false }; return i }
         PushService.clearDelivered(channel: view, parentId: nil, orgId: orgId)
@@ -262,6 +326,16 @@ final class ChatStore: ObservableObject {
             .map { "\($0?.id ?? "")|\($0?.teamID ?? "")" }
             .removeDuplicates()
             .sink { [weak self] next in self?.adopt(next) }
+        connectionWatch = appState.$connectionState
+            .removeDuplicates()
+            .filter { $0 == .connected }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let joinedBefore = self.connectedGeneration == self.scopeGeneration
+                self.connectedGeneration = self.scopeGeneration
+                // The relay cannot deliver changes made while the phone was away.
+                if joinedBefore { self.refreshAfterChange(self.listRefresh.requested) }
+            }
     }
 
     /// Whose chat this is, and in which workspace: "user|org".
@@ -278,6 +352,8 @@ final class ChatStore: ObservableObject {
         guard next != scope else { return }
         scope = next
         scopeGeneration = UUID()
+        listRefresh.cancel()
+        listRefresh = ChatListRefresh()
         loadDrafts()
         threadNavigation = UUID()
         threadTarget = nil
@@ -292,6 +368,7 @@ final class ChatStore: ObservableObject {
         reactionChanges = [:]
         members = []; businesses = []; groups = []; emoji = []; threads = []; userGroups = []
         sidebar = ChatSidebar(); activity = [:]; reads = [:]; prefs = [:]; mine = nil; agents = []
+        updateMentionDirectory()
         messages = [:]; more = [:]; olderLoading = []; olderFailed = []
         inbox = []; saved = []; scheduled = []; cancelling = []
         thinking = [:]; agentTyping = [:]; loaded = []
@@ -376,45 +453,87 @@ final class ChatStore: ObservableObject {
         return members.first { $0.ref == ref }?.name ?? String(localized: "a teammate")
     }
 
-    func refresh() async {
-        guard let orgId, let base else { return }
-        // What arrives after a switch was the last workspace's: dropped.
-        let scope = self.scope
-        do {
-            async let o = ChatService.overview(orgId: orgId, base: base)
-            async let b = ChatService.businesses(orgId: orgId, base: base)
-            let (overview, list) = try await (o, b)
-            guard scope == self.scope else { return }
-            members = overview.members
-            activity = Dictionary(uniqueKeysWithValues: overview.activity.map { ($0.channel, $0) })
-            reads = overview.reads ?? [:]
-            AppReads.shared.merge(reads)
-            prefs = overview.prefs ?? [:]
-            mine = overview.mine
-            groups = overview.groups ?? []
-            agents = overview.agents ?? []
-            businesses = list
-            loaded.insert("overview")
-        } catch {
-            guard scope == self.scope else { return }
-            loaded.insert("overview")
-            self.error = error.localizedDescription
+    func loadLists(_ lists: Set<ChatListRefresh.List>, policy: ChatListRefresh.Policy = .ifStale) async {
+        guard !Task.isCancelled, let orgId, let base else { return }
+        let generation = scopeGeneration
+        let tasks = lists.compactMap { list in
+            listRefresh.request(list, policy: policy) { [weak self] in
+                guard let self, generation == self.scopeGeneration else { return false }
+                return await self.readList(list, orgId: orgId, base: base, generation: generation)
+            }
         }
-        let emojiList = try? await ChatService.emoji(orgId: orgId, base: base)
-        guard scope == self.scope else { return }
-        emoji = emojiList ?? []
-        let groupList = try? await ChatService.userGroups(orgId: orgId, base: base)
-        guard scope == self.scope else { return }
-        userGroups = groupList ?? []
+        for task in tasks { await task.value }
+    }
+
+    private func refreshAfterChange(_ lists: Set<ChatListRefresh.List>) {
+        let generation = scopeGeneration
+        Task {
+            guard generation == scopeGeneration else { return }
+            await loadLists(lists, policy: .changed)
+        }
+    }
+
+    private func readList(_ list: ChatListRefresh.List, orgId: String, base: URL, generation: UUID) async -> Bool {
+        func canApply() -> Bool { generation == scopeGeneration && !Task.isCancelled }
+        func read<Value>(_ fetch: () async throws -> Value, apply: (Value) -> Void) async throws {
+            let value = try await fetch()
+            if canApply() { apply(value) }
+        }
+
+        do {
+            switch list {
+            case .overview:
+                let revision = messageRevision
+                try await read({ try await ChatService.overview(orgId: orgId, base: base) }) { overview in
+                    members = overview.members
+                    var latest = Dictionary(uniqueKeysWithValues: overview.activity.map { ($0.channel, $0) })
+                    for change in messageChanges.values where change.revision > revision {
+                        let channel = change.message.channel
+                        if let live = activity[channel], live.lastAt > (latest[channel]?.lastAt ?? "") {
+                            latest[channel] = live
+                        }
+                    }
+                    activity = latest
+                    reads = overview.reads ?? [:]
+                    AppReads.shared.merge(reads)
+                    prefs = overview.prefs ?? [:]
+                    mine = overview.mine
+                    groups = overview.groups ?? []
+                    agents = overview.agents ?? []
+                    updateMentionDirectory()
+                }
+            case .channels:
+                try await read({ try await ChatService.businesses(orgId: orgId, base: base) }) { businesses = $0 }
+            case .emoji:
+                try await read({ try await ChatService.emoji(orgId: orgId, base: base) }) { emoji = $0 }
+            case .userGroups:
+                try await read({ try await ChatService.userGroups(orgId: orgId, base: base) }) {
+                    userGroups = $0
+                    updateMentionDirectory()
+                }
+            case .sidebar:
+                try await read({ try await ChatService.sidebar(orgId: orgId, base: base) }) { sidebar = $0 }
+            case .threads:
+                try await read({ try await ChatService.threads(orgId: orgId, base: base) }) { threads = $0 }
+            case .inbox:
+                try await read({ try await ChatService.activity(orgId: orgId, base: base) }) { inbox = $0 }
+            case .later:
+                try await read({ try await ChatService.later(orgId: orgId, base: base) }) { saved = $0 }
+            case .scheduled:
+                try await read({ try await ChatService.scheduled(orgId: orgId, base: base) }) { scheduled = $0 }
+            }
+            if canApply() { loaded.insert(list.rawValue) }
+            return true
+        } catch {
+            guard canApply() else { return false }
+            loaded.insert(list.rawValue)
+            if list == .overview || list == .channels { self.error = error.localizedDescription }
+            return false
+        }
+    }
+
+    private func updateMentionDirectory() {
         ChatMentionDirectory.shared.update(members: members, groups: userGroups, agents: agents)
-        let layout = try? await ChatService.sidebar(orgId: orgId, base: base)
-        guard scope == self.scope else { return }
-        sidebar = layout ?? ChatSidebar()
-        await loadThreads()
-        async let i: Void = loadInbox()
-        async let l: Void = loadLater()
-        async let s: Void = loadScheduled()
-        _ = await (i, l, s)
     }
 
     /// The agents as `/channels/agents` last returned them, after a change
@@ -424,7 +543,8 @@ final class ChatStore: ObservableObject {
         // your channels stay until the next overview says otherwise.
         let ids = Set(list.map(\.id))
         agents = list + agents.filter { $0.placed == true && !ids.contains($0.id) }
-        ChatMentionDirectory.shared.update(members: members, groups: userGroups, agents: agents)
+        listRefresh.invalidateInFlight(.overview)
+        updateMentionDirectory()
     }
 
     /// "@" suggestions for agents in one conversation: handle, then what the
@@ -445,22 +565,21 @@ final class ChatStore: ObservableObject {
         guard let orgId, let base else { return String(localized: "That did not save.") }
         do {
             try await ChatService.placeAgent(orgId: orgId, channel: view, agentId: agentId, add: add, base: base)
-            await refresh()
+            await loadLists([.overview], policy: .changed)
             return nil
         } catch {
             return (error as? LocalizedError)?.errorDescription ?? String(localized: "That did not save.")
         }
     }
 
-    func loadThreads() async {
-        guard let orgId, let base else { return }
-        let scope = self.scope
-        let list = try? await ChatService.threads(orgId: orgId, base: base)
-        guard scope == self.scope else { return }
-        if let list { threads = list }
-        loaded.insert("threads")
-        // Behind, so what waits on the list does not wait on this too.
-        Task { await readAhead() }
+    func loadThreads(policy: ChatListRefresh.Policy = .now) async {
+        let generation = scopeGeneration
+        await loadLists([.threads], policy: policy)
+        guard !Task.isCancelled, generation == scopeGeneration else { return }
+        Task {
+            guard generation == scopeGeneration else { return }
+            await readAhead()
+        }
     }
 
     /// A thread, read once more a moment later when the first read fails —
@@ -607,9 +726,16 @@ final class ChatStore: ObservableObject {
     }
     private func saveSidebar(_ next: ChatSidebar) async {
         guard let orgId, let base else { return }
+        let generation = scopeGeneration
         sidebar = next
-        do { sidebar = try await ChatService.saveSidebar(orgId: orgId, sidebar: next, base: base) }
-        catch { self.error = error.localizedDescription }
+        do {
+            let saved = try await ChatService.saveSidebar(orgId: orgId, sidebar: next, base: base)
+            guard generation == scopeGeneration else { return }
+            sidebar = saved
+            listRefresh.invalidateInFlight(.sidebar)
+        } catch {
+            if generation == scopeGeneration { self.error = error.localizedDescription }
+        }
     }
 
     // MARK: Unread, forward
@@ -619,7 +745,7 @@ final class ChatStore: ObservableObject {
         guard let orgId, let base else { return }
         do {
             let out = try await ChatService.markUnread(orgId: orgId, channel: m.channel, messageId: m.id, base: base)
-            if out.thread != nil { await loadThreads() } else { reads[m.channel] = out.lastReadAt }
+            if out.thread != nil { await loadLists([.threads], policy: .changed) } else { reads[m.channel] = out.lastReadAt }
             Haptics.light()
         } catch { self.error = error.localizedDescription }
     }
@@ -710,25 +836,6 @@ final class ChatStore: ObservableObject {
         }
         guard stillValid() else { return false }
         return await send(target, text: post.body, files: copies)
-    }
-
-    func loadInbox() async {
-        guard let orgId, let base else { return }
-        let scope = self.scope
-        let items = try? await ChatService.activity(orgId: orgId, base: base)
-        guard scope == self.scope else { return }
-        if let items { inbox = items }
-        loaded.insert("inbox")
-    }
-    func loadLater() async {
-        guard let orgId, let base else { return }
-        let scope = self.scope
-        if let items = try? await ChatService.later(orgId: orgId, base: base), scope == self.scope { saved = items }
-    }
-    func loadScheduled() async {
-        guard let orgId, let base else { return }
-        let scope = self.scope
-        if let items = try? await ChatService.scheduled(orgId: orgId, base: base), scope == self.scope { scheduled = items }
     }
 
     // MARK: A conversation
@@ -868,7 +975,7 @@ final class ChatStore: ObservableObject {
         guard !keys.isEmpty else { return }
         inbox = inbox.map { var i = $0; i.unread = false; return i }
         PushService.clearDelivered(messageIds: Self.messageIds(keys))
-        if let done = await ChatService.markAllActivityRead(orgId: orgId, base: base) { threadsRead(done.threads) } else { await loadInbox() }
+        if let done = await ChatService.markAllActivityRead(orgId: orgId, base: base) { threadsRead(done.threads) } else { await loadLists([.inbox], policy: .changed) }
     }
 
     /// Threads' "Mark all as read": each thread read up to its newest reply,
@@ -879,7 +986,7 @@ final class ChatStore: ObservableObject {
         guard !open.isEmpty else { return }
         threadsRead(open.map { ChatService.ThreadRead(thread: $0.parent.id, lastReadAt: $0.lastReplyAt) })
         for t in open { PushService.clearDelivered(channel: t.parent.channel, parentId: t.parent.id, orgId: orgId) }
-        if await ChatService.markAllThreadsRead(orgId: orgId, base: base) == nil { await loadThreads() }
+        if await ChatService.markAllThreadsRead(orgId: orgId, base: base) == nil { await loadLists([.threads], policy: .changed) }
     }
 
     /// Threads read up to a point, wherever that was done: each one whose
@@ -1348,7 +1455,7 @@ final class ChatStore: ObservableObject {
     }
     func saveForLater(_ m: ChatMessage, remindAt: Date?) async {
         guard let orgId, let base else { return }
-        do { try await ChatService.saveForLater(orgId: orgId, channel: m.channel, messageId: m.id, remindAt: remindAt, base: base); Haptics.success(); await loadLater() }
+        do { try await ChatService.saveForLater(orgId: orgId, channel: m.channel, messageId: m.id, remindAt: remindAt, base: base); Haptics.success(); await loadLists([.later], policy: .changed) }
         catch { self.error = error.localizedDescription }
     }
     func finishLater(_ item: ChatSaved) async {
@@ -1588,8 +1695,12 @@ final class ChatStore: ObservableObject {
     /// Rename a channel (`b:<slug>`); nil when done, else what went wrong.
     func renameChannel(_ view: String, to name: String) async -> String? {
         guard let orgId, let base, view.hasPrefix("b:") else { return String(localized: "That did not save.") }
+        let generation = scopeGeneration
         do {
-            businesses = try await ChatService.renameChannel(orgId: orgId, slug: String(view.dropFirst(2)), name: name, base: base)
+            let list = try await ChatService.renameChannel(orgId: orgId, slug: String(view.dropFirst(2)), name: name, base: base)
+            guard generation == scopeGeneration else { return nil }
+            businesses = list
+            listRefresh.invalidateInFlight(.channels)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -1598,16 +1709,19 @@ final class ChatStore: ObservableObject {
         guard let orgId, let base else { return String(localized: "That did not work. Try again.") }
         do {
             try await ChatService.leaveChannel(orgId: orgId, channel: view, base: base)
-            await refresh()
+            await loadLists([.overview, .channels, .sidebar, .threads, .inbox], policy: .changed)
             return nil
         } catch { return error.localizedDescription }
     }
     /// Archive a channel; nil when done, else what went wrong.
     func archiveChannel(_ view: String) async -> String? {
         guard let orgId, let base, view.hasPrefix("b:") else { return String(localized: "That did not work. Try again.") }
+        let generation = scopeGeneration
         do {
-            businesses = try await ChatService.archiveChannel(orgId: orgId, slug: String(view.dropFirst(2)), base: base)
-            await refresh()
+            let list = try await ChatService.archiveChannel(orgId: orgId, slug: String(view.dropFirst(2)), base: base)
+            guard generation == scopeGeneration else { return nil }
+            businesses = list
+            await loadLists([.overview, .channels, .sidebar, .threads, .inbox], policy: .changed)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -1618,9 +1732,12 @@ final class ChatStore: ObservableObject {
     /// Bring an archived channel back; nil when done, else what went wrong.
     func unarchiveChannel(_ slug: String) async -> String? {
         guard let orgId, let base else { return String(localized: "That did not work. Try again.") }
+        let generation = scopeGeneration
         do {
-            businesses = try await ChatService.unarchiveChannel(orgId: orgId, slug: slug, base: base)
-            await refresh()
+            let list = try await ChatService.unarchiveChannel(orgId: orgId, slug: slug, base: base)
+            guard generation == scopeGeneration else { return nil }
+            businesses = list
+            await loadLists([.overview, .channels, .sidebar, .threads, .inbox], policy: .changed)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -1639,8 +1756,15 @@ final class ChatStore: ObservableObject {
 
     func createChannel(_ name: String) async {
         guard let orgId, let base else { return }
-        do { businesses = try await ChatService.createChannel(orgId: orgId, name: name, base: base) }
-        catch { self.error = error.localizedDescription }
+        let generation = scopeGeneration
+        do {
+            let list = try await ChatService.createChannel(orgId: orgId, name: name, base: base)
+            guard generation == scopeGeneration else { return }
+            businesses = list
+            listRefresh.invalidateInFlight(.channels)
+        } catch {
+            if generation == scopeGeneration { self.error = error.localizedDescription }
+        }
     }
     func clip(_ view: String, items: [ChatMessage], instruction: String) async -> Bool {
         guard let orgId, let base else { return false }
@@ -1789,21 +1913,30 @@ final class ChatStore: ObservableObject {
         struct Envelope: Decodable { let message: ChatMessage }
         guard let data, let m = try? JSONDecoder().decode(Envelope.self, from: data).message else { return }
         upsert(m)
-        Task { await translate(m.channel, [m]) }
+        let generation = scopeGeneration
+        Task {
+            guard generation == scopeGeneration else { return }
+            await translate(m.channel, [m])
+        }
         if m.isAI { thinking[m.channel] = nil }
         if m.isAgent, let id = m.agent?.id {
             var list = agentTyping[m.channel] ?? []
             list.removeAll { $0.agent.id == id }
             agentTyping[m.channel] = list.isEmpty ? nil : list
         }
+        var changed: Set<ChatListRefresh.List> = []
         // Somebody started a group with you: it joins the list.
-        if m.channel.hasPrefix("g:"), !groups.contains(where: { $0.view == m.channel }) { Task { await refresh() } }
-        if !m.mine && (m.parentId != nil || m.body.contains("@") || m.body.contains("＠")) {
-            Task { await loadInbox() }
+        if m.channel.hasPrefix("g:"), !groups.contains(where: { $0.view == m.channel }) { changed.insert(.overview) }
+        let mine = m.mine || (myRef != nil && m.authorRef == myRef)
+        let repliedToMe = myRef != nil && m.replyTo?.authorRef == myRef
+        if (!mine && (m.parentId != nil || repliedToMe || m.body.contains("@") || m.body.contains("＠")))
+            || (mine && m.reactions?.isEmpty == false)
+            || inbox.contains(where: { $0.message.id == m.id }) {
+            changed.insert(.inbox)
         }
-        // A reply is new in Threads as well as in Activity: both are asked
-        // again, so reading it in either finds the other already holding it.
-        if !m.mine && m.parentId != nil { Task { await loadThreads() } }
+        // A reply is new in Threads as well as in Activity.
+        if !mine && m.parentId != nil { changed.insert(.threads) }
+        if !changed.isEmpty { refreshAfterChange(changed) }
     }
 
     private func receiveProgress(_ data: Data?) {

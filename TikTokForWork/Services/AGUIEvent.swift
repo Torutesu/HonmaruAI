@@ -122,6 +122,10 @@ final class AGUIEventAssembler {
                 DispatchQueue.main.async { NotificationCenter.default.post(name: .chatReadsChanged, object: nil, userInfo: value) }
                 return []
             }
+            if json["name"] as? String == "app_activity_changed" {
+                DispatchQueue.main.async { NotificationCenter.default.post(name: .chatActivityChanged, object: nil) }
+                return []
+            }
             if json["name"] as? String == "members_changed" {
                 DispatchQueue.main.async { NotificationCenter.default.post(name: .chatMembersChanged, object: nil) }
                 return []

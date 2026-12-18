@@ -1158,5 +1158,6 @@ extension Notification.Name {
     static let chatProgressEvent = Notification.Name("honmaru.chat.progress")
     static let chatMembersChanged = Notification.Name("honmaru.chat.members")
     /// Read on another device: `userInfo` is the event's value.
+    static let chatActivityChanged = Notification.Name("honmaru.chat.activity")
     static let chatReadsChanged = Notification.Name("honmaru.chat.reads")
 }

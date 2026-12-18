@@ -36,7 +36,7 @@ struct ChatThreadsView: View {
             }
         }
         .refreshable { await store.loadThreads() }
-        .task { await store.loadThreads() }
+        .task { await store.loadThreads(policy: .ifStale) }
         .sheet(isPresented: $open, onDismiss: { Task { await store.loadThreads() } }) {
             ChatThreadSheet(store: store, onOpenCard: { _ in })
                 .environment(\.openTeammateDM, { directMessage = "dm:\($0)" })

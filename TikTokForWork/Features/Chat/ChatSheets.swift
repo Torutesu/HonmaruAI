@@ -225,6 +225,7 @@ struct ChatThreadSheet: View {
                 replyingTo = nil
                 if old != nil && new == nil && !store.threadLoading { dismiss() }
             }
+            .task { await store.loadLists([.emoji, .userGroups]) }
             .task(id: store.thread?.parent.id) {
                 if let parent = store.thread?.parent { await attachments.refresh(store: store, channel: parent.channel) }
             }
@@ -545,6 +546,7 @@ struct ChatProfileSheet: View {
 
 /// Activity: what named you, and replies in your threads.
 struct ChatActivityView: View {
+    @EnvironmentObject private var appState: AppState
     @ObservedObject var store: ChatStore
     @ObservedObject private var translations = ChatTranslations.shared
     var body: some View {
@@ -591,11 +593,14 @@ struct ChatActivityView: View {
                 }
             }
         }
-        .refreshable { await store.loadInbox() }
-        .task {
-            await store.loadInbox()
+        .refreshable { await store.loadLists([.inbox], policy: .now) }
+        .task(id: "\(appState.currentUser?.id ?? "")|\(appState.currentUser?.teamID ?? "")") {
+            store.bind(appState)
+            await store.loadLists([.inbox])
+            guard !Task.isCancelled else { return }
             // In the language you set, by the conversation each came from.
             for (channel, list) in Dictionary(grouping: store.inbox.map(\.message).filter { !$0.mine }, by: \.channel) {
+                guard !Task.isCancelled else { return }
                 await store.translate(channel, list)
             }
         }
@@ -643,9 +648,9 @@ struct ChatLaterView: View {
         }
         .listStyle(.plain)
         .navigationTitle("Later")
-        .refreshable { await store.loadLater() }
+        .refreshable { await store.loadLists([.later], policy: .now) }
         .task {
-            await store.loadLater()
+            await store.loadLists([.later])
             // In the language you set, by the conversation each came from.
             for (channel, list) in Dictionary(grouping: store.saved.map(\.message).filter { !$0.mine }, by: \.channel) {
                 await store.translate(channel, list)
@@ -762,7 +767,7 @@ struct ChatStatusEditor: View {
                 proxyLoaded = try await ChatService.setProxy(orgId: orgId, enabled: proxyOn, useTeammate: proxyTeammate, base: base)
             }
             Haptics.success()
-            await store.refresh()
+            await store.loadLists([.overview], policy: .changed)
             dismiss()
         } catch { problem = error.localizedDescription }
     }
