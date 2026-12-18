@@ -67,8 +67,10 @@ export function useReplyInboxUpdates<T>(updates: Updates<T>) {
       const m = (e as CustomEvent<InboxMessage>).detail
       if (!m) return
       if (m.inboxScoped) {
-        // A removed mention or keyword may no longer match on the server.
-        if (m.parentId && (m.deleted || m.editedAt) && current.current.knowsReply(m)) {
+        // A removed mention may lose its server update before the first
+        // snapshot arrives, so invalidate that snapshot even if it isn't shown.
+        if (m.parentId && (m.deleted || m.editedAt)
+          && (versions.has(m.parentId) || current.current.knowsReply(m))) {
           schedule({ orgId, channel: m.channel, parentId: m.parentId })
         }
         return

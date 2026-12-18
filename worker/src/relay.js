@@ -27,7 +27,7 @@ import { validateIncomingCard, MAX_CONTEXT_BYTES, PRIORITIES } from "./agui/vali
 import { applyAutoRule } from "./autorules.js";
 import { redirectIfAway } from "./people.js";
 import { listMembers } from "./team.js";
-import { isGuest, isPersonal, isPrivate, accessFor, mayReadCard, audienceOf } from "./access.js";
+import { isGuest, isPersonal, isPrivate, accessFor, mayReadCard, liveChannelReaders } from "./access.js";
 import { learnFromDecision } from "./memory.js";
 import { settleWorkflowApproval } from "./harness/workflows.js";
 import { settleAgentAccessRequest } from "./harness/agentAccessRequests.js";
@@ -216,35 +216,14 @@ export class OrgRelay {
       let events = [];
       let deliveries = [];
       try { ({ events = [], deliveries = [] } = await request.json()); } catch { return new Response("bad request", { status: 400 }); }
-      // A room can close between preparing a reply and reaching its sockets.
-      const audiences = new Map();
-      const currentAudience = async channel => {
-        if (!audiences.has(channel)) {
-          const archived = channel.startsWith("b:") && await this.db.prepare(
-            "SELECT 1 FROM businesses WHERE org_id=?1 AND slug=?2 AND archived_at IS NOT NULL"
-          ).bind(orgId, channel.slice(2)).first();
-          audiences.set(channel, archived ? [] : await audienceOf(this.db, orgId, channel));
-        }
-        return audiences.get(channel);
-      };
-      const canReceive = async (channel, login) => {
-        const audience = await currentAudience(channel);
-        return (!audience || audience.includes(login)) && await isOrgMemberLogin(this.db, orgId, login);
-      };
       for (const ev of events) {
         if (!ev || typeof ev !== "object") continue;
         if (ev.name === "channel_message" && ev.value?.inboxScoped) {
           const channel = ev.value.message?.channel;
-          if (!channel?.startsWith("b:")) continue;
-          try {
-            const audience = await currentAudience(channel);
-            if (audience) {
-              for (const login of audience) if (await isOrgMemberLogin(this.db, orgId, login)) this.sendTo(orgId, login, ev);
-              continue;
-            }
-          } catch { continue; }
-        }
-        this.broadcast(orgId, ev);
+          if (typeof channel === "string" && channel.startsWith("b:")) {
+            await this.sendScopedChannelEvent(orgId, channel, ev);
+          }
+        } else this.broadcast(orgId, ev);
       }
       // Events for named people only — a direct conversation's message goes
       // to the two people in it, never the room.
@@ -254,9 +233,10 @@ export class OrgRelay {
           // Recheck at the socket boundary before delivering room message data.
           const channel = d.event.name === 'channel_message' ? d.event.value?.message?.channel : null;
           if (d.event.name === "channel_inbox_changed" || (d.event.name === "channel_message" && d.event.value?.inboxScoped)) {
-            if (typeof d.channel !== "string" || !/^(b|dm|g|ag):/.test(d.channel)) continue;
-            try { if (!await canReceive(d.channel, d.to)) continue; } catch { continue; }
-          } else if (typeof channel === 'string' && channel.startsWith('b:')) {
+            if (typeof d.channel === "string") await this.sendScopedChannelEvent(orgId, d.channel, d.event, d.to);
+            continue;
+          }
+          if (typeof channel === 'string' && channel.startsWith('b:')) {
             try {
               if (!await isOrgMemberLogin(this.db,orgId,d.to)) continue;
               const room = await this.db.prepare("SELECT 1 FROM businesses WHERE org_id=?1 AND 'b:'||slug=?2 AND archived_at IS NULL").bind(orgId,channel).first();
@@ -449,6 +429,27 @@ export class OrgRelay {
       // A guest only as one of the two on the card, as everywhere else.
       if (parties.has(att.userId) || (!att.guest && members.has(att.userId))) OrgRelay.deliver(ws, text);
     }
+  }
+
+  async sendScopedChannelEvent(orgId, channel, event, to = null) {
+    const logins = to === null ? new Set() : new Set([to]);
+    if (to === null) {
+      for (const ws of this.state.getWebSockets()) {
+        const att = ws.deserializeAttachment();
+        if (OrgRelay.listening(att, orgId)) logins.add(att.userId);
+      }
+    }
+    try {
+      // Check named recipients separately. For a shared event, read access
+      // in one snapshot and send to those sockets without yielding again.
+      const readers = new Set(await liveChannelReaders(this.db, orgId, channel, [...logins]));
+      if (!readers.size) return;
+      const text = JSON.stringify(event);
+      for (const ws of this.state.getWebSockets()) {
+        const att = ws.deserializeAttachment();
+        if (OrgRelay.listening(att, orgId) && readers.has(att.userId)) OrgRelay.deliver(ws, text);
+      }
+    } catch { /* an unreadable audience gets no event */ }
   }
 
   sendTo(orgId, userId, obj) {

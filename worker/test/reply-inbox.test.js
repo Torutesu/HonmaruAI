@@ -1,10 +1,11 @@
 import { env } from "cloudflare:test";
 import { expect, test } from "vitest";
 import worker from "../src/index.js";
-import { announceTo } from "../src/announce.js";
+import { announceTo, EVENTS_PATH } from "../src/announce.js";
 import { broadcastStored, broadcastWithParent } from "../src/channelRoutes.js";
 import { postMessage } from "../src/channels.js";
 import { createSession, upsertBusiness, upsertMembership, upsertUser } from "../src/db.js";
+import { OrgRelay } from "../src/relay.js";
 import { listMembers } from "../src/team.js";
 import { joined, message } from "./helpers.js";
 
@@ -73,4 +74,57 @@ test("only affected readers get an inbox update, and its thread can be read on i
     thread: { parent: { id: parent.id }, replies: [{ id: later.id }], replyCount: 1 },
     items: [{ message: { id: later.id } }],
   });
+});
+
+test.each(["channel_message", "channel_inbox_changed"])("%s rechecks private-room access during delivery", async name => {
+  const orgId = "personal:reply-inbox-race";
+  const channel = "b:cafe";
+  await upsertBusiness(env.DB, orgId, { name: "Cafe", createdBy: "alice" });
+  await env.DB.prepare("UPDATE businesses SET private=1 WHERE org_id=?1 AND slug='cafe'").bind(orgId).run();
+  const heard = { alice: [], bob: [] };
+  const sockets = [];
+  for (const login of Object.keys(heard)) {
+    await upsertUser(env.DB, { githubId: login, login, name: login, locale: "en" });
+    await upsertMembership(env.DB, orgId, login, "member");
+    await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?1,?2,?3,?4)")
+      .bind(orgId, channel, login, new Date().toISOString()).run();
+    sockets.push({
+      deserializeAttachment: () => ({ orgId, authed: true, userId: login }),
+      send: text => heard[login].push(JSON.parse(text)),
+    });
+  }
+  let revoked = false;
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...bindings) {
+          const statement = env.DB.prepare(sql).bind(...bindings);
+          const beforeRead = async () => {
+            if (revoked || !heard.alice.length) return;
+            // Alice has heard the event. Bob loses room access but stays in the workspace.
+            await env.DB.prepare("DELETE FROM conversation_members WHERE org_id=?1 AND channel=?2 AND login='bob'")
+              .bind(orgId, channel).run();
+            revoked = true;
+          };
+          return {
+            async first() { await beforeRead(); return statement.first(); },
+            async all() { await beforeRead(); return statement.all(); },
+          };
+        },
+      };
+    },
+  };
+  const relay = new OrgRelay({ getWebSockets: () => sockets }, { ...env, DB: db });
+  const value = name === "channel_message"
+    ? { inboxScoped: true, message: { id: "reply", parentId: "root", channel, body: "For the room" } }
+    : { orgId, channel, parentId: "root" };
+  const event = { type: "CUSTOM", name, value };
+  const response = await relay.fetch(new Request(`https://relay.internal${EVENTS_PATH}?orgId=${orgId}`, {
+    method: "POST",
+    body: JSON.stringify({ deliveries: Object.keys(heard).map(to => ({ to, channel, event })) }),
+  }));
+  expect(response.ok).toBe(true);
+  expect(revoked).toBe(true);
+  expect(heard.alice).toEqual([event]);
+  expect(heard.bob).toEqual([]);
 });

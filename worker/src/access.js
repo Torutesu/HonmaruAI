@@ -157,6 +157,31 @@ export async function audienceOf(db, orgId, key) {
   return null;
 }
 
+/// Check the audience against current workspace and channel access in one read.
+export async function liveChannelReaders(db, orgId, key, logins) {
+  const room = key.startsWith("b:") ? key.slice(2) : null;
+  const direct = key.startsWith("dm:") || key.startsWith("ag:");
+  if (!room && !direct && !isGroupKey(key)) return [];
+  const parties = direct ? await audienceOf(db, orgId, key) : null;
+  const candidates = parties ? logins.filter(login => parties.includes(login)) : logins;
+  if (!candidates.length) return [];
+  const { results = [] } = await db.prepare(`
+    SELECT u.login FROM json_each(?3) AS candidate
+    JOIN users u ON u.login = candidate.value
+    JOIN memberships m ON m.org_id = ?1 AND m.user_github_id = u.github_id
+    LEFT JOIN businesses b ON b.org_id = ?1 AND b.slug = ?4
+    WHERE ?5 = 1 OR (
+      b.archived_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM hx_room_access r WHERE r.org_id = ?1 AND r.channel = ?2 AND r.deleted_at IS NOT NULL)
+      AND (
+        EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id = ?1 AND c.channel = ?2 AND c.login = u.login)
+        OR (?4 IS NOT NULL AND COALESCE(b.private, 0) = 0 AND LOWER(TRIM(COALESCE(m.role, ''))) != 'guest')
+      )
+    )
+  `).bind(orgId, key, JSON.stringify(candidates), room, direct ? 1 : 0).all();
+  return results.map(row => row.login);
+}
+
 export async function isPrivate(db, orgId, slug) {
   // Unknown permissions are not public permissions. Propagate read failures
   // so request handlers stop and background deliveries retry without content.
