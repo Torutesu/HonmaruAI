@@ -220,6 +220,7 @@ final class WebSocketService: ObservableObject {
     private var lastOrgID = "core-team"
     private var lastSessionToken: String?
     private var lastRefusal: String?
+    private(set) var joinRequiresSignIn = false
     private var connectionGeneration = UUID()
     private let session = URLSession(configuration: .default)
     // Lazy so its main-actor initializer runs on first use rather than in a
@@ -296,7 +297,7 @@ final class WebSocketService: ObservableObject {
         do {
             try await send(.join(userId: userId, orgId: orgId, sessionToken: sessionToken))
         } catch {
-            guard generation == connectionGeneration else { throw error }
+            guard generation == connectionGeneration, state == .connecting else { throw error }
             state = .offline
             scheduleReconnect()
             throw error
@@ -343,6 +344,7 @@ final class WebSocketService: ObservableObject {
         if intentional {
             state = .offline
             lastRefusal = nil
+            joinRequiresSignIn = false
         }
         onlineUserIDs = []
     }
@@ -543,6 +545,9 @@ final class WebSocketService: ObservableObject {
         reconnectTask = Task { [weak self] in
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
             guard let self, !Task.isCancelled, !self.intentionalDisconnect else { return }
+            // connect tears down the old socket, including scheduled retries.
+            // The retry that has already started must survive that teardown.
+            self.reconnectTask = nil
             try? await self.connect(
                 urlString: lastURLString,
                 userId: lastUserID,
@@ -559,6 +564,10 @@ final class WebSocketService: ObservableObject {
         // {type, payload} messages so older relays keep working.
         if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
            AGUIEventAssembler.isAGUIEvent(json) {
+            if state == .connecting, json["type"] as? String == "RUN_ERROR",
+               let code = json["code"] as? String, code == "sign-in-required" || code == "session-policy" {
+                joinRequiresSignIn = true
+            }
             for event in aguiAssembler.handle(json) {
                 dispatch(resolveRecipient(for: event))
             }

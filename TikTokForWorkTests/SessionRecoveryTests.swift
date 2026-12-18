@@ -20,6 +20,13 @@ final class SessionRecoveryTests: XCTestCase {
         XCTAssertTrue(GitHubServiceError.api(statusCode: 401, message: "Session expired").invalidatesSavedSession)
     }
 
+    func testRestoreRejectsADifferentAccountEvenWhenItsLoginMatches() {
+        XCTAssertTrue(AppState.matchesSavedIdentity(login: "alice", accountID: "123", savedLogin: "alice", savedAccountID: "123"))
+        XCTAssertTrue(AppState.matchesSavedIdentity(login: "alice", accountID: "123", savedLogin: "alice", savedAccountID: nil))
+        XCTAssertFalse(AppState.matchesSavedIdentity(login: "alice", accountID: "456", savedLogin: "alice", savedAccountID: "123"))
+        XCTAssertFalse(AppState.matchesSavedIdentity(login: "bob", accountID: "123", savedLogin: "alice", savedAccountID: "123"))
+    }
+
     @MainActor
     func testAnEmptyRelaySnapshotRemovesCardsDeletedOnAnotherDevice() {
         let service = DecisionCardService()

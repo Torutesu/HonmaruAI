@@ -32,6 +32,7 @@ final class DecisionCardService: ObservableObject {
     private weak var webSocketService: WebSocketService?
     private var activeUserID: String?
     private var orgID: String?
+    private var cacheScope: CardCache.Scope?
     private var persistTask: Task<Void, Never>?
     private var scopeGeneration = UUID()
     @Published private(set) var revision = 0
@@ -77,19 +78,22 @@ final class DecisionCardService: ObservableObject {
     /// Adopt an organization and show whatever we last knew of it, before the
     /// socket has said anything. This is the difference between launching into
     /// your feed and launching into a blank screen.
-    func adoptOrganization(_ orgID: String) {
+    @discardableResult
+    func adoptOrganization(_ orgID: String, cacheScope: CardCache.Scope? = nil) -> Bool {
         scopeGeneration = UUID()
         self.orgID = orgID
         isDemo = false
         demoUndo = [:]
         demoGeneratedIDs = [:]
-        awaitingDeliveryIDs = []
-        pendingDeliveries = [:]
+        persistTask?.cancel()
+        self.cacheScope = cacheScope
+        let snapshot = cacheScope.flatMap { CardCache.load(scope: $0) }
+        cardsByUser = snapshot?.cardsByUser ?? [:]
+        awaitingDeliveryIDs = snapshot?.awaitingDeliveryIDs ?? []
+        pendingDeliveries = snapshot?.pendingDeliveries ?? [:]
         rejectedDeliveryIDs = []
-        cardsByUser = CardCache.load(orgID: orgID)
-        awaitingDeliveryIDs = CardCache.loadAwaitingDeliveryIDs(orgID: orgID)
-        pendingDeliveries = CardCache.loadPendingDeliveries(orgID: orgID)
-        changed()
+        changed(save: false)
+        return snapshot != nil
     }
 
     func applySnapshot(_ incoming: [String: [DecisionCard]]) {
@@ -169,6 +173,7 @@ final class DecisionCardService: ObservableObject {
         rejectedDeliveryIDs = []
         cardsByUser = [:]
         orgID = nil
+        cacheScope = nil
         persistTask?.cancel()
         CardCache.clear()
         changed()
@@ -176,9 +181,9 @@ final class DecisionCardService: ObservableObject {
 
     /// Every mutation goes through here, so caching is not something a new
     /// code path has to remember to do.
-    private func changed() {
+    private func changed(save: Bool = true) {
         revision += 1
-        persist()
+        if save { persist() }
         let pending = activeUserID.map { cardsByUser[$0, default: []].filter(\.isPending).count } ?? 0
         if pending != pendingCount {
             pendingCount = pending
@@ -200,7 +205,7 @@ final class DecisionCardService: ObservableObject {
     /// Debounced: a snapshot arriving as a burst of upserts would otherwise
     /// rewrite the whole file once per card.
     private func persist() {
-        guard !isDemo, let orgID else { return }
+        guard !isDemo, let cacheScope else { return }
         persistTask?.cancel()
         let snapshot = cardsByUser
         let pendingDelivery = awaitingDeliveryIDs
@@ -208,7 +213,7 @@ final class DecisionCardService: ObservableObject {
         persistTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, self != nil else { return }
-            CardCache.save(orgID: orgID, cardsByUser: snapshot, awaitingDeliveryIDs: pendingDelivery, pendingDeliveries: expectations)
+            CardCache.save(scope: cacheScope, cardsByUser: snapshot, awaitingDeliveryIDs: pendingDelivery, pendingDeliveries: expectations)
         }
     }
 

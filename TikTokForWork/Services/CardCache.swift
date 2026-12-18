@@ -23,45 +23,37 @@ enum CardCache {
         return directory.appendingPathComponent(filename)
     }
 
-    /// Cards are cached per organization. Reading another org's cache after a
-    /// repository switch would show decisions that are not this team's.
-    private struct Envelope: Codable {
+    struct Scope: Codable, Equatable {
         let orgID: String
+        let accountID: String
+        let login: String
+        let sessionMark: String
+    }
+
+    struct Snapshot: Codable {
+        let scope: Scope
         let cardsByUser: [String: [DecisionCard]]
-        let awaitingDeliveryIDs: Set<String>?
-        let pendingDeliveries: [String: PendingCardDelivery]?
+        let awaitingDeliveryIDs: Set<String>
+        let pendingDeliveries: [String: PendingCardDelivery]
     }
 
-    static func load(orgID: String) -> [String: [DecisionCard]] {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return [:] }
+    static func load(scope: Scope) -> Snapshot? {
+        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let envelope = try? decoder.decode(Envelope.self, from: data),
-              envelope.orgID == orgID else { return [:] }
-        return envelope.cardsByUser
+        // Older files record only the workspace. The next relay snapshot
+        // replaces them once there is an account and session to bind them to.
+        guard let snapshot = try? decoder.decode(Snapshot.self, from: data),
+              snapshot.scope == scope else { return nil }
+        return snapshot
     }
 
-    static func loadAwaitingDeliveryIDs(orgID: String) -> Set<String> {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let envelope = try? decoder.decode(Envelope.self, from: data), envelope.orgID == orgID else { return [] }
-        return envelope.awaitingDeliveryIDs ?? []
-    }
-
-    static func loadPendingDeliveries(orgID: String) -> [String: PendingCardDelivery] {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return [:] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let envelope = try? decoder.decode(Envelope.self, from: data), envelope.orgID == orgID else { return [:] }
-        return envelope.pendingDeliveries ?? [:]
-    }
-
-    static func save(orgID: String, cardsByUser: [String: [DecisionCard]], awaitingDeliveryIDs: Set<String> = [], pendingDeliveries: [String: PendingCardDelivery] = [:]) {
+    static func save(scope: Scope, cardsByUser: [String: [DecisionCard]], awaitingDeliveryIDs: Set<String> = [], pendingDeliveries: [String: PendingCardDelivery] = [:]) {
         guard let fileURL else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(Envelope(orgID: orgID, cardsByUser: cardsByUser, awaitingDeliveryIDs: awaitingDeliveryIDs, pendingDeliveries: pendingDeliveries)) else { return }
+        let snapshot = Snapshot(scope: scope, cardsByUser: cardsByUser, awaitingDeliveryIDs: awaitingDeliveryIDs, pendingDeliveries: pendingDeliveries)
+        guard let data = try? encoder.encode(snapshot) else { return }
         try? data.write(to: fileURL, options: .atomic)
     }
 

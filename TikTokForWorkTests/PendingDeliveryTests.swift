@@ -24,12 +24,13 @@ final class PendingDeliveryTests: XCTestCase {
         approved.status = .approved
         approved.decision = Decision(action: "approve", optionId: nil, note: nil, replyText: nil, actorUserID: "alice", decidedAt: .now)
         let expected = PendingCardDelivery(card: approved, operation: .decision)
-        CardCache.save(orgID: "acme/app", cardsByUser: ["alice": [approved]], awaitingDeliveryIDs: [approved.id], pendingDeliveries: [approved.id: expected])
+        let scope = CardCache.Scope(orgID: "acme/app", accountID: "alice", login: "alice", sessionMark: "session-a")
+        CardCache.save(scope: scope, cardsByUser: ["alice": [approved]], awaitingDeliveryIDs: [approved.id], pendingDeliveries: [approved.id: expected])
         let service = DecisionCardService()
         let socket = WebSocketService()
         service.attach(webSocketService: socket)
         service.setActiveUser("alice")
-        service.adoptOrganization("acme/app")
+        service.adoptOrganization("acme/app", cacheScope: scope)
         socket.onEvent?(.snapshot(cardsByUser: ["alice": [original]], onlineUserIds: []))
         XCTAssertTrue(service.awaitingDeliveryIDs.contains(original.id))
         var enriched = original

@@ -107,10 +107,10 @@ struct WorkspaceSwitcherButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Switch workspace")
         .accessibilityValue(Text(verbatim: appState.workspaceDisplayName))
-        .disabled(appState.isGuest)
+        .disabled(appState.isGuest || appState.isShowingSavedFeed)
         .sheet(isPresented: $open) { WorkspaceSwitcherSheet { entries = $0 }.environmentObject(appState) }
-        .task(id: appState.currentUser?.teamID) {
-            guard !appState.isGuest, let base = appState.backendBaseURL else { return }
+        .task(id: appState.isAuthenticated ? appState.currentUser?.teamID : nil) {
+            guard appState.isAuthenticated, !appState.isGuest, let base = appState.backendBaseURL else { return }
             entries = (try? await WorkspaceDirectory.list(base: base)) ?? entries
         }
     }

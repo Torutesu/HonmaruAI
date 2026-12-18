@@ -1,9 +1,12 @@
 import SwiftUI
+import UIKit
 
 struct AppShell: View {
+    let launchFinished: Bool
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var push: PushService
     @State private var tab: AppTab = .home
+    @State private var announcedRestore = false
     /// Home as cards, or as Slack's list of channels.
     @AppStorage("home.list") private var homeList = false
     @State private var showCompose = false
@@ -26,25 +29,44 @@ struct AppShell: View {
         // usable height. Parent overlays used to cover the detail actions.
         VStack(spacing: 0) {
             Group {
-                switch tab {
+                switch appState.isShowingSavedFeed ? AppTab.home : tab {
                 case .home:
-                    if homeList {
+                    if homeList && appState.restoreStatus == nil {
                         ChatHomeView(store: chat, mode: .home) { search in
                             AnyView(HomeHeader(service: appState.cardService, list: $homeList, onSearch: search, onProfile: { tab = .you }))
                         }
                     } else {
-                        FeedView(list: $homeList, onProfile: { tab = .you })
+                        FeedView(list: appState.restoreStatus == nil ? $homeList : .constant(false), onProfile: { tab = .you })
                     }
                 case .dms: ChatHomeView(store: chat, mode: .dms)
                 case .activity: ChatHomeView(store: chat, mode: .activity)
                 case .you: YouView(chat: chat) { showCompose = true }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            if tab == .home && !homeList { promptBar }
+            if tab == .home && (!homeList || appState.restoreStatus != nil) {
+                promptBar
+                    .opacity(appState.restoreStatus == nil ? 1 : 0)
+                    .disabled(appState.restoreStatus != nil)
+                    .accessibilityHidden(appState.restoreStatus != nil)
+            }
             AppTabBar(selection: $tab, dmBadge: chat.unreadDMs, activityBadge: chat.unreadInbox) { promptFocused = false; showCompose = true }
+                .disabled(appState.isShowingSavedFeed)
+                .opacity(appState.isShowingSavedFeed ? 0.45 : 1)
+                .overlay(alignment: .top) {
+                    if let restoreMessage {
+                        restorePill(restoreMessage)
+                            .allowsHitTesting(canRetryRestore)
+                            .alignmentGuide(.top) { $0[.bottom] + 4 }
+                    }
+                }
         }
         .background(Theme.Colors.surface)
         .tint(Theme.Colors.accent)
+        .onChange(of: launchFinished && restoreMessage != nil, initial: true) { _, visible in
+            guard visible, !announcedRestore, let restoreMessage else { return }
+            announcedRestore = true
+            UIAccessibility.post(notification: .announcement, argument: restoreMessage)
+        }
         .sheet(isPresented: $showCompose, onDismiss: {
             if let message = pendingSentMessage { sentMessage = message; pendingSentMessage = nil }
         }) {
@@ -65,6 +87,7 @@ struct AppShell: View {
             CaptureView(mode: mode) { text, video in composer.useCapture(text: text, video: video); hasCaptured = true }
         }
         .task(id: appState.activeSessionID) {
+            guard appState.isAuthenticated else { return }
             composer.bind(to: appState)
             chat.bind(appState)
             guard !appState.isGuest else { return }
@@ -75,6 +98,11 @@ struct AppShell: View {
             while !Task.isCancelled {
                 await appState.cardService.syncGitHubStatus(githubService: appState.githubService)
                 try? await Task.sleep(for: .seconds(30))
+            }
+        }
+        .onChange(of: appState.restoreStatus) { _, status in
+            if status == nil && appState.connectionState == .connected {
+                Task { await offerDailyReportIfNeeded() }
             }
         }
         .onChange(of: appState.currentUser?.teamID) { _, team in
@@ -88,7 +116,9 @@ struct AppShell: View {
         .onChange(of: push.pendingCard) { _, _ in Task { await openTappedCard() } }
         .onChange(of: push.pendingMessage) { _, _ in Task { await openTappedMessage() } }
         .onChange(of: push.pendingApp) { _, _ in Task { await openTappedApp() } }
-        .onAppear { Task { await openTappedMessage(); await openTappedCard(); await openTappedApp() } }
+        .onChange(of: appState.isAuthenticated, initial: true) { _, authenticated in
+            if authenticated { Task { await openTappedMessage(); await openTappedCard(); await openTappedApp() } }
+        }
         .alert("That card is no longer available", isPresented: $cardUnavailable) {
             Button("OK", role: .cancel) {}
         } message: { Text("It may have been deleted, or you are no longer in its workspace.") }
@@ -102,8 +132,45 @@ struct AppShell: View {
         } message: { Text(sentMessage ?? "") }
     }
 
+    private var restoreMessage: String? {
+        switch appState.restoreStatus {
+        case .checkingAccount: String(localized: "Restoring session…")
+        case .joiningWorkspace: String(localized: "Connecting…")
+        case .accountOffline, .workspaceOffline: String(localized: "Offline")
+        case nil: nil
+        }
+    }
+
+    private var canRetryRestore: Bool {
+        appState.restoreStatus == .accountOffline ||
+            appState.restoreStatus == .workspaceOffline
+    }
+
+    private func restorePill(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: canRetryRestore ? "wifi.slash" : "arrow.triangle.2.circlepath")
+                .foregroundStyle(Theme.Colors.accent)
+                .accessibilityHidden(true)
+            Text(message)
+                .foregroundStyle(Theme.Colors.textPrimary)
+            if canRetryRestore {
+                Button("Try again") { Task { await appState.retrySessionRestore() } }
+                    .font(.caption.weight(.semibold))
+                    .disabled(appState.connectionState == .connecting)
+                    .padding(.leading, 4)
+                    .frame(minHeight: 44)
+            }
+        }
+        .font(Theme.TypeScale.caption)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 32)
+        .glassCapsule()
+        .padding(.horizontal, Theme.Spacing.screen)
+        .transaction { $0.animation = nil }
+    }
+
     @MainActor private func openTappedMessage() async {
-        guard let target = push.pendingMessage, !appState.isGuest else { return }
+        guard appState.isAuthenticated, let target = push.pendingMessage, !appState.isGuest else { return }
         push.pendingMessage = nil
         if let org = target.orgId, org != appState.currentUser?.teamID {
             // Not a workspace this account is in any more: nothing to open.
@@ -118,7 +185,7 @@ struct AppShell: View {
     /// Open the App in the notification's workspace. YouView owns the native
     /// Harness navigation destination and then opens the record detail.
     @MainActor private func openTappedApp() async {
-        guard let target = push.pendingApp, !appState.isGuest else { return }
+        guard appState.isAuthenticated, let target = push.pendingApp, !appState.isGuest else { return }
         if target.orgId != appState.currentUser?.teamID {
             guard (try? await appState.switchToJoinedTeam(target.orgId)) != nil,
                   appState.currentUser?.teamID == target.orgId else {
@@ -133,7 +200,7 @@ struct AppShell: View {
     /// A card's notification: its workspace first, then Home's cards, where
     /// the feed opens the card once it has arrived (#376).
     @MainActor private func openTappedCard() async {
-        guard let target = push.pendingCard else { return }
+        guard appState.isAuthenticated, let target = push.pendingCard else { return }
         guard !appState.isGuest else { push.pendingCard = nil; return }
         if let org = target.orgId, org != appState.currentUser?.teamID {
             let session = appState.activeSessionID
@@ -154,7 +221,8 @@ struct AppShell: View {
     /// phone, someone with no daily report yet is asked when theirs should be
     /// drafted. Asked once — "Later" is an answer, and You has it after that.
     @MainActor private func offerDailyReportIfNeeded() async {
-        guard !appState.isGuest, let me = appState.currentUser?.id,
+        guard appState.isAuthenticated, !appState.isGuest, appState.restoreStatus == nil,
+              let me = appState.currentUser?.id,
               let org = appState.currentUser?.teamID, !org.isEmpty,
               let base = appState.backendBaseURL else { return }
         let key = "dailyReportOffered:\(org):\(me)"

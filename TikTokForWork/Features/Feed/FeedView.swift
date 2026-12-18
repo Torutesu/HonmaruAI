@@ -38,7 +38,7 @@ struct HomeHeader: View {
                     RequestAvatar(name: appState.currentUser?.name ?? "?", url: appState.workspaceMembers.first { $0.id == appState.currentUser?.id }?.avatarUrl, size: 32)
                         .overlay(Circle().stroke(.white.opacity(0.55), lineWidth: 1))
                         .frame(width: 40, height: 40)
-                }.buttonStyle(.plain).accessibilityLabel("Profile")
+                }.buttonStyle(.plain).accessibilityLabel("Profile").disabled(appState.isShowingSavedFeed)
             }
             HStack(spacing: 0) {
                 segment(on: !list, action: { list = false }) {
@@ -54,6 +54,7 @@ struct HomeHeader: View {
                 }
                 segment(on: list, action: { list = true }) { Text("Classic") }
             }
+            .disabled(appState.restoreStatus != nil)
             .padding(3)
             .background(Color.white.opacity(0.12), in: Capsule())
         }
@@ -102,7 +103,7 @@ private struct CardHomeContent: View {
     /// The feed on screen: every app's card in it has been seen, so the icon
     /// stops counting them, here and on the web.
     private func markAppsSeen() {
-        guard scenePhase == .active, !appState.isGuest else { return }
+        guard scenePhase == .active, appState.isAuthenticated, !appState.isGuest else { return }
         AppReads.shared.seen(cards, orgId: appState.currentUser?.teamID, base: appState.backendBaseURL)
     }
     private var selectedCard: DecisionCard? { cards.first { $0.id == selectedID } ?? cards.first }
@@ -117,7 +118,7 @@ private struct CardHomeContent: View {
     /// loaded is not lost; still missing once the workspace has sent its
     /// cards again, it is said to be gone rather than left waiting.
     private func openTappedCard() {
-        guard let target = push.pendingCard, !appState.isGuest,
+        guard appState.isAuthenticated, let target = push.pendingCard, !appState.isGuest,
               target.orgId == nil || target.orgId == appState.currentUser?.teamID else { return }
         if let card = service.card(id: target.cardId) {
             push.pendingCard = nil
@@ -146,7 +147,7 @@ private struct CardHomeContent: View {
                         VStack(spacing: 0) {
                             ScrollView {
                                 DecisionCardView(card: card, linkedRepository: appState.githubService.linkedRepository, isGitHubConnected: !appState.isGuest && appState.githubService.isConnected, showsActions: false, onAction: { handle($0, card: card) }, onShowDetails: { detailCard = card },
-                                                 onSetPriority: appState.isGuest || !card.isPending ? nil : { level in Task { await appState.webSocketService.setPriority(cardID: card.id, priority: level) } })
+                                                 onSetPriority: appState.connectionState != .connected || !card.isPending ? nil : { level in Task { await appState.webSocketService.setPriority(cardID: card.id, priority: level) } })
                                     .disabled(isWorking).padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 8)
                             }
                             if card.awaitsPost {
@@ -168,7 +169,7 @@ private struct CardHomeContent: View {
                     Button("Undo") { if lastDecision.githubIssueNumber != nil { confirmUndo = true } else { undo(lastDecision) } }.font(.footnote.weight(.semibold)).disabled(isWorking)
                 }.padding(.horizontal, 22).padding(.vertical, 8).background(Theme.Colors.background)
             }
-            if !appState.isGuest && appState.connectionState != .connected {
+            if appState.restoreStatus == nil && !appState.isGuest && appState.connectionState != .connected {
                 Text(connectionMessage).font(.caption).foregroundStyle(Theme.Colors.textSecondary).padding(.bottom, 8)
             }
         }
@@ -197,7 +198,7 @@ private struct CardHomeContent: View {
                 RequestDetailView(cardID: card.id, service: service)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Close") { detailCard = nil } }
-                        if let me = appState.currentUser?.id, card.canBeDeleted(by: me) {
+                        if let me = appState.currentUser?.id, card.canBeDeleted(by: me), !appState.isShowingSavedFeed {
                             ToolbarItem(placement: .primaryAction) {
                                 // The question is asked on the feed, once the sheet is down.
                                 Button { detailCard = nil; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { deleteCard = card } } label: { Image(systemName: "trash") }
@@ -277,18 +278,20 @@ private struct CardHomeContent: View {
     private var emptyState: some View {
         VStack(spacing: 16) {
             Spacer()
-            if !appState.isGuest && appState.connectionState != .connected {
+            if appState.restoreStatus == .joiningWorkspace {
+                ProgressView()
+            } else if appState.restoreStatus == nil && !appState.isGuest && appState.connectionState != .connected {
                 Image(systemName: "wifi.exclamationmark").font(.system(size: 42, weight: .light)).foregroundStyle(Theme.Colors.textSecondary)
                 Text(connectionMessage).font(.title3.weight(.semibold))
                 Button("Try again") {
                     isRecoveringSession = true
                     Task {
-                        await appState.restoreSessionIfNeeded()
+                        await appState.retrySessionRestore()
                         isRecoveringSession = false
                     }
                 }.disabled(isRecoveringSession)
                 Button("Profile", action: onProfile)
-            } else {
+            } else if appState.restoreStatus != .workspaceOffline {
                 Image(systemName: "checkmark.circle").font(.system(size: 42, weight: .light)).foregroundStyle(Theme.Colors.textSecondary)
                 Text("You're all caught up").font(.title3.weight(.semibold))
                 Text("New requests from your teammates will appear here.").font(.subheadline).foregroundStyle(Theme.Colors.textSecondary).multilineTextAlignment(.center)

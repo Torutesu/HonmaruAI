@@ -85,12 +85,12 @@ struct DecisionCardView: View {
             .contextMenu {
                 Button("View details", systemImage: "doc.text", action: onShowDetails)
                 if card.type != .notification {
-                    Button("Reply", systemImage: "arrowshape.turn.up.left") { onAction(.reply) }
-                    Button("Request revision", systemImage: "pencil") { onAction(.requestRevision) }
-                    Button("Delegate", systemImage: "person.badge.plus") { onAction(.delegate) }
+                    Button("Reply", systemImage: "arrowshape.turn.up.left") { onAction(.reply) }.disabled(appState.isShowingSavedFeed)
+                    Button("Request revision", systemImage: "pencil") { onAction(.requestRevision) }.disabled(appState.isShowingSavedFeed)
+                    Button("Delegate", systemImage: "person.badge.plus") { onAction(.delegate) }.disabled(appState.isShowingSavedFeed)
                 }
                 Divider()
-                Button("Delete card", systemImage: "trash", role: .destructive) { onAction(.delete) }
+                Button("Delete card", systemImage: "trash", role: .destructive) { onAction(.delete) }.disabled(appState.isShowingSavedFeed)
             }
             if showsActions, card.isPending, !card.awaitsPost { DecisionCardActions(card: card, onAction: onAction) }
         }
@@ -198,6 +198,7 @@ struct DecisionCardActions: View {
             decisionButton(primaryTitle, symbol: card.type == .revision ? "arrowshape.turn.up.left" : "checkmark", primary: true) { onAction(primaryAction) }
         }
         .disabled(!appState.isGuest && appState.connectionState != .connected)
+        .opacity(appState.isGuest || appState.connectionState == .connected ? 1 : 0.45)
     }
     private func decisionButton(_ title: String, symbol: String, primary: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
