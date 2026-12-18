@@ -162,6 +162,67 @@ const later = (f: FileRef): FileRef => ({ ...f, url: `/files/${f.id}?e=2&s=xyz` 
 describe('MessageFiles, read again', () => {
   onPage()
 
+  it('keeps a loaded photo through URL rotation and reuses its bytes when reopened', async () => {
+    const photo = file('f_aaaaaaaaaaaaaaaaaaaaaaaa', 'photo.png', 'image/png', { expiresAt: Date.now() + 600_000 })
+    const fetchPhoto = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('photo', { headers: { 'content-type': 'image/png' } }))
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly show: IntersectionObserverCallback) {}
+      observe() { this.show([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver) }
+      disconnect() {}
+    })
+    configureMediaUrls({ httpBase: BASE, orgId: 'team:photos', sessionToken: 'tok' })
+    const view = drawn([photo])
+    try {
+      await vi.waitFor(() => expect(view.box.all('img')[0].attrs.src).toBeTruthy())
+      const img = view.box.all('img')[0]
+      const source = img.attrs.src
+      const renewed = { ...later(photo), expiresAt: photo.expiresAt! + 600_000 }
+      view.show([renewed])
+      expect(view.box.all('img')[0]).toBe(img)
+      expect(img.attrs.src).toBe(source)
+      view.show([])
+      view.show([renewed])
+      await vi.waitFor(() => expect(view.box.all('img')[0].attrs.src).toBeTruthy())
+      expect(fetchPhoto).toHaveBeenCalledTimes(1)
+    } finally {
+      view.close()
+      fetchPhoto.mockRestore()
+      vi.stubGlobal('IntersectionObserver', undefined)
+      configureMediaUrls(null)
+    }
+  })
+
+  it('hides cached bytes when the signed address can no longer be renewed', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly show: IntersectionObserverCallback) {}
+      observe() { this.show([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver) }
+      disconnect() {}
+    })
+    const fetching = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) =>
+      String(input).endsWith('/media/urls')
+        ? new Response(JSON.stringify({ files: {} }))
+        : new Response('photo', { headers: { 'content-type': 'image/png' } }))
+    configureMediaUrls({ httpBase: BASE, orgId: 'team:photos', sessionToken: 'tok' })
+    const photo = file('f_bbbbbbbbbbbbbbbbbbbbbbbb', 'photo.png', 'image/png', { expiresAt: Date.now() + 120_000 })
+    const view = drawn([photo])
+    try {
+      await vi.waitFor(() => expect(view.box.all('img')[0].attrs.src).toBeTruthy())
+      await vi.advanceTimersByTimeAsync(61_000)
+      await vi.waitFor(() => expect(view.box.all('img')[0].attrs.src).toBeUndefined())
+      view.show([])
+      view.show([photo])
+      expect(view.box.all('img')[0].attrs.src).toBeUndefined()
+      expect(fetching).toHaveBeenCalledTimes(2)
+    } finally {
+      view.close()
+      fetching.mockRestore()
+      vi.stubGlobal('IntersectionObserver', undefined)
+      configureMediaUrls(null)
+      vi.useRealTimers()
+    }
+  })
+
   it('goes on playing a video from the address it started at', () => {
     const clip = file('f_v', 'clip.mp4', 'video/mp4')
     const { box, show, close } = drawn([clip])

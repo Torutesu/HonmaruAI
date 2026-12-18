@@ -278,6 +278,7 @@ final class ChatStore: ObservableObject {
         guard next != scope else { return }
         scope = next
         scopeGeneration = UUID()
+        ChatMediaURLs.shared.reset()
         loadDrafts()
         threadNavigation = UUID()
         threadTarget = nil

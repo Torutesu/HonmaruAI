@@ -371,7 +371,10 @@ export const ClassicList: React.FC<Props> = ({
   // from keyboard navigation and the accessibility tree (React 18 DOM ref).
   const interactionRoot = useCallback((node: HTMLDivElement | null) => { node?.toggleAttribute('inert', !active) }, [active])
   // Files' addresses are renewed for the workspace open now (mediaUrls).
-  useEffect(() => { configureMediaUrls(api) }, [api.httpBase, api.orgId, api.sessionToken])
+  useEffect(() => {
+    configureMediaUrls(api)
+    return () => configureMediaUrls(null)
+  }, [api.httpBase, api.orgId, api.sessionToken])
   useEffect(() => { configurePerfSamples({ httpBase: api.httpBase, sessionToken: api.sessionToken }); drainConnectionFailures() }, [api.httpBase, api.sessionToken])
   const threadPins = useThreadPins(api,harness)
   const t = useT()

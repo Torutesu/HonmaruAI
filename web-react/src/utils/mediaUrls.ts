@@ -19,16 +19,62 @@ import type { FileRef } from '../types/card'
 export const fileSrc = (base: string, url: string) => (/^https?:\/\//.test(url) ? url : `${base}${url}`)
 
 interface Fresh { url: string; expiresAt: number }
+export interface PhotoAddress { src?: string; expiresAt: number; cacheable: boolean; denied: boolean }
 const fresh = new Map<string, Fresh>()
 const listeners = new Set<() => void>()
 let api: { httpBase: string; orgId: string; sessionToken: string } | null = null
-let queued = new Set<string>()
+let scope = 0
+let queued = new Map<string, number>()
 let timer: ReturnType<typeof setTimeout> | null = null
 const asked = new Map<string, number>()
 /// Files whose renewal failed: how many times running, and when to ask again.
 const failed = new Map<string, { times: number; at: number }>()
-/// Files the server would not renew, and when it said so.
+/// Files the server would not renew, by the expiry of the refused address.
 const refused = new Map<string, number>()
+
+// Photo bytes are immutable by file id. Keep them in memory for this reader
+// only. The current signed address still decides whether they may be shown.
+const photos = new Map<string, Blob>()
+const loading = new Map<string, { src: string; request: Promise<Blob | null> }>()
+const PHOTO_CACHE_BYTES = 64 * 1024 * 1024
+let photoBytes = 0
+
+function forgetPhoto(id: string) {
+  photoBytes -= photos.get(id)?.size || 0
+  photos.delete(id)
+  loading.delete(id)
+}
+
+export function loadChatPhoto(id: string, src: string, expiresAt: number, reader: number): Promise<Blob | null> {
+  if (!api || scope !== reader || expiresAt <= Math.max(Date.now(), refused.get(id) || 0)) return Promise.resolve(null)
+  const saved = photos.get(id)
+  if (saved) {
+    photos.delete(id)
+    photos.set(id, saved)
+    return Promise.resolve(saved)
+  }
+  const pending = loading.get(id)
+  if (pending) return pending.src === src ? pending.request
+    : pending.request.then((photo) => photo || loadChatPhoto(id, src, expiresAt, reader))
+  const request = fetch(src, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' })
+    .then((res) => res.ok ? res.blob() : null)
+    .catch(() => null)
+    .then((photo) => {
+      if (loading.get(id)?.request !== request) return null
+      loading.delete(id)
+      if (photo && photo.size <= PHOTO_CACHE_BYTES) {
+        photos.set(id, photo)
+        photoBytes += photo.size
+        for (const oldest of photos.keys()) {
+          if (photoBytes <= PHOTO_CACHE_BYTES && photos.size <= 128) break
+          forgetPhoto(oldest)
+        }
+      }
+      return photo
+    })
+  loading.set(id, { src, request })
+  return request
+}
 
 /// Who asks for new addresses: the workspace open now.
 export function configureMediaUrls(next: { httpBase: string; orgId: string; sessionToken: string } | null) {
@@ -37,6 +83,9 @@ export function configureMediaUrls(next: { httpBase: string; orgId: string; sess
   if (timer) clearTimeout(timer)
   timer = null
   api = next
+  scope += 1
+  photos.clear(); loading.clear(); photoBytes = 0
+  if (api) for (const fn of listeners) fn()
 }
 
 /// How early to renew: a minute before it runs out.
@@ -46,8 +95,9 @@ const retryAfter = (times: number) => Math.min(10_000 * 2 ** (times - 1), 300_00
 
 async function flush() {
   timer = null
-  const ids = [...queued]
-  queued = new Set()
+  const batch = queued
+  const ids = [...batch.keys()]
+  queued = new Map()
   if (!api || !ids.length) return
   const current = api
   for (let start = 0; start < ids.length; start += 100) {
@@ -67,7 +117,9 @@ async function flush() {
         fresh.set(id, { url: f.url, expiresAt: Number(f.expiresAt) || 0 })
         failed.delete(id); refused.delete(id)
       }
-      else if (data || res?.status === 403 || res?.status === 404) { failed.delete(id); refused.set(id, Date.now()) }
+      else if (data || res?.status === 403 || res?.status === 404) {
+        failed.delete(id); refused.set(id, batch.get(id) || Date.now() + EARLY); forgetPhoto(id)
+      }
       else {
         const times = (failed.get(id)?.times || 0) + 1
         const retryAt = Math.max(Date.now() + retryAfter(times), (asked.get(id) || 0) + 10_001)
@@ -92,12 +144,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
 /// Ask for a new address for this file, with others asked for about now.
 /// Not more than once in ten seconds for the same file.
-export function renew(id: string) {
+export function renew(id: string, expiresAt = 0) {
   if (!/^f_[0-9a-f]{24}$/.test(id)) return
   const last = asked.get(id) || 0
   if (Date.now() - last < 10_000) return
   asked.set(id, Date.now())
-  queued.add(id)
+  queued.set(id, expiresAt)
   if (!timer) timer = setTimeout(() => { void flush() }, 50)
 }
 
@@ -108,14 +160,18 @@ export function addressOf(file: FileRef): Fresh {
   return got && got.expiresAt > own.expiresAt ? got : own
 }
 
+function addressDenied(file: FileRef) {
+  const no = refused.get(file.id)
+  return no !== undefined && addressOf(file).expiresAt <= no
+}
+
 /// When to ask for a new address for a file (ms), or null when not to: it
 /// has none that runs out, or the server would not renew the one it has.
 /// One whose renewal failed waits its turn to be tried again.
 export function renewalAt(file: FileRef): number | null {
   const { expiresAt } = addressOf(file)
   if (!expiresAt) return null
-  const no = refused.get(file.id)
-  if (no !== undefined && expiresAt <= no + EARLY) return null
+  if (addressDenied(file)) return null
   return Math.max(expiresAt - EARLY, failed.get(file.id)?.at || 0)
 }
 
@@ -135,16 +191,33 @@ export function useFileUrls(base: string, files: FileRef[] | undefined) {
   useEffect(() => {
     if (!Number.isFinite(soonest)) return
     const due = soonest - Date.now()
-    const go = () => { for (const f of list) { const at = renewalAt(f); if (at !== null && at <= Date.now()) renew(f.id) } }
+    const go = () => { for (const f of list) { const at = renewalAt(f); if (at !== null && at <= Date.now()) renew(f.id, addressOf(f).expiresAt) } }
     if (due <= 0) { go(); return }
     const t = setTimeout(go, Math.min(due, 2 ** 31 - 1))
     return () => clearTimeout(t)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [soonest, list.map((f) => f.id).join(',')])
+  // If renewal fails, stop displaying cached bytes when the old lease ends.
+  const expires = list.reduce((min, f) => {
+    const at = addressOf(f).expiresAt
+    return at > Date.now() && !addressDenied(f) ? Math.min(min, at) : min
+  }, Infinity)
+  useEffect(() => {
+    if (!Number.isFinite(expires)) return
+    const timer = setTimeout(redraw, Math.min(Math.max(0, expires - Date.now()), 2 ** 31 - 1))
+    return () => clearTimeout(timer)
+  }, [expires])
   return {
+    photoScope: scope,
+    photo: (f: FileRef): PhotoAddress => {
+      const current = addressOf(f)
+      const denied = addressDenied(f)
+      const allowed = !denied && (!current.expiresAt || current.expiresAt > Date.now())
+      return { denied, src: allowed ? fileSrc(base, current.url) : undefined, expiresAt: current.expiresAt, cacheable: Boolean(api?.httpBase === base && current.expiresAt) }
+    },
     src: (f: FileRef) => fileSrc(base, addressOf(f).url),
     /// It would not open: perhaps its address ran out while hidden.
-    stale: (f: FileRef) => renew(f.id),
+    stale: (f: FileRef) => renew(f.id, addressOf(f).expiresAt),
   }
 }
 
