@@ -2351,10 +2351,11 @@ export const ClassicList: React.FC<Props> = ({
     // A command, not a message: done here, with a note only you see.
     const cmd = !parentId ? /^\/(\w+)\s*([\s\S]*)$/.exec(body) : null
     if (cmd) {
-      const [, name, rest] = cmd
-      const done = await runCommand(channel, name.toLowerCase(), rest.trim())
-      if (done === 'send-decide') { body = rest.trim(); decide = true }
-      else if (done === 'send-later') return
+      const name = cmd[1].toLowerCase()
+      const rest = cmd[2].trim()
+      if (name === 'schedule') return sendAtTime(channel, { command: rest })
+      const done = await runCommand(channel, name, rest)
+      if (done === 'send-decide') { body = rest; decide = true }
       else { if (done) clearDraftOf(channel); return }
       if (!body) return
     }
@@ -2693,8 +2694,8 @@ export const ClassicList: React.FC<Props> = ({
   }
 
   /// "/name rest": returns 'send-decide' to send the rest as a decision,
-  /// 'send-later' when it scheduled, true when handled, false when not a command.
-  const runCommand = async (channel: string, name: string, rest: string): Promise<'send-decide' | 'send-later' | boolean> => {
+  /// true when handled, false when not a command.
+  const runCommand = async (channel: string, name: string, rest: string): Promise<'send-decide' | boolean> => {
     const post = (path: string, body: unknown) => fetch(`${api.httpBase}${path}`, { method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' }, body: JSON.stringify(body) })
     if (name === 'decide') return rest ? 'send-decide' : (note(channel, t('Write what needs deciding after /decide.')), true)
     if (name === 'remember') {
@@ -2711,12 +2712,6 @@ export const ClassicList: React.FC<Props> = ({
       note(channel, res?.ok ? t('Your AI will do this {when}.', { when: parsed.schedule || '' }) : ((await res?.json().catch(() => null))?.message || t('That did not save.')))
       return true
     }
-    if (name === 'schedule') {
-      const p = parseScheduleCommand(rest)
-      if (!p) { note(channel, t('Try /schedule 30m …, /schedule 2h …, /schedule tomorrow … or /schedule monday …')); return true }
-      await sendAtTime(channel, p.at, p.text)
-      return 'send-later'
-    }
     if (name === 'shortcuts') { window.dispatchEvent(new CustomEvent('honmaru:shortcuts')); return true }
     note(channel, t('/{name} is not a command. Try /decide, /remember, /routine, /schedule or /shortcuts.', { name }))
     return true
@@ -2725,10 +2720,15 @@ export const ClassicList: React.FC<Props> = ({
   const refusal = (data: { code?: string; rules?: string[]; files?: string[]; message?: string }) => (data.code === 'dlp-blocked'
     ? t("This can't be sent here: it looks like it contains {what}. Take it out and try again.", { what: (data.rules || []).map((r) => t(r)).join(', ') + (data.files?.length ? ` (${data.files.join(', ')})` : '') })
     : data.message || t('That did not send. Try again.'))
-  const sendAtTime = async (channel: string, at: string, text?: string) => {
-    const body = (text ?? draft).trim()
-    if (!body) return
+  const sendAtTime = async (channel: string, when: { at: string } | { command: string }) => {
     if (uploads.items.length) { setProblem(t('A scheduled message cannot carry files yet.')); return }
+    const parsed = 'command' in when ? parseScheduleCommand(when.command) : { at: when.at, text: draft.trim() }
+    if (!parsed) {
+      setProblem(t('Try /schedule 30m …, /schedule 2h …, /schedule tomorrow … or /schedule monday …'))
+      return
+    }
+    const { at, text: body } = parsed
+    if (!body) return
     // Said, not dropped: a scheduled message would go without its quote.
     if (replyingTo?.view === channel) { setProblem(t('A scheduled message cannot be a reply yet.')); return }
     const key = draftKey(channel)
@@ -5936,7 +5936,7 @@ export const ClassicList: React.FC<Props> = ({
                 {!harness && <button type="button" className="slk-send more" disabled={!draft.trim() || draft.trim().startsWith('/')} onClick={() => setScheduleOpen((o) => !o)} aria-label={t('Schedule message')} title={t('Schedule message')} aria-expanded={scheduleOpen}>
                   <Icon name="chevron-down" size={14} />
                 </button>}
-                {scheduleOpen && <SchedulePicker onPick={(at) => void sendAtTime(thread.view!, at)} onClose={() => setScheduleOpen(false)} />}
+                {scheduleOpen && <SchedulePicker onPick={(at) => void sendAtTime(thread.view!, { at })} onClose={() => setScheduleOpen(false)} />}
               </span>
             </div>
           </form>

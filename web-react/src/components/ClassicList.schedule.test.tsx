@@ -51,6 +51,11 @@ test('scheduling keeps an attached file with its draft and saves a text-only dra
     const root = tree!.root
     const input = () => root.findByType('textarea')
     const write = (value: string) => act(() => input().props.onChange({ target: { value }, nativeEvent: { inputType: 'insertText' } }))
+    const submitCommand = (command: string) => {
+      write(command)
+      return act(async () => root.findByProps({ className: 'slk-composer' }).props.onSubmit({ preventDefault() {} }))
+    }
+    const problem = () => root.findAllByProps({ className: 'cl-problem', role: 'alert' }).flatMap((alert) => alert.children)
     const openSchedule = () => act(() => root.findByProps({ className: 'slk-send more' }).props.onClick())
     const pickTime = () => {
       openSchedule()
@@ -66,6 +71,10 @@ test('scheduling keeps an attached file with its draft and saves a text-only dra
     await act(async () => root.findByProps({ 'data-attach': '1' }).props.onChange({
       target: { files: [new File(['report'], 'report.txt', { type: 'text/plain' })], value: '' },
     }))
+    const invalidCommand = '/schedule Friday Here is the report'
+    await submitCommand(invalidCommand)
+    checkDraft(invalidCommand)
+
     write('Here is the report')
     act(pickTime())
     checkDraft('Here is the report')
@@ -78,11 +87,17 @@ test('scheduling keeps an attached file with its draft and saves a text-only dra
     checkDraft('Here is the report')
 
     const command = '/schedule 30m Here is the report'
-    write(command)
-    await act(async () => root.findByProps({ className: 'slk-composer' }).props.onSubmit({ preventDefault() {} }))
+    await submitCommand(command)
     checkDraft(command)
 
     act(() => root.findByProps({ className: 'att-x' }).props.onClick())
+    for (const command of [invalidCommand, '/schedule 999999999999h Here is the report']) {
+      await submitCommand(command)
+      expect(input().props.value).toBe(command)
+      expect(problem()).toContain('Try /schedule 30m …, /schedule 2h …, /schedule tomorrow … or /schedule monday …')
+      expect(schedule).not.toHaveBeenCalled()
+    }
+
     write('Text only')
     const pick = pickTime()
     act(() => { pick(); pick() })

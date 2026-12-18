@@ -1056,7 +1056,8 @@ export function parseScheduleCommand(rest: string): { at: string; text: string }
   const m = /^(\d+)\s*(m|min|h|hr|hours?)\s+([\s\S]+)$/i.exec(rest.trim())
   if (m) {
     const n = Number(m[1]); const unit = m[2].toLowerCase().startsWith('h') ? 3600000 : 60000
-    return { at: new Date(Date.now() + n * unit).toISOString(), text: m[3].trim() }
+    const at = new Date(Date.now() + n * unit)
+    return Number.isFinite(at.getTime()) ? { at: at.toISOString(), text: m[3].trim() } : null
   }
   const w = /^(tomorrow|明日|monday|月曜)\s+([\s\S]+)$/i.exec(rest.trim())
   if (w) return { at: /^(monday|月曜)$/i.test(w[1]) ? nextMondayAt(9) : tomorrowAt(9), text: w[2].trim() }
