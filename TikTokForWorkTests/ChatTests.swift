@@ -758,6 +758,40 @@ final class ChatListRefreshTests: XCTestCase {
         await staleVisit?.value
         XCTAssertEqual(overviewReads, 3)
     }
+
+    func testInvalidationRefreshesARecentlyReadList() async {
+        let refresh = ChatListRefresh()
+        var reads = 0
+        let read: @MainActor () async -> Bool = { reads += 1; return true }
+        let beforeJoining = refresh.request(.threads, policy: .ifStale, read: read)
+        await beforeJoining?.value
+        XCTAssertNil(refresh.request(.threads, policy: .ifStale, read: read))
+
+        for list in refresh.requested { refresh.invalidate(list) }
+        let afterJoining = refresh.request(.threads, policy: .ifStale, read: read)
+        XCTAssertNotNil(afterJoining)
+        await afterJoining?.value
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testInvalidatedSnapshotCannotReplaceLocalLaterOrScheduledChanges() async {
+        let refresh = ChatListRefresh()
+        for list: ChatListRefresh.List in [.later, .scheduled] {
+            var reads = 0
+            let first = refresh.request(list, policy: .ifStale) {
+                reads += 1
+                if reads == 1 {
+                    refresh.invalidate(list)
+                    XCTAssertFalse(refresh.canApply(list))
+                } else {
+                    XCTAssertTrue(refresh.canApply(list))
+                }
+                return true
+            }
+            await first?.value
+            XCTAssertEqual(reads, 2)
+        }
+    }
 }
 
 /// What the chat store does when the server cannot be reached. With no

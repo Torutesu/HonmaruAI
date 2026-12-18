@@ -113,7 +113,7 @@ final class ChatListRefresh {
     }
 
     func request(_ list: List, policy: Policy, read: @escaping @MainActor () async -> Bool) -> Task<Void, Never>? {
-        if policy == .changed { invalidateInFlight(list) }
+        if policy == .changed { invalidate(list) }
         if let task = pending[list] { return task }
         if policy == .ifStale, let at = readAt[list], at.duration(to: now()) < .seconds(15) { return nil }
 
@@ -133,9 +133,17 @@ final class ChatListRefresh {
         return task
     }
 
+    func invalidate(_ list: List) {
+        readAt[list] = nil
+        invalidateInFlight(list)
+    }
+
     func invalidateInFlight(_ list: List) {
         if pending[list] != nil { invalidated.insert(list) }
     }
+
+    /// Local changes to a list must survive a response that predates them.
+    func canApply(_ list: List) -> Bool { !invalidated.contains(list) }
 
     func cancel() {
         for task in pending.values { task.cancel() }
@@ -247,7 +255,6 @@ final class ChatStore: ObservableObject {
     private let page = 150
     private var listRefresh = ChatListRefresh()
     private var connectionWatch: AnyCancellable?
-    private var connectedGeneration: UUID?
 
     init() {
         NotificationCenter.default.publisher(for: .chatMessageEvent)
@@ -331,10 +338,9 @@ final class ChatStore: ObservableObject {
             .filter { $0 == .connected }
             .sink { [weak self] _ in
                 guard let self else { return }
-                let joinedBefore = self.connectedGeneration == self.scopeGeneration
-                self.connectedGeneration = self.scopeGeneration
-                // The relay cannot deliver changes made while the phone was away.
-                if joinedBefore { self.refreshAfterChange(self.listRefresh.requested) }
+                // Reads started before joining can miss changes, including
+                // on the first connection after a workspace switch.
+                self.refreshAfterChange(self.listRefresh.requested)
             }
     }
 
@@ -466,10 +472,12 @@ final class ChatStore: ObservableObject {
     }
 
     private func refreshAfterChange(_ lists: Set<ChatListRefresh.List>) {
+        guard !lists.isEmpty else { return }
+        for list in lists { listRefresh.invalidate(list) }
         let generation = scopeGeneration
         Task {
             guard generation == scopeGeneration else { return }
-            await loadLists(lists, policy: .changed)
+            await loadLists(lists)
         }
     }
 
@@ -518,9 +526,13 @@ final class ChatStore: ObservableObject {
             case .inbox:
                 try await read({ try await ChatService.activity(orgId: orgId, base: base) }) { inbox = $0 }
             case .later:
-                try await read({ try await ChatService.later(orgId: orgId, base: base) }) { saved = $0 }
+                try await read({ try await ChatService.later(orgId: orgId, base: base) }) {
+                    if listRefresh.canApply(.later) { saved = $0 }
+                }
             case .scheduled:
-                try await read({ try await ChatService.scheduled(orgId: orgId, base: base) }) { scheduled = $0 }
+                try await read({ try await ChatService.scheduled(orgId: orgId, base: base) }) {
+                    if listRefresh.canApply(.scheduled) { scheduled = $0 }
+                }
             }
             if canApply() { loaded.insert(list.rawValue) }
             return true
@@ -1215,8 +1227,16 @@ final class ChatStore: ObservableObject {
                 if let drawn { heldSends[drawn] = nil; ChatSends.shared.states[drawn] = nil }
                 return true
             }
-            if let s = sent.scheduled { scheduled.append(s); scheduled.sort { $0.sendAt < $1.sendAt } }
-            if let m = sent.message { if let drawn { landed(drawn, as: m) } else { upsert(m) } } else if let drawn { takeBack(drawn) }
+            if let s = sent.scheduled {
+                listRefresh.invalidate(.scheduled)
+                scheduled.removeAll { $0.id == s.id }
+                scheduled.append(s)
+                scheduled.sort { $0.sendAt < $1.sendAt }
+            }
+            if let m = sent.message {
+                if m.parentId != nil { listRefresh.invalidate(.threads) }
+                if let drawn { landed(drawn, as: m) } else { upsert(m) }
+            } else if let drawn { takeBack(drawn) }
             if sent.deciding == true { thinking[view] = "reading" }
             Haptics.success()
             // Said something: an answer is now worth being told about, so
@@ -1481,18 +1501,25 @@ final class ChatStore: ObservableObject {
     func cancelScheduled(_ s: ChatScheduled) async -> ScheduledCancel {
         guard let orgId, let base else { return .failed }
         guard !cancelling.contains(s.id) else { return .busy }
+        let generation = scopeGeneration
         cancelling.insert(s.id)
-        defer { cancelling.remove(s.id) }
+        defer {
+            if generation == scopeGeneration { cancelling.remove(s.id) }
+        }
+        let result: ScheduledCancel
         do {
             try await ChatService.cancelScheduled(orgId: orgId, id: s.id, base: base)
-            scheduled.removeAll { $0.id == s.id }
-            return .cancelled
+            result = .cancelled
         } catch ChatService.Failure.server(404, _) {
-            scheduled.removeAll { $0.id == s.id }
-            return .alreadyGone
+            result = .alreadyGone
         } catch {
             return .failed
         }
+        if generation == scopeGeneration {
+            listRefresh.invalidate(.scheduled)
+            scheduled.removeAll { $0.id == s.id }
+        }
+        return result
     }
     func setPref(_ view: String, level: String) async {
         guard let orgId, let base else { return }
@@ -1707,9 +1734,13 @@ final class ChatStore: ObservableObject {
     /// Leave a private channel; nil when done, else what went wrong.
     func leaveChannel(_ view: String) async -> String? {
         guard let orgId, let base else { return String(localized: "That did not work. Try again.") }
+        let generation = scopeGeneration
         do {
             try await ChatService.leaveChannel(orgId: orgId, channel: view, base: base)
-            await loadLists([.overview, .channels, .sidebar, .threads, .inbox], policy: .changed)
+            guard generation == scopeGeneration else { return nil }
+            listRefresh.invalidate(.later)
+            saved.removeAll { $0.message.channel == view }
+            await loadLists([.overview, .channels, .sidebar, .threads, .inbox, .later], policy: .changed)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -1934,8 +1965,8 @@ final class ChatStore: ObservableObject {
             || inbox.contains(where: { $0.message.id == m.id }) {
             changed.insert(.inbox)
         }
-        // A reply is new in Threads as well as in Activity.
-        if !mine && m.parentId != nil { changed.insert(.threads) }
+        // Your own reply can add someone else's thread to Threads.
+        if m.parentId != nil { changed.insert(.threads) }
         if !changed.isEmpty { refreshAfterChange(changed) }
     }
 
