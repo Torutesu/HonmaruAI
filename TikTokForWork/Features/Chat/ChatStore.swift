@@ -204,6 +204,13 @@ final class ChatStore: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] note in self?.receiveMessage(note.object as? Data) }
             .store(in: &bag)
+        NotificationCenter.default.publisher(for: .chatInboxChanged)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] note in
+                guard let self, let org = note.userInfo?["orgId"] as? String, org == self.orgId else { return }
+                self.scheduleInboxRefresh(threads: true)
+            }
+            .store(in: &bag)
         NotificationCenter.default.publisher(for: .chatProgressEvent)
             .receive(on: RunLoop.main)
             .sink { [weak self] note in self?.receiveProgress(note.object as? Data) }
@@ -291,6 +298,10 @@ final class ChatStore: ObservableObject {
         messageRevision = 0
         threadReads.values.forEach { $0.cancel() }
         threadReads = [:]
+        inboxRefresh?.cancel()
+        inboxRefresh = nil
+        inboxRefreshNeeded = false
+        threadsRefreshNeeded = false
         reactionChanges = [:]
         members = []; businesses = []; groups = []; emoji = []; threads = []; userGroups = []
         sidebar = ChatSidebar(); activity = [:]; reads = [:]; prefs = [:]; mine = nil; agents = []
@@ -1787,9 +1798,34 @@ final class ChatStore: ObservableObject {
         if dataWarning?.view == original.channel, dataWarning?.replyTo?.id == original.id { dataWarning?.replyTo = ChatQuote(of: original) }
     }
 
+    private var inboxRefresh: Task<Void, Never>?
+    private var inboxRefreshNeeded = false
+    private var threadsRefreshNeeded = false
+
+    private func scheduleInboxRefresh(threads: Bool) {
+        inboxRefreshNeeded = true
+        threadsRefreshNeeded = threadsRefreshNeeded || threads
+        guard inboxRefresh == nil else { return }
+        let generation = scopeGeneration
+        inboxRefresh = Task { [weak self] in
+            while let self, self.scopeGeneration == generation, self.inboxRefreshNeeded {
+                try? await Task.sleep(for: .milliseconds(800))
+                guard !Task.isCancelled, self.scopeGeneration == generation else { return }
+                self.inboxRefreshNeeded = false
+                let refreshThreads = self.threadsRefreshNeeded
+                self.threadsRefreshNeeded = false
+                async let activity: Void = self.loadInbox()
+                if refreshThreads { await self.loadThreads() }
+                await activity
+            }
+            if self?.scopeGeneration == generation { self?.inboxRefresh = nil }
+        }
+    }
+
     private func receiveMessage(_ data: Data?) {
-        struct Envelope: Decodable { let message: ChatMessage }
-        guard let data, let m = try? JSONDecoder().decode(Envelope.self, from: data).message else { return }
+        struct Envelope: Decodable { let message: ChatMessage; let inboxScoped: Bool? }
+        guard let data, let event = try? JSONDecoder().decode(Envelope.self, from: data) else { return }
+        let m = event.message
         upsert(m)
         Task { await translate(m.channel, [m]) }
         if m.isAI { thinking[m.channel] = nil }
@@ -1800,12 +1836,15 @@ final class ChatStore: ObservableObject {
         }
         // Somebody started a group with you: it joins the list.
         if m.channel.hasPrefix("g:"), !groups.contains(where: { $0.view == m.channel }) { Task { await refresh() } }
-        if !m.mine && (m.parentId != nil || m.body.contains("@") || m.body.contains("＠")) {
-            Task { await loadInbox() }
+        if event.inboxScoped == true {
+            // A removed mention or keyword may no longer match on the server.
+            if let parent = m.parentId, m.isDeleted || m.editedAt != nil,
+               threads.contains(where: { $0.parent.id == parent }) || inbox.contains(where: { $0.message.id == m.id }) {
+                scheduleInboxRefresh(threads: true)
+            }
+        } else if !m.mine && (m.parentId != nil || m.body.contains("@") || m.body.contains("＠")) {
+            scheduleInboxRefresh(threads: m.parentId != nil)
         }
-        // A reply is new in Threads as well as in Activity: both are asked
-        // again, so reading it in either finds the other already holding it.
-        if !m.mine && m.parentId != nil { Task { await loadThreads() } }
     }
 
     private func receiveProgress(_ data: Data?) {

@@ -1156,6 +1156,7 @@ enum ChatService {
 /// listening — the chat store — without widening the card event enum.
 extension Notification.Name {
     static let chatMessageEvent = Notification.Name("honmaru.chat.message")
+    static let chatInboxChanged = Notification.Name("honmaru.chat.inbox-changed")
     static let chatProgressEvent = Notification.Name("honmaru.chat.progress")
     static let chatMembersChanged = Notification.Name("honmaru.chat.members")
     /// Read on another device: `userInfo` is the event's value.

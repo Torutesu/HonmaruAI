@@ -27,7 +27,7 @@ import { validateIncomingCard, MAX_CONTEXT_BYTES, PRIORITIES } from "./agui/vali
 import { applyAutoRule } from "./autorules.js";
 import { redirectIfAway } from "./people.js";
 import { listMembers } from "./team.js";
-import { isGuest, isPersonal, isPrivate, accessFor, mayReadCard } from "./access.js";
+import { isGuest, isPersonal, isPrivate, accessFor, mayReadCard, liveChannelReaders } from "./access.js";
 import { learnFromDecision } from "./memory.js";
 import { settleWorkflowApproval } from "./harness/workflows.js";
 import { settleAgentAccessRequest } from "./harness/agentAccessRequests.js";
@@ -216,7 +216,15 @@ export class OrgRelay {
       let events = [];
       let deliveries = [];
       try { ({ events = [], deliveries = [] } = await request.json()); } catch { return new Response("bad request", { status: 400 }); }
-      for (const ev of events) if (ev && typeof ev === "object") this.broadcast(orgId, ev);
+      for (const ev of events) {
+        if (!ev || typeof ev !== "object") continue;
+        if (ev.name === "channel_message" && ev.value?.inboxScoped) {
+          const channel = ev.value.message?.channel;
+          if (typeof channel === "string" && channel.startsWith("b:")) {
+            await this.sendScopedChannelEvent(orgId, channel, ev);
+          }
+        } else this.broadcast(orgId, ev);
+      }
       // Events for named people only — a direct conversation's message goes
       // to the two people in it, never the room.
       for (const d of Array.isArray(deliveries) ? deliveries : []) {
@@ -224,6 +232,10 @@ export class OrgRelay {
           // A room audience may have changed since the HTTP handler built it.
           // Recheck at the socket boundary before delivering room message data.
           const channel = d.event.name === 'channel_message' ? d.event.value?.message?.channel : null;
+          if (d.event.name === "channel_inbox_changed" || (d.event.name === "channel_message" && d.event.value?.inboxScoped)) {
+            if (typeof d.channel === "string") await this.sendScopedChannelEvent(orgId, d.channel, d.event, d.to);
+            continue;
+          }
           if (typeof channel === 'string' && channel.startsWith('b:')) {
             try {
               if (!await isOrgMemberLogin(this.db,orgId,d.to)) continue;
@@ -417,6 +429,27 @@ export class OrgRelay {
       // A guest only as one of the two on the card, as everywhere else.
       if (parties.has(att.userId) || (!att.guest && members.has(att.userId))) OrgRelay.deliver(ws, text);
     }
+  }
+
+  async sendScopedChannelEvent(orgId, channel, event, to = null) {
+    const logins = to === null ? new Set() : new Set([to]);
+    if (to === null) {
+      for (const ws of this.state.getWebSockets()) {
+        const att = ws.deserializeAttachment();
+        if (OrgRelay.listening(att, orgId)) logins.add(att.userId);
+      }
+    }
+    try {
+      // Check named recipients separately. For a shared event, read access
+      // in one snapshot and send to those sockets without yielding again.
+      const readers = new Set(await liveChannelReaders(this.db, orgId, channel, [...logins]));
+      if (!readers.size) return;
+      const text = JSON.stringify(event);
+      for (const ws of this.state.getWebSockets()) {
+        const att = ws.deserializeAttachment();
+        if (OrgRelay.listening(att, orgId) && readers.has(att.userId)) OrgRelay.deliver(ws, text);
+      }
+    } catch { /* an unreadable audience gets no event */ }
   }
 
   sendTo(orgId, userId, obj) {

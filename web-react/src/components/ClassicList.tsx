@@ -35,6 +35,7 @@ import { closedThreadView, type ThreadSnapshot } from '../utils/threadMessageCac
 import { channelMessageCache, mergeLatestMessages } from '../utils/channelMessageCache'
 import { reconcileMessage } from '../utils/messageState'
 import { ReadGuard } from '../utils/readGuard'
+import { mergeInboxRows, trackInboxRead, useReplyInboxUpdates } from '../utils/replyInboxUpdates'
 import { ReadWrites } from '../utils/readWrites'
 import { toggleReaction } from '../utils/reactions'
 import { useTranslationPreference } from '../utils/useTranslationPreference'
@@ -982,12 +983,13 @@ export const ClassicList: React.FC<Props> = ({
       .then((data) => { if (data) { readReferences(data.items || []); views.set('sent', data.items || []); setSentItems(data.items || []) } })
       .catch(() => { /* the list stays as it was */ })
   }, [api.httpBase, api.orgId, authHeaders, views])
+  const inboxReads = useMemo(() => new Set<Promise<unknown>>(), [views])
   const [threadItems, setThreadItems] = useState<ThreadItem[] | null>(() => views.get<ThreadItem[]>('threads') ?? null)
   useEffect(() => { if (threadItems) views.set('threads', threadItems, { read: false }) }, [threadItems, views])
   const loadThreads = useCallback(() => {
     const ticket = readGuard.ask('threads')
     const readReferences = referenceRead()
-    return fetch(`${api.httpBase}/channels/threads?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
+    return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/threads?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!data || !readGuard.fresh('threads', ticket)) return
@@ -995,8 +997,8 @@ export const ClassicList: React.FC<Props> = ({
         readReferences(list.flatMap(x => [x.parent, ...x.replies]))
         views.set('threads', list); setThreadItems(list)
       })
-      .catch(() => { /* the list stays as it was */ })
-  }, [api.httpBase, api.orgId, authHeaders, views])
+      .catch(() => { /* the list stays as it was */ }))
+  }, [api.httpBase, api.orgId, authHeaders, views, inboxReads])
   useEffect(() => { void loadThreads() }, [loadThreads])
   const threadsUnread = (threadItems || []).filter((x) => x.unread).length
   /// Threads read up to a point, wherever that was done: each one whose
@@ -1034,7 +1036,7 @@ export const ClassicList: React.FC<Props> = ({
   const loadActivity = useCallback(() => {
     const ticket = readGuard.ask('activity')
     const readReferences = referenceRead()
-    return fetch(`${api.httpBase}/channels/activity?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
+    return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/activity?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!data || !readGuard.fresh('activity', ticket)) return
@@ -1043,8 +1045,8 @@ export const ClassicList: React.FC<Props> = ({
         readReferences(list.map(x => x.message))
         views.set('activity', list); setActivityItems(list)
       })
-      .catch(() => { /* nothing new is the same as nothing loaded */ })
-  }, [api.httpBase, api.orgId, authHeaders, views])
+      .catch(() => { /* nothing new is the same as nothing loaded */ }))
+  }, [api.httpBase, api.orgId, authHeaders, views, inboxReads])
   useEffect(() => { void loadActivity(); const refresh=()=>{void loadActivity()}; window.addEventListener('honmaru:app-activity-changed',refresh);return()=>window.removeEventListener('honmaru:app-activity-changed',refresh) }, [loadActivity])
   const stillNew = (i: ActivityItem) => i.unread
   const activityKey = (i: ActivityItem) => i.key || `${i.type}-${i.message.id}-${i.emoji || ''}-${i.at || ''}`
@@ -3737,21 +3739,24 @@ export const ClassicList: React.FC<Props> = ({
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.view, messages[current?.view || '']?.length, tick])
-  // Somebody named you, answered in your thread, or replied to you: the
-  // inbox refreshes.
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const on = (e: Event) => {
-      const m = (e as CustomEvent<ChannelMessage>).detail
-      const toMe = Boolean(m?.replyTo?.authorRef && m.replyTo.authorRef === membersRef.current.find((x) => x.mine)?.ref)
-      if (m?.deleted) { void loadThreads(); return }
-      if (!m || m.mine || (!m.parentId && !toMe && !/[@＠]/.test(m.body || ''))) return
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(() => { void loadActivity(); if (m.parentId) void loadThreads() }, 800)
-    }
-    window.addEventListener('honmaru:channel-message', on)
-    return () => { window.removeEventListener('honmaru:channel-message', on); if (timer) clearTimeout(timer) }
-  }, [loadActivity, loadThreads])
+  useReplyInboxUpdates<{ thread: ThreadItem | null; items: ActivityItem[] }>({
+    api, fullReads: inboxReads, loadActivity, loadThreads,
+    myRef: () => membersRef.current.find(member => member.mine)?.ref ?? undefined,
+    knowsReply: message => Boolean(threadItems?.some(item => item.parent.id === message.parentId)
+      || activityItems?.some(item => item.message.id === message.id)),
+    prepareUpdate: parentId => {
+      const readReferences = referenceRead()
+      return ({ thread, items }) => {
+        const threadList = thread ? readGuard.threadList([thread]) : []
+        const activityList = readGuard.activity(items, activityKey)
+        readReferences([...threadList.flatMap(item => [item.parent, ...item.replies]), ...activityList.map(item => item.message)])
+        setThreadItems(previous => mergeInboxRows(previous, threadList, item => item.parent.id === parentId, item => item.lastReplyAt, 30))
+        setActivityItems(previous => mergeInboxRows(previous, activityList,
+          item => !item.app && (item.message.parentId || item.message.id) === parentId,
+          item => item.at || item.message.createdAt, 100))
+      }
+    },
+  })
   // Where a notification, a link or a search asked to go, kept until its
   // conversation is in the list. A click that arrives while the list is
   // still being read (a notification from another screen, a window just
