@@ -19,7 +19,9 @@ vi.mock('../utils/i18n', () => {
 })
 vi.mock('../utils/appPins', () => ({ useAppPins: () => ({ pins: [], toggle: vi.fn() }) }))
 vi.mock('../components/FloatingAppContext', () => ({ useFloatingApp: () => state.float }))
-vi.mock('../components/AppRecordDialog',()=>({AppRecordDialog:()=>null}))
+vi.mock('../components/Dialog',()=>({
+  Dialog:({title,children,footer}:React.PropsWithChildren<{title:string;footer?:React.ReactNode}>)=><div role="dialog" aria-label={title}>{children}{footer}</div>,
+}))
 let finish: (value: any) => void
 let tree: ReturnType<typeof create> | undefined
 test('an embedded source App exposes distinct Back and panel-close actions',async()=>{
@@ -419,6 +421,55 @@ test('calendar titles and search use relation labels with an ID fallback, and da
   act(()=>search().props.onChange({target:{value:''}}))
   await act(async()=>{tree!.root.findAllByProps({type:'date'})[0].props.onBlur({currentTarget:{value:'2028-03-01',validity:{valid:true}}});await new Promise(resolve=>setTimeout(resolve,0))})
   expect(state.api.updateRow).toHaveBeenCalledWith('tasks','known',{due:'2028-03-01'},known.updatedAt)
+})
+
+test('opening a calendar card while its date saves uses the saved date and version for the next edit', async () => {
+  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'})
+  let row={id:'row_1',values:{title:'Alpha',due:'2028-02-18'},updatedAt:'2028-02-18T00:00:00Z'}
+  const oldVersion=row.updatedAt
+  const savedVersion='2028-02-18T00:00:01Z'
+  const due='2028-02-25'
+  const view={id:'main',type:'calendar',name:'Calendar',dateColumn:'due'}
+  let finishDateSave!:()=>void
+  const dateSave=new Promise<void>(resolve=>{finishDateSave=resolve})
+  state.api={
+    app:vi.fn(async()=>({
+      app:{id:'tasks',name:'Tasks',description:'',icon:'grid',tableId:'tasks',version:1,createdBy:'owner',channels:[],definition:{views:[view]}},
+      table:{id:'tasks',name:'Tasks',columns:[{id:'title',name:'Title',type:'text'},{id:'due',name:'Due',type:'date'}]},
+      rows:[row],views:[{...view,days:[{date:row.values.due,rows:[row]}]}],canCustomize:true,
+    })),
+    personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'main',views:[],computed:[],layouts:{}}),
+    conversation:vi.fn().mockResolvedValue({messages:[],hasMore:false,annotations:[]}),
+    conversationNotifications:vi.fn().mockResolvedValue({items:[]}),
+    updateRow:vi.fn(async (_tableId:string,_rowId:string,values:Partial<typeof row.values>,expectedVersion:string)=>{
+      if(expectedVersion!==row.updatedAt)throw new Error('This row changed.')
+      if(values.due)await dateSave
+      row={...row,values:{...row.values,...values},updatedAt:values.due?savedVersion:'2028-02-18T00:00:02Z'}
+      return {row}
+    }),
+  }
+  await act(async()=>{tree=create(<AppView httpBase="https://api.example" orgId="team:one" sessionToken="one" onClose={()=>{}} api={state.api} appId="tasks" onBack={()=>{}} initialSection="data"/>)})
+  act(()=>tree!.root.findByProps({type:'month'}).props.onChange({target:{value:'2028-02'}}))
+  const dateInput=tree!.root.findByProps({type:'date'})
+  const input={value:due,validity:{valid:true},blur:()=>dateInput.props.onBlur({currentTarget:input})}
+  act(()=>dateInput.props.onFocus?.({currentTarget:input}))
+  const title=tree!.root.findByProps({'aria-label':'Alphaの詳細を開く'})
+  const preventDefault=vi.fn()
+  act(()=>title.props.onMouseDown?.({preventDefault}))
+  if(!preventDefault.mock.calls.length)act(input.blur)
+  act(()=>title.props.onClick())
+  expect(state.api.updateRow).toHaveBeenCalledExactlyOnceWith('tasks',row.id,{due},oldVersion)
+  expect(tree!.root.findAllByType(AppRecordDialog)).toHaveLength(0)
+
+  await act(async()=>{finishDateSave();await dateSave})
+  const dialog=tree!.root.findByType(AppRecordDialog)
+  expect(dialog.findByProps({type:'date'}).props.value).toBe(due)
+  const form=dialog.findByProps({id:'hx-record-form'})
+  act(()=>form.findByType('textarea').props.onChange({target:{value:'Renamed'}}))
+  await act(async()=>{form.props.onSubmit({preventDefault:vi.fn()})})
+  expect(state.api.updateRow).toHaveBeenLastCalledWith('tasks',row.id,{title:'Renamed'},savedVersion)
+  expect(row.values).toEqual({title:'Renamed',due})
+  expect(tree!.root.findAllByType(AppRecordDialog)).toHaveLength(0)
 })
 
 test('the metrics view does not offer a search that cannot filter its aggregates', async () => {
