@@ -261,6 +261,13 @@ final class ChatStore: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] note in self?.receiveMessage(note.object as? Data) }
             .store(in: &bag)
+        NotificationCenter.default.publisher(for: .chatInboxChanged)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] note in
+                guard let self, let org = note.userInfo?["orgId"] as? String, org == self.orgId else { return }
+                self.scheduleInboxRefresh(threads: true)
+            }
+            .store(in: &bag)
         NotificationCenter.default.publisher(for: .chatProgressEvent)
             .receive(on: RunLoop.main)
             .sink { [weak self] note in self?.receiveProgress(note.object as? Data) }
@@ -325,6 +332,7 @@ final class ChatStore: ObservableObject {
     func bind(_ appState: AppState) {
         guard self.appState !== appState else { return }
         self.appState = appState
+        ChatMediaURLs.shared.onSessionRejected = { [weak appState] in appState?.signOut() }
         ChatSends.shared.retry = { [weak self] id in Task { await self?.sendAgain(id) } }
         ChatSends.shared.discard = { [weak self] id in self?.throwAway(id) }
         // Told before the account or workspace changes, with the new one:
@@ -360,6 +368,7 @@ final class ChatStore: ObservableObject {
         scopeGeneration = UUID()
         listRefresh.cancel()
         listRefresh = ChatListRefresh()
+        ChatMediaURLs.shared.reset(sessionRejected: next.hasPrefix("|"))
         loadDrafts()
         threadNavigation = UUID()
         threadTarget = nil
@@ -371,6 +380,10 @@ final class ChatStore: ObservableObject {
         messageRevision = 0
         threadReads.values.forEach { $0.cancel() }
         threadReads = [:]
+        inboxRefresh?.cancel()
+        inboxRefresh = nil
+        inboxRefreshNeeded = false
+        threadsRefreshNeeded = false
         reactionChanges = [:]
         members = []; businesses = []; groups = []; emoji = []; threads = []; userGroups = []
         sidebar = ChatSidebar(); activity = [:]; reads = [:]; prefs = [:]; mine = nil; agents = []
@@ -1940,9 +1953,34 @@ final class ChatStore: ObservableObject {
         if dataWarning?.view == original.channel, dataWarning?.replyTo?.id == original.id { dataWarning?.replyTo = ChatQuote(of: original) }
     }
 
+    private var inboxRefresh: Task<Void, Never>?
+    private var inboxRefreshNeeded = false
+    private var threadsRefreshNeeded = false
+
+    private func scheduleInboxRefresh(threads: Bool) {
+        inboxRefreshNeeded = true
+        threadsRefreshNeeded = threadsRefreshNeeded || threads
+        guard inboxRefresh == nil else { return }
+        let generation = scopeGeneration
+        inboxRefresh = Task { [weak self] in
+            while let self, self.scopeGeneration == generation, self.inboxRefreshNeeded {
+                try? await Task.sleep(for: .milliseconds(800))
+                guard !Task.isCancelled, self.scopeGeneration == generation else { return }
+                self.inboxRefreshNeeded = false
+                let refreshThreads = self.threadsRefreshNeeded
+                self.threadsRefreshNeeded = false
+                async let activity: Void = self.loadLists([.inbox], policy: .changed)
+                if refreshThreads { await self.loadThreads(policy: .changed) }
+                await activity
+            }
+            if self?.scopeGeneration == generation { self?.inboxRefresh = nil }
+        }
+    }
+
     private func receiveMessage(_ data: Data?) {
-        struct Envelope: Decodable { let message: ChatMessage }
-        guard let data, let m = try? JSONDecoder().decode(Envelope.self, from: data).message else { return }
+        struct Envelope: Decodable { let message: ChatMessage; let inboxScoped: Bool? }
+        guard let data, let event = try? JSONDecoder().decode(Envelope.self, from: data) else { return }
+        let m = event.message
         upsert(m)
         let generation = scopeGeneration
         Task {
@@ -1958,15 +1996,24 @@ final class ChatStore: ObservableObject {
         var changed: Set<ChatListRefresh.List> = []
         // Somebody started a group with you: it joins the list.
         if m.channel.hasPrefix("g:"), !groups.contains(where: { $0.view == m.channel }) { changed.insert(.overview) }
-        let mine = m.mine || (myRef != nil && m.authorRef == myRef)
-        let repliedToMe = myRef != nil && m.replyTo?.authorRef == myRef
-        if (!mine && (m.parentId != nil || repliedToMe || m.body.contains("@") || m.body.contains("＠")))
-            || (mine && m.reactions?.isEmpty == false)
-            || inbox.contains(where: { $0.message.id == m.id }) {
-            changed.insert(.inbox)
+        if event.inboxScoped == true {
+            // The server tells each affected reader on its own. A removed
+            // mention or keyword may no longer match there.
+            if let parent = m.parentId, m.isDeleted || m.editedAt != nil,
+               threads.contains(where: { $0.parent.id == parent }) || inbox.contains(where: { $0.message.id == m.id }) {
+                scheduleInboxRefresh(threads: true)
+            }
+        } else {
+            let mine = m.mine || (myRef != nil && m.authorRef == myRef)
+            let repliedToMe = myRef != nil && m.replyTo?.authorRef == myRef
+            if (!mine && (m.parentId != nil || repliedToMe || m.body.contains("@") || m.body.contains("＠")))
+                || (mine && m.reactions?.isEmpty == false)
+                || inbox.contains(where: { $0.message.id == m.id }) {
+                changed.insert(.inbox)
+            }
+            // Your own reply can add someone else's thread to Threads.
+            if m.parentId != nil { changed.insert(.threads) }
         }
-        // Your own reply can add someone else's thread to Threads.
-        if m.parentId != nil { changed.insert(.threads) }
         if !changed.isEmpty { refreshAfterChange(changed) }
     }
 

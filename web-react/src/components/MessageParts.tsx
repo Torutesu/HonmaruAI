@@ -1056,7 +1056,8 @@ export function parseScheduleCommand(rest: string): { at: string; text: string }
   const m = /^(\d+)\s*(m|min|h|hr|hours?)\s+([\s\S]+)$/i.exec(rest.trim())
   if (m) {
     const n = Number(m[1]); const unit = m[2].toLowerCase().startsWith('h') ? 3600000 : 60000
-    return { at: new Date(Date.now() + n * unit).toISOString(), text: m[3].trim() }
+    const at = new Date(Date.now() + n * unit)
+    return Number.isFinite(at.getTime()) ? { at: at.toISOString(), text: m[3].trim() } : null
   }
   const w = /^(tomorrow|明日|monday|月曜)\s+([\s\S]+)$/i.exec(rest.trim())
   if (w) return { at: /^(monday|月曜)$/i.test(w[1]) ? nextMondayAt(9) : tomorrowAt(9), text: w[2].trim() }
@@ -1103,7 +1104,7 @@ export const SchedulePicker: React.FC<{ onPick: (at: string) => void; onClose: (
       {opt(t('Tomorrow at 9:00'), tomorrowAt(9))}
       {opt(t('Monday at 9:00'), nextMondayAt(9))}
       <div className="slk-menu-sep" />
-      <form className="slk-schedule-custom" onSubmit={(e) => { e.preventDefault(); if (custom) { onPick(new Date(custom).toISOString()); onClose() } }}>
+      <form className="slk-schedule-custom" onSubmit={(e) => { e.preventDefault(); e.stopPropagation(); if (custom) { onPick(new Date(custom).toISOString()); onClose() } }}>
         <input type="datetime-local" value={custom} onChange={(e) => setCustom(e.target.value)} aria-label={t('Custom time')} />
         <button type="submit" disabled={!custom}>{t('Schedule')}</button>
       </form>

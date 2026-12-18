@@ -558,23 +558,108 @@ final class ChatMediaURLs: ObservableObject {
     /// Renewals that failed in a row, by file.
     private var failures: [String: Int] = [:]
     /// Files the server would not renew, by the expiry they had then.
-    private var refused: [String: Double] = [:]
+    @Published private var refused: [String: Double] = [:]
     private var orgId: String?
+    private var generation = UUID()
+    @Published private var sessionRejected = false
+    var onSessionRejected: (() -> Void)?
+    private let photos = NSCache<NSString, UIImage>()
+    private var photoLoads: [String: (source: URL, task: Task<UIImage?, Never>)] = [:]
+
+    init() {
+        photos.totalCostLimit = 64 * 1024 * 1024
+        photos.countLimit = 128
+    }
+
+    func reset(sessionRejected: Bool = false) {
+        generation = UUID()
+        self.sessionRejected = sessionRejected
+        photoLoads.values.forEach { $0.task.cancel() }
+        photoLoads.removeAll()
+        photos.removeAllObjects()
+        asked = [:]; failures = [:]; refused = [:]; fresh = [:]; orgId = nil
+    }
+
+    func rejectSession() {
+        reset(sessionRejected: true)
+        onSessionRejected?()
+    }
+
+    func previewAddress(_ file: ChatFile, base: URL) -> URL? {
+        if file.isPicture, expiry(file) != nil { return photoSource(file, base: base) }
+        guard !file.isPicture || !isRefused(file) else { return nil }
+        return address(file, base: base)
+    }
+
+    /// Reuse bytes only while the reader holds an address that still opens.
+    func photoSource(_ file: ChatFile, base: URL) -> URL? {
+        guard !isRefused(file), let expiry = expiry(file), expiry > Date().timeIntervalSince1970 * 1000 else { return nil }
+        return address(file, base: base)
+    }
+
+    func photo(_ file: ChatFile, base: URL, fetch: @escaping (URL) async -> UIImage? = ChatMediaURLs.downloadPhoto) async -> UIImage? {
+        guard let source = photoSource(file, base: base) else { return nil }
+        let key = file.id as NSString
+        if let saved = photos.object(forKey: key) { return saved }
+        let started = generation
+        let loading: (source: URL, task: Task<UIImage?, Never>)
+        if let pending = photoLoads[file.id] {
+            loading = pending
+        } else {
+            let task = Task<UIImage?, Never> {
+                let image = await fetch(source)
+                guard !Task.isCancelled, generation == started else { return nil }
+                photoLoads[file.id] = nil
+                if let image, let pixels = image.cgImage {
+                    photos.setObject(image, forKey: key, cost: pixels.bytesPerRow * pixels.height)
+                }
+                return image
+            }
+            loading = (source, task)
+            photoLoads[file.id] = loading
+        }
+        let image = await loading.task.value
+        guard generation == started, !Task.isCancelled, let current = photoSource(file, base: base) else { return nil }
+        // A newer address may have arrived while an expired one was loading.
+        if image == nil, current != loading.source { return await photo(file, base: base, fetch: fetch) }
+        return image
+    }
+
+    nonisolated private static func downloadPhoto(_ url: URL) async -> UIImage? {
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        guard let (data, response) = try? await photoSession.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        return UIImage(data: data)
+    }
+
+    nonisolated private static let photoSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
+    private func refuse(_ file: ChatFile) {
+        photoLoads.removeValue(forKey: file.id)?.task.cancel()
+        photos.removeObject(forKey: file.id as NSString)
+        refused[file.id] = expiry(file) ?? 0
+    }
 
     /// The best address known for a file.
     func address(_ f: ChatFile, base: URL) -> URL? {
+        guard !sessionRejected else { return nil }
         if let got = fresh[f.id], got.expiresAt > (f.expiresAt ?? 0) { return URL(string: got.url, relativeTo: base)?.absoluteURL }
         return f.address(base: base)
     }
 
-    private func expiry(_ f: ChatFile) -> Double? {
+    func expiry(_ f: ChatFile) -> Double? {
         max(fresh[f.id]?.expiresAt ?? 0, f.expiresAt ?? 0).nonZero
     }
 
     /// Whether the server would not renew this file's address as it is now.
-    private func isRefused(_ f: ChatFile) -> Bool {
-        guard let no = refused[f.id], let at = expiry(f) else { return false }
-        return at <= no
+    func isRefused(_ f: ChatFile) -> Bool {
+        guard let no = refused[f.id] else { return false }
+        return (expiry(f) ?? 0) <= no
     }
 
     /// How long to wait after `count` renewals of a file failed in a row:
@@ -587,39 +672,65 @@ final class ChatMediaURLs: ObservableObject {
     /// opening; nil when there is none newer than the one it had (the server
     /// would not renew it, or could not be reached).
     func renewNow(_ f: ChatFile, base: URL) async -> URL? {
-        guard let org = SessionStore.orgId, org == orgId else { return nil }
+        guard !sessionRejected, let org = SessionStore.orgId, org == orgId,
+              let token = SessionStore.sessionToken else { return nil }
         let had = expiry(f) ?? 0
+        let started = generation
         asked[f.id] = Date()
-        guard let got = try? await ChatService.freshFileURLs(orgId: org, ids: [f.id], base: base), let one = got[f.id] else { return nil }
-        if one.expiresAt > (fresh[f.id]?.expiresAt ?? 0) { fresh[f.id] = one }
-        return one.expiresAt > had ? address(f, base: base) : nil
+        do {
+            let got = try await ChatService.freshFileURLs(orgId: org, ids: [f.id], base: base)
+            guard generation == started else { return nil }
+            guard let one = got[f.id] else {
+                if (expiry(f) ?? 0) <= had { refuse(f) }
+                return nil
+            }
+            if one.expiresAt > (fresh[f.id]?.expiresAt ?? 0) { fresh[f.id] = one }
+            return one.expiresAt > had ? address(f, base: base) : nil
+        } catch ChatService.Failure.notSignedIn {
+            if generation == started, SessionStore.sessionToken == token, SessionStore.orgId == org { rejectSession() }
+        } catch ChatService.Failure.server(let code, _) where code == 403 || code == 404 {
+            if generation == started, (expiry(f) ?? 0) <= had { refuse(f) }
+        } catch {}
+        return nil
     }
 
     /// Renews the ones due within a minute; returns how long until the next
     /// one is, or until a failed one is tried again, in seconds. Nil only
     /// when nothing on screen runs out, or the server would renew none of it.
     func renewDue(_ files: [ChatFile], base: URL) async -> TimeInterval? {
+        guard !sessionRejected, let org = SessionStore.orgId, let token = SessionStore.sessionToken else { return nil }
         let now = Date().timeIntervalSince1970 * 1000
-        let org = SessionStore.orgId
-        if org != orgId { fresh = [:]; failures = [:]; refused = [:]; orgId = org }
+        if let previous = orgId, previous != org { reset() }
+        orgId = org
+        let started = generation
         let due = files.filter { f in
             guard !isRefused(f), let at = expiry(f) else { return false }
             return at - 60_000 <= now && Date().timeIntervalSince(asked[f.id] ?? .distantPast) > 10
         }
         var retry: TimeInterval?
-        if let org, !due.isEmpty {
+        if !due.isEmpty {
+            let previous = Dictionary(due.map { ($0.id, expiry($0) ?? 0) }, uniquingKeysWith: max)
             for f in due { asked[f.id] = Date() }
             do {
                 let got = try await ChatService.freshFileURLs(orgId: org, ids: due.map(\.id), base: base)
-                for (id, f) in got { fresh[id] = f }
+                guard generation == started else { return nil }
+                for (id, f) in got where f.expiresAt > (fresh[id]?.expiresAt ?? 0) { fresh[id] = f }
                 for f in due {
                     failures[f.id] = nil
-                    if got[f.id] == nil { refused[f.id] = expiry(f) ?? 0 }
+                    if got[f.id] == nil, (expiry(f) ?? 0) <= (previous[f.id] ?? 0) { refuse(f) }
                 }
+            } catch ChatService.Failure.notSignedIn {
+                if generation == started, SessionStore.sessionToken == token, SessionStore.orgId == org { rejectSession() }
+                return nil
             } catch ChatService.Failure.server(let code, _) where code == 403 || code == 404 {
                 // Not this reader's workspace any more: nothing here is renewed.
-                for f in due { failures[f.id] = nil; refused[f.id] = expiry(f) ?? 0 }
+                guard generation == started else { return nil }
+                for f in due {
+                    failures[f.id] = nil
+                    if (expiry(f) ?? 0) <= (previous[f.id] ?? 0) { refuse(f) }
+                }
             } catch {
+                guard generation == started else { return nil }
                 for f in due { failures[f.id, default: 0] += 1 }
                 retry = Self.retryDelay(afterFailures: due.compactMap { failures[$0.id] }.max() ?? 1)
             }
@@ -638,6 +749,41 @@ private extension Double {
     var nonZero: Double? { self > 0 ? self : nil }
 }
 
+/// Renewal changes the lease, while the same photo stays drawn.
+private struct ChatPhoto: View {
+    let file: ChatFile
+    let base: URL
+    @ObservedObject var media: ChatMediaURLs
+    @State private var image: UIImage?
+    @State private var expired: Double?
+
+    var body: some View {
+        let expiry = media.expiry(file)
+        let source = media.photoSource(file, base: base)
+        Group {
+            if let image, source != nil, expired != expiry {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                Rectangle().fill(Theme.Colors.surfaceRaised)
+                    .aspectRatio(CGFloat(file.width ?? 4) / CGFloat(max(file.height ?? 3, 1)), contentMode: .fit)
+            }
+        }
+        .task(id: source) {
+            if media.isRefused(file) { image = nil }
+            guard source != nil, image == nil else { return }
+            let loaded = await media.photo(file, base: base)
+            guard !Task.isCancelled else { return }
+            image = loaded
+        }
+        .task(id: expiry) {
+            guard let expiry else { return }
+            let remaining = expiry / 1000 - Date().timeIntervalSince1970
+            if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
+            if !Task.isCancelled { expired = expiry }
+        }
+    }
+}
+
 /// The files on a message: pictures at their own shape, the rest as a row
 /// with its name and size. Preview stays inside the app.
 struct ChatAttachments: View {
@@ -645,17 +791,32 @@ struct ChatAttachments: View {
     @State private var preview: ChatFile?
     @Environment(\.chatAssets) private var assets
     @ObservedObject private var media = ChatMediaURLs.shared
+
+    private func previewAddress(_ file: ChatFile) -> URL? {
+        guard let base = assets.base, let current = files.first(where: { $0.id == file.id }) else { return nil }
+        return media.previewAddress(current, base: base)
+    }
+
     var body: some View {
+        let previewURL = preview.flatMap(previewAddress)
         VStack(alignment: .leading, spacing: 6) {
             ForEach(files) { f in
-                if let url = assets.base.flatMap({ media.address(f, base: $0) }) {
-                    Button { preview = f } label: {
+                if let base = assets.base, let url = media.address(f, base: base) {
+                    Button {
+                        if previewAddress(f) != nil { preview = f }
+                    } label: {
                         if f.isPicture {
-                            AsyncImage(url: url) { image in
-                                image.resizable().scaledToFit()
-                            } placeholder: {
-                                Rectangle().fill(Theme.Colors.surfaceRaised)
-                                    .aspectRatio(CGFloat(f.width ?? 4) / CGFloat(max(f.height ?? 3, 1)), contentMode: .fit)
+                            Group {
+                                if media.expiry(f) != nil {
+                                    ChatPhoto(file: f, base: base, media: media)
+                                } else {
+                                    AsyncImage(url: url) { image in
+                                        image.resizable().scaledToFit()
+                                    } placeholder: {
+                                        Rectangle().fill(Theme.Colors.surfaceRaised)
+                                            .aspectRatio(CGFloat(f.width ?? 4) / CGFloat(max(f.height ?? 3, 1)), contentMode: .fit)
+                                    }
+                                }
                             }
                             .frame(maxWidth: 260, maxHeight: 260, alignment: .leading)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -676,6 +837,7 @@ struct ChatAttachments: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .disabled(f.isPicture && media.previewAddress(f, base: base) == nil)
                     .accessibilityLabel(Text(verbatim: f.name))
                 }
             }
@@ -688,8 +850,18 @@ struct ChatAttachments: View {
                 try? await Task.sleep(for: .seconds(max(wait, 5)))
             }
         }
+        .onChange(of: previewURL) { _, next in
+            if next == nil { preview = nil }
+        }
+        .task(id: previewURL) {
+            guard previewURL != nil, let file = preview, file.isPicture,
+                  let current = files.first(where: { $0.id == file.id }), let expiry = media.expiry(current) else { return }
+            let remaining = expiry / 1000 - Date().timeIntervalSince1970
+            if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
+            if !Task.isCancelled, let selected = preview, previewAddress(selected) == nil { preview = nil }
+        }
         .sheet(item: $preview) { file in
-            if let url = assets.base.flatMap({ media.address(file, base: $0) }) {
+            if let url = previewAddress(file) {
                 ChatFilePreview(file: file, url: url) {
                     guard let base = assets.base else { return nil }
                     return await media.renewNow(file, base: base)

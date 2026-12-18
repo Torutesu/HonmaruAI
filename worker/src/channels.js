@@ -12,8 +12,9 @@ import { resolveMentions, MENTION_BEFORE, mentionTokens, isRoomMention } from ".
 const NOBODY = new Set();
 import { filesFor, toFile, claimFiles } from "./files.js";
 import { accessFor, mayRead, membersOf, isGroupKey, hasGuests, publicAudience } from "./access.js";
-import { parseKeywords, keywordHit } from "./quiet.js";
+import { parseKeywords, keywordHit, keywordsIn } from "./quiet.js";
 import { messageLanguage } from "./translate.js";
+import { custom as customEvent } from "./agui/events.js";
 import { mirrorIds } from "./store/mirror.js";
 import { mayAccessAgent } from "./harness/agents.js";
 import { clientAgentAvatarUrl } from "./agentAvatarAccess.js";
@@ -1054,10 +1055,51 @@ export const VISIBLE = `(
   OR m.channel LIKE 'dm:' || ?2 || '|%' OR m.channel LIKE 'dm:%|' || ?2
   OR (m.channel LIKE 'g:%' AND EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id = ?1 AND c.channel = m.channel AND c.login = ?2)))`;
 
+// Select one root and its replies through the message and parent indexes.
+const inboxThreadScope = (slot) => `AND m.id IN (
+  SELECT id FROM channel_messages WHERE org_id = ?1 AND parent_id = ?${slot}
+  UNION ALL SELECT ?${slot})`;
+
+export async function replyInboxDeliveries(db, orgId, row, members, logins) {
+  const parentId = row.parent_id;
+  const readers = members.filter(member => !String(member.login).startsWith("agent:") && (!logins || logins.includes(member.login)));
+  const roomLogins = row.channel.startsWith("b:") ? new Set(readers.map(member => member.login)) : undefined;
+  const since = (days) => new Date(Date.now() - days * 86400000).toISOString();
+  const [history, left, keywords, original] = await Promise.all([
+    db.prepare(`SELECT m.id, m.author_login, m.created_at, m.body, m.deleted_at FROM channel_messages m
+      WHERE m.org_id = ?1 AND m.channel = ?2 AND (m.created_at >= ?3 OR m.id = ?4) ${inboxThreadScope(4)}
+        AND (m.deleted_at IS NULL OR (m.id = ?4 AND m.keep_replies = 1))`)
+      .bind(orgId, row.channel, since(90), parentId).all(),
+    db.prepare("SELECT login FROM channel_thread_leaves WHERE org_id=?1 AND message_id=?2").bind(orgId, parentId).all(),
+    keywordsIn(db, orgId),
+    row.reply_to_id && db.prepare("SELECT author_login FROM channel_messages WHERE org_id=?1 AND channel=?2 AND id=?3 AND deleted_at IS NULL")
+      .bind(orgId, row.channel, row.reply_to_id).first(),
+  ]);
+  const entries = history.results || [];
+  if (!entries.some(entry => entry.id === parentId)) return [];
+  const affected = new Set([row.author_login, original?.author_login]);
+  const recent = since(30);
+  for (const entry of entries) {
+    affected.add(entry.author_login);
+    if ((entry.created_at >= recent || entry.id === parentId) && !entry.deleted_at) {
+      for (const member of resolveMentions(entry.body, members, { online: NOBODY, roomLogins })) affected.add(member.login);
+    }
+  }
+  for (const { login, keywords: words } of keywords) if (keywordHit(row.body, words)) affected.add(login);
+  for (const entry of left.results || []) affected.delete(entry.login);
+  return readers.filter(member => affected.has(member.login)).map(({ login }) => ({
+    to: login,
+    channel: row.channel,
+    event: customEvent("channel_inbox_changed", {
+      orgId, channel: viewOf(row.channel, login, members), parentId,
+    }),
+  }));
+}
+
 /// The Activity inbox: messages that name you, replies in threads you
 /// started or answered in or inline to what you wrote, and your keywords
 /// said anywhere you can read — the last 30 days, newest first.
-export async function activityFeed(db, orgId, login, members, { days = 30, limit = 60 } = {}) {
+export async function activityFeed(db, orgId, login, members, { days = 30, limit = 60, parentId = null } = {}) {
   const since = new Date(Date.now() - days * 86400000).toISOString();
   const [recent, mine, read, kw, left] = await Promise.all([
     db.prepare(
@@ -1066,12 +1108,14 @@ export async function activityFeed(db, orgId, login, members, { days = 30, limit
          FROM channel_messages m LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND ${VISIBLE} AND m.deleted_at IS NULL AND m.created_at >= ?3
           AND (m.author_login IS NULL OR m.author_login != ?2)
+          ${parentId ? inboxThreadScope(4) : ""}
         ORDER BY m.created_at DESC LIMIT 500`
-    ).bind(orgId, login, since).all(),
+    ).bind(orgId, login, since, ...(parentId ? [parentId] : [])).all(),
     db.prepare(
-      `SELECT DISTINCT COALESCE(parent_id, id) AS thread FROM channel_messages
-        WHERE org_id = ?1 AND author_login = ?2 AND deleted_at IS NULL AND created_at >= ?3`
-    ).bind(orgId, login, new Date(Date.now() - 90 * 86400000).toISOString()).all(),
+      `SELECT DISTINCT COALESCE(m.parent_id, m.id) AS thread FROM channel_messages m
+        WHERE m.org_id = ?1 AND m.author_login = ?2 AND m.deleted_at IS NULL AND m.created_at >= ?3
+          ${parentId ? inboxThreadScope(4) : ""}`
+    ).bind(orgId, login, new Date(Date.now() - 90 * 86400000).toISOString(), ...(parentId ? [parentId] : [])).all(),
     db.prepare("SELECT last_read_at FROM channel_reads WHERE org_id = ?1 AND login = ?2 AND channel = 'activity'").bind(orgId, login).first(),
     db.prepare("SELECT notify_keywords FROM users WHERE login = ?1").bind(login).first().catch(() => null),
     db.prepare("SELECT message_id FROM channel_thread_leaves WHERE org_id = ?1 AND login = ?2").bind(orgId, login).all(),
@@ -1147,9 +1191,9 @@ export async function activityFeed(db, orgId, login, members, { days = 30, limit
        LEFT JOIN users ru ON ru.login = r.login
        LEFT JOIN users au ON au.login = m.author_login
       WHERE r.org_id = ?1 AND m.author_login = ?2 AND r.login != ?2
-        AND m.deleted_at IS NULL AND r.created_at >= ?3
+        AND m.deleted_at IS NULL AND r.created_at >= ?3 ${parentId ? inboxThreadScope(5) : ""}
       ORDER BY r.created_at DESC LIMIT ?4`
-  ).bind(orgId, login, since, limit).all().catch(() => ({ results: [] }));
+  ).bind(orgId, login, since, limit, ...(parentId ? [parentId] : [])).all().catch(() => ({ results: [] }));
   for (const r of reacted || []) {
     const view = viewOf(r.channel, login, members, access);
     if (!view) continue;
@@ -1222,18 +1266,20 @@ export async function roomThreads(db, orgId, key, login, view, members, { limit 
 /// its first message, the last two replies, how many there are, and
 /// whether one came after they last read it (`t:<parent id>` in
 /// channel_reads, or their own last word in it).
-export async function threadsFor(db, orgId, login, members, { days = 30, limit = 30 } = {}) {
+export async function threadsFor(db, orgId, login, members, { days = 30, limit = 30, parentId = null } = {}) {
   const since = new Date(Date.now() - days * 86400000).toISOString();
   const [recent, mine] = await Promise.all([
     db.prepare(
       `SELECT m.*, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name FROM channel_messages m LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND ${VISIBLE} AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL AND m.created_at >= ?3
+          ${parentId ? "AND m.parent_id = ?4" : ""}
         ORDER BY m.created_at DESC LIMIT 1000`
-    ).bind(orgId, login, since).all(),
+    ).bind(orgId, login, since, ...(parentId ? [parentId] : [])).all(),
     db.prepare(
-      `SELECT DISTINCT COALESCE(parent_id, id) AS thread FROM channel_messages
-        WHERE org_id = ?1 AND author_login = ?2 AND deleted_at IS NULL AND created_at >= ?3`
-    ).bind(orgId, login, new Date(Date.now() - 90 * 86400000).toISOString()).all(),
+      `SELECT DISTINCT COALESCE(m.parent_id, m.id) AS thread FROM channel_messages m
+        WHERE m.org_id = ?1 AND m.author_login = ?2 AND m.deleted_at IS NULL AND m.created_at >= ?3
+          ${parentId ? inboxThreadScope(4) : ""}`
+    ).bind(orgId, login, new Date(Date.now() - 90 * 86400000).toISOString(), ...(parentId ? [parentId] : [])).all(),
   ]);
   const inThread = new Set((mine.results || []).map((r) => r.thread));
   const { results: leftRows = [] } = await db.prepare("SELECT message_id FROM channel_thread_leaves WHERE org_id=?1 AND login=?2")

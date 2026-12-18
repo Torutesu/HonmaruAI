@@ -107,7 +107,9 @@ test("a picture sent is shown from the media origin, by an address good for ten 
 test("an address altered, from another key, or out of its window opens nothing", async () => {
   const up = await (await upload(mika, "b:cafe")).json();
   const good = new URL(up.file.url);
-  const now = Date.now();
+  // Times from the start of the window it was signed in, so a window
+  // boundary between the upload and this line cannot shift them.
+  const now = Number(good.searchParams.get("w")) * WINDOW_SECONDS * 1000;
   const swapped = new URL(good); swapped.searchParams.set("t", "text/html");
   expect((await fetchMedia(swapped.toString())).status).toBe(404);
   const renamed = new URL(good); renamed.searchParams.set("n", "evil.html");
@@ -123,6 +125,23 @@ test("an address altered, from another key, or out of its window opens nothing",
   const old = await signFileUrl({ ...ON, MEDIA_SIGNING_KID: "k0" }, { orgId: ORG, id: up.file.id, type: "image/png", name: "photo.png" });
   expect(old.url).toContain("/f/k0/");
   expect(await verifyFileUrl(ON, new URL(old.url))).toMatchObject({ orgId: ORG, id: up.file.id });
+});
+
+test("a photo address stays the same within its window and expires on schedule", async () => {
+  const { file } = await (await upload(mika, "b:cafe")).json();
+  const photo = { orgId: ORG, id: file.id, type: file.type, name: file.name };
+  const windowMs = WINDOW_SECONDS * 1000;
+  const start = Math.floor(Date.now() / windowMs) * windowMs;
+  const first = await signFileUrl(ON, photo, start);
+  expect(await signFileUrl(ON, photo, start + windowMs - 1)).toEqual(first);
+  const next = await signFileUrl(ON, photo, start + windowMs);
+  expect(next.url).not.toBe(first.url);
+
+  const before = await fetchMedia(first.url, {}, first.expiresAt - 1000);
+  expect(before.status).toBe(200);
+  expect(before.headers.get("cache-control")).toBe("private, max-age=1");
+  expect((await fetchMedia(first.url, {}, first.expiresAt)).status).toBe(404);
+  expect((await fetchMedia(next.url, {}, first.expiresAt)).status).toBe(200);
 });
 
 test("anything not shown is a download from the media origin too", async () => {

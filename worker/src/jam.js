@@ -1,6 +1,6 @@
 import { listMembers } from "./team.js";
-import { resolveChannel, viewOf, postMessage, present, MAX_MESSAGE_CHARS } from "./channels.js";
-import { audienceOf as closedAudience, accessFor } from "./access.js";
+import { resolveChannel, viewOf, postMessage, present, replyInboxDeliveries, MAX_MESSAGE_CHARS } from "./channels.js";
+import { audienceOf as closedAudience, accessFor, liveChannelReaders } from "./access.js";
 import { custom as customEvent } from "./agui/events.js";
 import { getUserByGithubId } from "./db.js";
 import { serverText } from "./serverCopy.js";
@@ -220,19 +220,30 @@ async function sayInChannel(relay, orgId, key, members, body, parentId = null, p
   const out = await postMessage(relay.db, { orgId, key, authorLogin: null, body, kind: "ai", parentId });
   if (!out.row || !permitted()) return null;
   const logins = await audienceOf(relay, orgId, key);
+  const payload = (message) => customEvent("channel_message", { message, ...(parentId ? { inboxScoped: true } : {}) });
+  const sendScoped = async (event, candidates) => {
+    const readers = await liveChannelReaders(relay.db, orgId, key, candidates);
+    if (permitted()) for (const login of readers) relay.sendTo(orgId, login, event);
+  };
   if (!permitted()) return null;
   if (!logins) {
     const [message] = await present(relay.db, orgId, [out.row], null, key, members);
     if (!permitted()) return null;
-    relay.broadcast(orgId, customEvent("channel_message", { message }));
-    return out.row;
+    if (parentId) await sendScoped(payload(message), members.map(member => member.login));
+    else relay.broadcast(orgId, payload(message));
+  } else {
+    for (const login of logins) {
+      const view = viewOf(key, login, members);
+      if (!view) continue;
+      const [message] = await present(relay.db, orgId, [out.row], login, view, members);
+      if (!permitted()) return null;
+      if (parentId) await sendScoped(payload(message), [login]);
+      else relay.sendTo(orgId, login, payload(message));
+    }
   }
-  for (const login of logins) {
-    const view = viewOf(key, login, members);
-    if (!view) continue;
-    const [message] = await present(relay.db, orgId, [out.row], login, view, members);
-    if (!permitted()) return null;
-    relay.sendTo(orgId, login, customEvent("channel_message", { message }));
+  if (parentId) {
+    const deliveries = await replyInboxDeliveries(relay.db, orgId, out.row, members, logins);
+    for (const { to, event } of deliveries) await sendScoped(event, [to]);
   }
   return out.row;
 }

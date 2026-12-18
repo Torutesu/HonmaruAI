@@ -9,7 +9,7 @@ import './Attachments.css'
 import { composing } from '../utils/keys'
 import {documentKind} from '../utils/documentPreview'
 const DocumentPreview=lazy(()=>import('./DocumentPreview'))
-import { addressOf, fileSrc, useFileUrls } from '../utils/mediaUrls'
+import { addressOf, fileSrc, loadChatPhoto, useFileUrls, type PhotoAddress } from '../utils/mediaUrls'
 import { watchAttachmentVideo, toggleVideoFullscreen } from '../utils/attachmentVideo'
 
 // Files and pictures: going up from the composer, and shown in a message.
@@ -300,6 +300,62 @@ export const PendingUploads: React.FC<{ items: Upload[]; onRemove: (key: string)
   )
 }
 
+/// Fetch only near the viewport. A mounted picture keeps its bytes when
+/// the same file gets a new address, as long as the reader may still see it.
+const ChatPicture: React.FC<{
+  file: FileRef; src?: string; expiresAt?: number; scope: number; cacheable: boolean; lazy?: boolean
+  onStale: () => void; onClick?: React.MouseEventHandler<HTMLImageElement>
+}> = ({ file, src, expiresAt = 0, scope, cacheable, lazy, onStale, onClick }) => {
+  const img = useRef<HTMLImageElement>(null)
+  const [visible, setVisible] = useState(!lazy)
+  const inView = useRef(!lazy)
+  const [photo, setPhoto] = useState<Blob | null>(null)
+  const [local, setLocal] = useState<string>()
+  const [failed, setFailed] = useState<string>()
+  const [loaded, setLoaded] = useState<string>()
+  const useCache = cacheable && typeof IntersectionObserver !== 'undefined'
+  useEffect(() => {
+    if (!useCache || !lazy || !img.current) return
+    const observer = new IntersectionObserver((entries) => {
+      const nearby = entries[entries.length - 1]?.isIntersecting
+      if (nearby === undefined) return
+      inView.current = nearby
+      setVisible(nearby)
+      if (!nearby) {
+        // Offscreen rows can stay mounted. Only the bounded cache keeps their bytes.
+        setPhoto(null)
+        setLocal(undefined)
+        setLoaded(undefined)
+      }
+    }, { rootMargin: '300px' })
+    observer.observe(img.current)
+    return () => observer.disconnect()
+  }, [useCache, lazy])
+  useEffect(() => {
+    if (!useCache || !visible || !src || photo) return
+    let active = true
+    void loadChatPhoto(file.id, src, expiresAt, scope).then((bytes) => {
+      if (!active || !inView.current) return
+      if (bytes) setPhoto(bytes)
+      else setFailed(src)
+    })
+    return () => { active = false }
+  }, [useCache, visible, src, expiresAt, photo, file.id, scope])
+  useEffect(() => {
+    if (!photo) return
+    const url = URL.createObjectURL(photo)
+    setLocal(url)
+    return () => URL.revokeObjectURL(url)
+  }, [photo])
+  const source = src && (!useCache || visible)
+    ? (photo && local) || loaded || (!useCache || failed === src ? src : undefined)
+    : undefined
+  return <img ref={img} src={source} alt={file.name} loading={lazy ? 'lazy' : undefined}
+    referrerPolicy="no-referrer" onClick={onClick}
+    onLoad={() => { if (source && source !== local) setLoaded(source) }}
+    onError={() => { setLoaded(undefined); onStale() }} />
+}
+
 /// A message's files: pictures at their own shape, videos and songs played
 /// where they are, everything else a card.
 export const MessageFiles: React.FC<{ files?: FileRef[]; base: string }> = ({ files, base }) => {
@@ -317,10 +373,12 @@ export const MessageFiles: React.FC<{ files?: FileRef[]; base: string }> = ({ fi
         <div className={`att-pics n${Math.min(pictures.length, 4)}`}>
           {pictures.map((f, i) => {
             const ratio = f.width && f.height ? f.width / f.height : 4 / 3
+            const photo = addr.photo(f)
             return (
               <button key={f.id} type="button" className="att-pic" onClick={() => setOpen(i)} aria-label={t('Open {name}', { name: f.name })}
                 style={pictures.length === 1 ? { aspectRatio: String(Math.max(0.5, Math.min(2.4, ratio))), width: `min(100%, ${Math.round(Math.min(360, 280 * Math.max(0.5, Math.min(2.4, ratio))))}px)` } : undefined}>
-                <img src={url(f)} alt={f.name} loading="lazy" referrerPolicy="no-referrer" onError={() => addr.stale(f)} />
+                <ChatPicture key={`${addr.photoScope}:${photo.denied}`} file={f} {...photo}
+                  scope={addr.photoScope} lazy onStale={() => addr.stale(f)} />
               </button>
             )
           })}
@@ -337,6 +395,8 @@ export const MessageFiles: React.FC<{ files?: FileRef[]; base: string }> = ({ fi
           files={pictures}
           at={open}
           src={url}
+          photo={addr.photo(pictures[open])}
+          photoScope={addr.photoScope}
           onStale={addr.stale}
           onMove={setOpen}
           onClose={() => setOpen(null)}
@@ -475,7 +535,7 @@ const Player: React.FC<{ file: FileRef; kind: 'video' | 'audio'; src: string; on
 }
 
 /// One picture at a time, the whole screen, with the others a swipe away.
-export const Lightbox: React.FC<{ files: FileRef[]; at: number; src: (f: FileRef) => string; onStale: (f: FileRef) => void; onMove: (i: number) => void; onClose: () => void }> = ({ files, at, src, onStale, onMove, onClose }) => {
+export const Lightbox: React.FC<{ files: FileRef[]; at: number; src: (f: FileRef) => string; photo?: PhotoAddress; photoScope?: number; onStale: (f: FileRef) => void; onMove: (i: number) => void; onClose: () => void }> = ({ files, at, src, photo, photoScope = 0, onStale, onMove, onClose }) => {
   const t = useT()
   // The address that would not open. Its file is asked for a new one, as
   // the thumbnail does; until that comes, or if it never does (removed,
@@ -485,6 +545,8 @@ export const Lightbox: React.FC<{ files: FileRef[]; at: number; src: (f: FileRef
   const startX = useRef<number | null>(null)
   const startY = useRef<number | null>(null)
   const f = files[at]
+  const source = src(f)
+  const cannotOpen = (photo && !photo.src) || failed === source
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !composing(e)) onClose()
@@ -507,16 +569,17 @@ export const Lightbox: React.FC<{ files: FileRef[]; at: number; src: (f: FileRef
       <header className="att-light-head" onClick={(e) => e.stopPropagation()}>
         <span className="att-light-name">{f.name}{files.length > 1 && <small> · {at + 1} / {files.length}</small>}</span>
         <FileConversationButton key={f.id} fileId={f.id} onOpen={onClose}/>
-        <a href={downloadUrl(src(f))} target="_blank" rel="noopener noreferrer" aria-label={t('Download')}><Icon name="download" size={18} /></a>
+        {(!photo || photo.src) && <a href={downloadUrl(source)} target="_blank" rel="noopener noreferrer" aria-label={t('Download')}><Icon name="download" size={18} /></a>}
         <button type="button" onClick={onClose} aria-label={t('Close')}><Icon name="x" size={20} /></button>
       </header>
-      {failed === src(f)
+      {cannotOpen
         ? <div className="att-light-missing" role="status" onClick={(e) => e.stopPropagation()}>
             <Icon name="image" size={28} />
             <p>{t('This picture could not be opened.')}</p>
             <button type="button" className="btn" onClick={() => { setFailed(null); setAttempt((n) => n + 1); onStale(f) }}>{t('Try again')}</button>
           </div>
-        : <img key={`${f.id}:${attempt}`} src={src(f)} alt={f.name} onClick={(e) => e.stopPropagation()} onError={() => { setFailed(src(f)); onStale(f) }} />}
+        : <ChatPicture key={`${f.id}:${photoScope}:${attempt}`} file={f} src={source} expiresAt={photo?.expiresAt} cacheable={photo?.cacheable || false}
+            scope={photoScope} onClick={(e) => e.stopPropagation()} onStale={() => { setFailed(source); onStale(f) }} />}
     </div>,
     document.body,
   )

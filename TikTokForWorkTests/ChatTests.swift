@@ -421,6 +421,61 @@ final class ChannelRecordTests: XCTestCase {
         XCTAssertNil(refused)
     }
 
+    @MainActor
+    func testChatPhotoReusesItsBytesAfterAddressRotationOnlyWithAValidLease() async throws {
+        let media = ChatMediaURLs()
+        let base = try XCTUnwrap(URL(string: "https://api.example.com"))
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }
+        var downloads: [URL] = []
+        let fetch: (URL) async -> UIImage? = { url in
+            downloads.append(url)
+            return image
+        }
+        let now = Date().timeIntervalSince1970 * 1000
+        func file(_ url: String, expires: Double) -> ChatFile {
+            ChatFile(id: "f_photo", name: "photo.png", type: "image/png", size: 200,
+                     width: 1, height: 1, url: url, expiresAt: expires)
+        }
+
+        let original = await media.photo(file("/files/photo?s=one", expires: now + 60_000), base: base, fetch: fetch)
+        let expired = await media.photo(file("/files/photo?s=one", expires: now - 1), base: base, fetch: fetch)
+        let renewed = file("/files/photo?s=two", expires: now + 120_000)
+        let reused = await media.photo(renewed, base: base, fetch: fetch)
+        XCTAssertTrue(original === image)
+        XCTAssertNil(expired)
+        XCTAssertTrue(reused === image)
+        XCTAssertEqual(downloads.count, 1)
+
+        media.reset()
+        let reopened = await media.photo(renewed, base: base, fetch: fetch)
+        XCTAssertTrue(reopened === image)
+        XCTAssertEqual(downloads.count, 2)
+    }
+
+    @MainActor
+    func testPhotoPreviewRequiresAnUnexpiredAddressAndActiveSession() throws {
+        let media = ChatMediaURLs()
+        let base = try XCTUnwrap(URL(string: "https://api.example.com"))
+        let now = Date().timeIntervalSince1970 * 1000
+        var file = ChatFile(id: "f_photo", name: "photo.png", type: "image/png", size: 200,
+                            width: 1, height: 1, url: "/files/photo?s=one", expiresAt: now - 1)
+        XCTAssertNil(media.previewAddress(file, base: base))
+
+        file.expiresAt = now + 60_000
+        XCTAssertNotNil(media.previewAddress(file, base: base))
+        var signedOut = false
+        media.onSessionRejected = { signedOut = true }
+        media.rejectSession()
+        XCTAssertTrue(signedOut)
+        XCTAssertNil(media.previewAddress(file, base: base))
+        XCTAssertNil(media.photoSource(file, base: base))
+
+        file.expiresAt = nil
+        XCTAssertNil(media.previewAddress(file, base: base))
+        media.reset()
+        XCTAssertNotNil(media.previewAddress(file, base: base))
+    }
+
     func testAFailedRenewalIsTriedAgainSoonAndNeverLeftForGood() {
         XCTAssertEqual(ChatMediaURLs.retryDelay(afterFailures: 1), 10)
         XCTAssertEqual(ChatMediaURLs.retryDelay(afterFailures: 2), 20)

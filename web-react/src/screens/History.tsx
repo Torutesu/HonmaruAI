@@ -8,6 +8,7 @@ import { safeHref } from '../utils/markdown'
 
 interface Props {
   decided: DecisionCard[]
+  olderDecisions?: React.ReactNode
   sent: DecisionCard[]
   businesses: Business[]
   userId: string
@@ -63,15 +64,8 @@ function dayLabel(iso: string) {
   return then.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }
 
-/// Everything already settled, newest first.
-///
-/// This is the personal view of the same truth the org-wide record holds: what
-/// was decided, by whom, and when. It reads from the state the socket already
-/// streams, so it is right the moment a decision lands rather than a refresh
-/// later. A row opens to show the whole card — a settled decision is not in
-/// the feed any more, so this is the only place to read it back — and, for a
-/// decision you made, to take it back.
-export const History: React.FC<Props> = ({ decided, sent, businesses, userId, onUndo, onDelete, onClose, httpBase, orgId, sessionToken }) => {
+/// Recent decisions stay live, and older pages fill in as the reader goes back.
+export const History: React.FC<Props> = ({ decided, olderDecisions, sent, businesses, userId, onUndo, onDelete, onClose, httpBase, orgId, sessionToken }) => {
   const t = useT()
   const [deleting, setDeleting] = useState<string | null>(null)
   const locale = getLocale()
@@ -174,7 +168,7 @@ export const History: React.FC<Props> = ({ decided, sent, businesses, userId, on
         </div>
         <div className="hist-split">
         <div className="hist-list">
-        {groups.length === 0 && (
+        {groups.length === 0 && !olderDecisions && (
           <div className="empty">
             {t('Nothing settled yet.')}<br />
             {t('history.blurb')}
@@ -222,6 +216,7 @@ export const History: React.FC<Props> = ({ decided, sent, businesses, userId, on
             </div>
           </section>
         ))}
+        {olderDecisions}
         <div style={{ height: 24 }} />
         </div>
         {wide && selected && (() => {

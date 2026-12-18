@@ -1,6 +1,7 @@
 // node --test lp/worker.test.mjs
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import worker, { makeWorker } from './worker.js'
 
 const env = { ASSETS: { fetch: (req) => new Response('asset ' + new URL(req.url).pathname) } }
@@ -43,6 +44,39 @@ test('the redirect is never cached for someone else', async () => {
 test('everything but the root is left to the static files', async () => {
   assert.equal(await (await visit('/ja/')).text(), 'asset /ja/')
   assert.equal(await (await visit('/main.js')).text(), 'asset /main.js')
+})
+
+test('both Mac buttons use the installer named by the latest release', async (t) => {
+  const releases = 'https://github.com/Torutesu/HonmaruAI/releases'
+  let tag = 'v2.0.0'
+  let installer = 'Honmaru-AI-2.0.0-universal.dmg'
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (url === releases + '/latest/download/latest-mac.yml') {
+      assert.equal(options.redirect, 'manual')
+      return Response.redirect(releases + '/download/' + tag + '/latest-mac.yml', 302)
+    }
+    assert.equal(url, releases + '/download/' + tag + '/latest-mac.yml')
+    return new Response('files:\n  - url: update-mac.zip\n  - url: ' + installer + '\npath: update-mac.zip\n')
+  })
+
+  const first = await visit('/download/mac')
+  assert.equal(first.status, 302)
+  assert.equal(first.headers.get('Location'), releases + '/download/v2.0.0/' + installer)
+  assert.equal(first.headers.get('Cache-Control'), 'no-store')
+
+  // A release for another platform can carry the previous Mac installer.
+  tag = 'v2.0.1'
+  const next = await visit('/download/mac')
+  assert.equal(next.headers.get('Location'), releases + '/download/v2.0.1/' + installer)
+
+  tag = 'v2.0.2'
+  installer = 'Honmaru-AI-2.0.2-universal.dmg'
+  const updated = await visit('/download/mac')
+  assert.equal(updated.headers.get('Location'), releases + '/download/v2.0.2/' + installer)
+
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8')
+  const links = [...html.matchAll(/data-download href="([^"]+)"/g)].map((link) => link[1])
+  assert.deepEqual(links, ['/download/mac', '/download/mac'])
 })
 
 test('with its own domain, the other addresses send people there', async () => {
