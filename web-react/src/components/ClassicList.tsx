@@ -4527,6 +4527,14 @@ export const ClassicList: React.FC<Props> = ({
     )
   }
 
+  const messageAttachment = (cardId?: string | null) => {
+    if (!cardId) return null
+    const card = cardsById.get(cardId)
+    return card ? attachment(card) : (
+      <button type="button" className="slk-made" onClick={() => openCard(cardId)}>{t('→ Decision')}</button>
+    )
+  }
+
   const avatarFor = (app: string, face: Face | null) => app
     ? <span className="slk-avatar app">{app === 'ai'
         ? <img src="/icon.svg" alt="" width={36} height={36} />
@@ -5235,7 +5243,7 @@ export const ClassicList: React.FC<Props> = ({
                   <>
                     {words(thread.channel, m)}
                     {i > 0 && m.alsoChannel && <div className="slk-also-sent" data-also-sent={m.id}>{t('Also sent to the conversation')}</div>}
-                    {m.cardId && cardsById.get(m.cardId) && attachment(cardsById.get(m.cardId)!)}
+                    {!m.deleted && messageAttachment(m.cardId)}
                     {underneath(thread.channel, m, true)}
                   </>
                 ))}
@@ -5451,13 +5459,12 @@ export const ClassicList: React.FC<Props> = ({
             continue
           }
           if (m.kind === 'ai') {
-            const card = m.cardId ? cardsById.get(m.cardId) : undefined
             out.push(block(m.id, { joined: false, at: m.createdAt, app: 'ai', name: t('Your AI'), badge: t('AI'), msgId: m.id, pinned: m.pinned, mentionsMe: callsMe(m), tools: toolsFor(thread.view!, m), onHold: holdFor(thread.view!, m), onMenu: menuFor(thread.view!, m) },
               <>
                 <div className="slk-text">{rich(shownBody(m).text, m.channel)}</div>
                 {recurringOffer(m)}
                 {translationNote(m)}
-                {card && attachment(card)}
+                {!m.deleted && messageAttachment(m.cardId)}
                 {jams[thread.view!]?.messageId === m.id && jamCard(thread.view!, jams[thread.view!])}
                 {underneath(thread.view!, m)}
               </>))
@@ -5667,7 +5674,7 @@ export const ClassicList: React.FC<Props> = ({
             onShow={() => { setJamShown(true); const th = everything.find((x) => x.view === call.channel); if (th && th.key !== current?.key) choose(th.key) }}
           />
         )}
-        <nav className="slk-tabs" role="tablist" aria-label={t('View')} hidden={harness && !thread.cards.length}>
+        <nav className="slk-tabs" role="tablist" aria-label={t('View')} hidden={harness && !thread.cards.length && !olderDecisions}>
           <button role="tab" aria-selected={tab === 'messages'} className={tab === 'messages' ? 'on' : ''} onClick={() => setTab('messages')}>
             {thread.view ? t('Messages') : t('Activity')}
           </button>

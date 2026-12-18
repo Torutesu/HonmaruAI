@@ -19,7 +19,7 @@ export async function loadJoinStore(db, orgId) {
   const { results } = await db.prepare(
     `SELECT data FROM cards WHERE org_id = ?1 AND status = 'pending'
      UNION ALL
-     SELECT data FROM cards WHERE org_id = ?1 AND status IS NULL
+     SELECT data FROM cards INDEXED BY idx_cards_legacy_pending WHERE org_id = ?1 AND status IS NULL
        AND COALESCE(json_extract(data, '$.status'), 'pending') = 'pending'
      UNION ALL
      SELECT data FROM (
@@ -52,6 +52,17 @@ export async function countDecidedCards(db, orgId, login) {
      WHERE org_id = ?1 AND recipient_user_id = ?2 AND ${DECIDED_CARD}`
   ).bind(orgId, login).first();
   return row.total;
+}
+
+export async function previousMatchingCardActions(db, orgId, card) {
+  const { results } = await db.prepare(
+    `SELECT json_extract(data, '$.decision.action') AS action FROM cards
+     WHERE org_id = ?1 AND recipient_user_id = ?2 AND sender_user_id = ?3 AND card_id <> ?4
+       AND json_extract(data, '$.type') = ?5 AND COALESCE(json_extract(data, '$.business'), '') = ?6
+       AND (${DECIDED_CARD} OR json_extract(data, '$.decision') IS NOT NULL)
+     ORDER BY julianday(json_extract(data, '$.decision.decidedAt')) DESC, card_id DESC LIMIT 2`
+  ).bind(orgId, card.recipientUserID, card.senderUserID || null, card.id, card.type || null, card.business || "").all();
+  return results.map((row) => row.action);
 }
 
 function cardsByRecipient(results) {

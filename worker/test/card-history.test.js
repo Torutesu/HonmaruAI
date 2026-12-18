@@ -33,12 +33,14 @@ beforeEach(async () => {
 test("join reads and sends the newest 300 decisions and every pending card", async () => {
   await seed(orgId, [
     ...Array.from({ length: 700 }, (_, i) => card(`done-${i}`, i)),
+    ...Array.from({ length: 1100 }, (_, i) => card(`legacy-done-${i}`, -i - 3)),
     card("decided-recently", 701, { createdAt: at(-2) }),
     card("private", 699, { sender: "bob", recipient: "bob", visibility: "personal" }),
     card("pending", -1, { status: "pending" }),
     card("pending-legacy", -2, { status: "pending" }),
   ]);
-  await env.DB.prepare("UPDATE cards SET status = NULL WHERE org_id = ?1 AND card_id = 'pending-legacy'").bind(orgId).run();
+  await env.DB.prepare(`UPDATE cards SET status = NULL WHERE org_id = ?1
+    AND (card_id LIKE 'legacy-done-%' OR card_id IN ('pending-legacy', 'decided-recently'))`).bind(orgId).run();
   await seed(otherOrg, [card("not-here", 702)]);
   const events = [];
   let attachment = { orgId };
@@ -111,6 +113,39 @@ test("history pages through your settled requests, including older cards with th
   const { cards: older, next: end } = await second.json();
   expect(older.map(({ id }) => id)).toEqual(["a", "old"]);
   expect(end).toBeNull();
+  const old = await SELF.fetch(`https://example.com/cards/old?orgId=${encodeURIComponent(orgId)}`, {
+    headers: { "x-session-token": sessionToken },
+  });
+  expect(old.status).toBe(200);
+  expect((await old.json()).card.id).toBe("old");
   const count = await request(orgId, "&count=1");
   expect(await count.json()).toEqual({ decidedCount: 3 });
+});
+
+test("standing approval checks the previous two matching decisions even outside the live snapshot", async () => {
+  await seed(orgId, [
+    ...Array.from({ length: 320 }, (_, i) => card(`unrelated-${i}`, i + 10, { business: "other" })),
+    card("first", 1, { business: "design" }),
+    card("second", 2, { business: "design" }),
+    card("wrong-sender", 4, { business: "design", sender: "carol" }),
+    card("wrong-type", 5, { business: "design", type: "choice" }),
+    card("wrong-recipient", 6, { business: "design", recipient: "bob", sender: "alice" }),
+    card("older-pending", 7, { business: "design", status: "pending" }),
+    card("newest", 400, { business: "design" }),
+  ]);
+  await seed(otherOrg, [card("decided-elsewhere", 8, { business: "design" })]);
+  const request = (id, org = orgId) => SELF.fetch(
+    `https://example.com/cards/${id}/approval-history?orgId=${encodeURIComponent(org)}`,
+    { headers: { "x-session-token": sessionToken } },
+  );
+  const history = await request("newest");
+  expect(history.status).toBe(200);
+  expect(await history.json()).toEqual({ actions: ["approve", "approve"] });
+  expect((await request("wrong-recipient")).status).toBe(404);
+  expect((await request("newest", otherOrg)).status).toBe(403);
+
+  await seed(orgId, [card("declined", 3, {
+    business: "design", status: "rejected", decision: { action: "decline", decidedAt: at(3) },
+  })]);
+  expect(await (await request("newest")).json()).toEqual({ actions: ["decline", "approve"] });
 });

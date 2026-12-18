@@ -20,7 +20,7 @@ import {
   createSession, getSession, upsertUser, upsertMembership, upsertAgent, isMember, listOrgNodes,
   getConnectorConfig, setConnectorConfig, rememberPullWorkspace, ingestWorkspaceOf, createOAuthState, consumeOAuthState,
   getUserByGithubId, getUserByLogin, registerDevice, removeDevice, retainMemberships, cardsCreatedSince,
-  isIngested, markIngested, saveCard, cardHistoryPage, countDecidedCards,
+  isIngested, markIngested, saveCard, cardHistoryPage, countDecidedCards, previousMatchingCardActions,
   saveCardLocalization, setUserLocale, setUserNotifyEmail, setUserEmail, normalizeLocale,
   registerSubscription, removeSubscription, listBusinesses, hasPrivateBusinesses, upsertBusiness, createPrivateBusiness, removeBusiness, businessSlug, renameBusiness,
   rememberConnections, getCard, normalizeAliases, setUserAliases, parseAliases,
@@ -2922,7 +2922,7 @@ async function handle(request, env, url, ctx) {
       return json({ ...page, cards: page.cards.filter((card) => card.recipientUserID === me.login || card.senderUserID === me.login) });
     }
 
-    const cardById = url.pathname.match(/^\/cards\/([^/]+)$/);
+    const cardById = url.pathname.match(/^\/cards\/([^/]+)(\/approval-history)?$/);
     if (cardById && request.method === "GET") {
       const cardId = decodeURIComponent(cardById[1]);
       const orgId = url.searchParams.get("orgId") || "";
@@ -2930,7 +2930,13 @@ async function handle(request, env, url, ctx) {
       const denied = await requireMember(env, request, orgId);
       if (denied) return denied;
       const card = await getCard(env.DB, orgId, cardId);
-      if (await hiddenCard(env, request, orgId, card)) return json({ message: "no such card" }, 404);
+      if (!card) return json({ message: "no such card" }, 404);
+      const access = await cardAccess(env, request, orgId);
+      if (!mayReadCard(card, access)) return json({ message: "no such card" }, 404);
+      if (cardById[2]) {
+        if (card.recipientUserID !== access.login) return json({ message: "no such card" }, 404);
+        return json({ actions: await previousMatchingCardActions(env.DB, orgId, card) });
+      }
       return json({ card });
     }
 

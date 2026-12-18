@@ -949,28 +949,35 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     }
   }, [relayHttpUrl, orgId, sessionToken, addDebugLog, t])
 
-  const decidedCardsRef = useRef<DecisionCard[]>([])
-  const handleDecision = useCallback((cardId: string, action: string, options?: any) => {
-    wsClientRef.current!.sendDecision(cardId, action, options)
+  const handleDecision = useCallback(async (cardId: string, action: string, options?: any) => {
+    const client = wsClientRef.current!
+    client.sendDecision(cardId, action, options)
     addDebugLog(`Sent decision: ${cardId} → ${action}`)
-    const card = wsClientRef.current!.getCard(cardId)
+    const card = client.getCard(cardId)
     const title = card?.localized?.[getLocale()]?.title || card?.title || ''
     setUndo({ cardId, action, title })
-    // The third yes in a row to the same kind of request from the same
-    // person: offer to make it a standing yes. Asked once per kind.
-    if (action === 'approve' && card && card.senderUserID && card.senderUserID !== userId && card.format !== 'fyi' && !card.report && !card.proposal) {
-      const same = (c: DecisionCard) => c.senderUserID === card.senderUserID && c.type === card.type && (c.business || '') === (card.business || '') && c.recipientUserID === userId
-      const before = decidedCardsRef.current.filter((c) => c.id !== cardId && same(c))
-        .sort((a, b) => (b.decision?.decidedAt || '').localeCompare(a.decision?.decidedAt || '')).slice(0, 2)
-      const askedKey = `autorule.asked:${orgId}:${card.senderUserID}|${card.type}|${card.business || ''}`
-      let asked = false
-      try { asked = Boolean(localStorage.getItem(askedKey)) } catch {}
-      if (!asked && before.length === 2 && before.every((c) => c.decision?.action === 'approve')) {
-        try { localStorage.setItem(askedKey, '1') } catch {}
+    // The third yes in a row to the same kind of request from the same person
+    // can become a standing approval, even if the earlier decisions are old.
+    if (action !== 'approve' || !card?.senderUserID || card.senderUserID === userId ||
+        card.format === 'fyi' || card.report || card.proposal) return
+    const askedKey = `autorule.asked:${orgId}:${card.senderUserID}|${card.type}|${card.business || ''}`
+    const fence = sessionFence(relayHttpUrl, sessionToken)
+    try {
+      if (localStorage.getItem(askedKey)) return
+      const query = new URLSearchParams({ orgId })
+      const response = await fetch(`${relayHttpUrl}/cards/${encodeURIComponent(cardId)}/approval-history?${query}`, {
+        headers: { 'x-session-token': sessionToken },
+      })
+      if (!response.ok) return
+      const { actions } = await response.json()
+      if (!fence.current() || wsClientRef.current !== client || localStorage.getItem(askedKey)) return
+      if (actions?.length === 2 && actions.every((previous: string | null) => previous === 'approve')) {
+        localStorage.setItem(askedKey, '1')
         setSuggestRule({ cardId, sender: card.requestedBy?.name || displayName(card.senderUserID), business: card.business || null })
       }
-    }
-  }, [addDebugLog, userId, orgId])
+    } catch { /* deciding does not depend on having a suggestion */ }
+    finally { fence.release() }
+  }, [addDebugLog, userId, orgId, relayHttpUrl, sessionToken])
   const [suggestRule, setSuggestRule] = useState<{ cardId: string; sender: string; business: string | null } | null>(null)
   const acceptRule = useCallback(async () => {
     if (!suggestRule) return
@@ -1100,7 +1107,6 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     }).catch(() => { /* show the count of cards we have while offline */ })
     return () => { controller.abort(); setDecidedCount(null) }
   }, [screen, orgId, relayHttpUrl, sessionToken, liveDecidedCount, isConnected])
-  decidedCardsRef.current = decidedCards
   const sentCards = cards
     .filter((c) => c.senderUserID === userId && c.recipientUserID !== userId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
