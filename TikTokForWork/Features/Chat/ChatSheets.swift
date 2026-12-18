@@ -99,12 +99,14 @@ struct ChatThreadSheet: View {
             .onChange(of: store.thread?.replies.last?.id) { old, new in
                 guard new != nil, new != old, let old, let t = store.thread,
                       let previous = t.replies.firstIndex(where: { $0.id == old }) else { return }
-                let arrived = t.replies.count - previous - 1
-                guard arrived > 0 else { return }
                 if atBottom || t.replies.last?.mine == true {
-                    withAnimation { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                    unseen = 0
+                    // Animating against the old layout can leave the first
+                    // overflowing reply behind the composer. Only animate
+                    // a return from further up the thread.
+                    withAnimation(atBottom ? nil : .default) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
                 } else {
-                    unseen += arrived
+                    unseen += t.replies[(previous + 1)...].filter { !$0.mine }.count
                 }
             }
             .onChange(of: store.thread.map { store.thinking[$0.parent.channel] != nil } ?? false) { _, _ in
@@ -139,7 +141,7 @@ struct ChatThreadSheet: View {
                 }
             }
             .overlay(alignment: .bottom) {
-                if !atBottom && store.thread != nil {
+                if !atBottom && store.thread?.replies.isEmpty == false {
                     Button {
                         withAnimation { proxy.scrollTo(Self.bottom, anchor: .bottom) }
                     } label: {
@@ -219,7 +221,6 @@ struct ChatThreadSheet: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
             .onChange(of: store.thread?.parent.id, initial: true) { old, new in
                 alsoChannel = false
-                atBottom = false
                 unseen = 0
                 replyingTo = nil
                 if old != nil && new == nil && !store.threadLoading { dismiss() }
@@ -1839,7 +1840,10 @@ private struct ReadsOpenThread: ViewModifier {
             .onChange(of: store.threadReferenceLoading) { _, _ in read() }
             .onChange(of: store.thread?.parent.id) { _, _ in read() }
             .onChange(of: store.threadLoading) { _, _ in read() }
+            // A confirmed send replaces its temporary ID without adding a row,
+            // and a reply can land above an unconfirmed one of yours.
             .onChange(of: store.thread?.replies.count ?? 0) { _, _ in read() }
+            .onChange(of: store.thread?.replies.last?.id) { _, _ in read() }
             .onChange(of: atBottom) { _, _ in read() }
             .onChange(of: scenePhase) { _, _ in read() }
     }
