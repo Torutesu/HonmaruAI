@@ -68,6 +68,8 @@ const FLAG_REASONS: Array<{ id: FlagReason; label: string }> = [
 ]
 
 const SWIPE_THRESHOLD = 96
+const TRACKPAD_SWIPE_THRESHOLD = 180
+const TRACKPAD_SWIPE_PAUSE = 140
 
 /// What kind of thing this card is. English keys, translated where they are
 /// read — the card wore the raw type ("notification") in any language before.
@@ -394,19 +396,34 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
     release(dx, speed)
   }
 
-  // A trackpad's two-finger swipe, on a laptop: the same gesture as a
-  // finger on a phone. Sideways only — scrolling the card still scrolls.
-  const wheel = useRef<{ acc: number; timer: ReturnType<typeof setTimeout> | null }>({ acc: 0, timer: null })
+  const surface = useRef<HTMLElement>(null)
+  const wheel = useRef<{ distance: number; samples: number; rejected: boolean; timer?: ReturnType<typeof setTimeout> } | null>(null)
   const onWheel = (e: React.WheelEvent) => {
-    if (decided || flying) return
-    if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || Math.abs(e.deltaX) < 1) return
-    const w = wheel.current
-    w.acc = Math.max(-SWIPE_THRESHOLD * 2, Math.min(SWIPE_THRESHOLD * 2, w.acc - e.deltaX))
-    setDx(w.acc)
-    if (w.timer) clearTimeout(w.timer)
-    w.timer = setTimeout(() => { const acc = w.acc; w.acc = 0; w.timer = null; release(acc, 0) }, 140)
+    if (decided || flying || mustPost) return
+    const gesture = wheel.current ?? { distance: 0, samples: 0, rejected: false, timer: undefined }
+    const el = surface.current
+    // Only the card's bare surface can take a swipe. A scroll that touches
+    // content or turns diagonal stays a scroll until the fingers pause.
+    if (!el || e.target !== el || el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight
+      || start.current || e.defaultPrevented || e.ctrlKey || e.shiftKey || e.deltaMode !== 0
+      || Math.abs(e.deltaX) <= 3 * Math.abs(e.deltaY)) {
+      gesture.rejected = true
+    }
+    gesture.distance -= e.deltaX
+    gesture.samples++
+    clearTimeout(gesture.timer)
+    gesture.timer = setTimeout(() => {
+      wheel.current = null
+      if (gesture.rejected || start.current || gesture.samples < 2 || Math.abs(gesture.distance) < TRACKPAD_SWIPE_THRESHOLD) return
+      if (gesture.distance > 0) decide(yes)
+      else if (!isFyi(card)) decide('decline')
+    }, TRACKPAD_SWIPE_PAUSE)
+    wheel.current = gesture
   }
-  useEffect(() => () => { if (wheel.current.timer) clearTimeout(wheel.current.timer) }, [])
+  useEffect(() => () => {
+    clearTimeout(wheel.current?.timer)
+    wheel.current = null
+  }, [decide, mustPost, yes])
 
   const hint = flying || (dx > 24 ? 'approve' : dx < -24 ? 'decline' : null)
   // How sure the gesture looks, 0 to 1: the stamp's ink.
@@ -426,6 +443,7 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
     >
       <div className="page-inner">
         <article
+          ref={surface}
           className={`card${decided || mustPost ? '' : ' swipeable'}`}
           aria-label={title}
           style={cardStyle}

@@ -19,7 +19,7 @@ node --test lp/worker.test.mjs    # the root's redirect rules
 | `styles.css` | Page tokens (light and dark), the phone, every section |
 | `main.js` | The scroll engine, the ring canvas and the interactive parts |
 | `build.mjs` | Builds the published site: `/<lang>/` pages with their words already in the HTML, the stylesheet inlined, the scripts minified |
-| `worker.js` | The root `/`: sends Japan to `/ja/`, everyone else to `/en/`, unless the visitor chose a language on the page |
+| `worker.js` | Sends visitors to their language at `/` and to the current Mac installer at `/download/mac` |
 
 ## The page, top to bottom
 
@@ -54,7 +54,7 @@ and Sometype Mono; #202020 pill buttons; brand violet for AI moments only.
 |--------|-------------|
 | iPhone | App Store: `apps.apple.com/jp/app/honmaruai/id6799302006` from the Japanese page, `apps.apple.com/app/id6799302006` from the others (Apple opens the visitor's own storefront) |
 | Web | `honmaru-web.pages.dev/?lang=<page language>`; the web app reads `?lang=` until someone picks a language in the app |
-| Mac | Signed and notarized v0.1.2 download |
+| Mac | Signed and notarized installer named by the latest GitHub release's Mac update feed (requires the Pages worker) |
 | Windows | Unsigned x64 preview release with usage notes |
 | Android | Coming soon; not publicly released |
 

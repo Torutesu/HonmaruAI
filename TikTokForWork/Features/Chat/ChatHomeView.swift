@@ -30,6 +30,14 @@ struct ChatHomeView: View {
     /// Sections folded away, as Slack keeps them between launches.
     @AppStorage("chat.home.collapsed") private var collapsedRaw = ""
 
+    private var lists: Set<ChatListRefresh.List> {
+        switch mode {
+        case .home: return [.overview, .channels, .sidebar, .threads, .later, .inbox]
+        case .dms: return [.overview, .sidebar, .inbox]
+        case .activity: return []
+        }
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             root
@@ -97,10 +105,9 @@ struct ChatHomeView: View {
         // The workspace's own emoji and the API's address, for every message
         // drawn below — sheets included.
         .environment(\.chatAssets, store.assets)
-        .task(id: appState.currentUser?.teamID) {
+        .task(id: "\(appState.currentUser?.id ?? "")|\(appState.currentUser?.teamID ?? "")|\(mode)") {
             store.bind(appState)
-            await store.refresh()
-            await store.loadInbox()
+            await store.loadLists(lists)
         }
         // A tapped notification lands in Activity, on the conversation it
         // came from: scrolled to its message, or to the thread it is in.
@@ -127,7 +134,6 @@ struct ChatHomeView: View {
                             .accessibilityLabel("Search messages")
                     }
                 }
-                .refreshable { await store.loadInbox() }
         }
     }
 
@@ -139,7 +145,7 @@ struct ChatHomeView: View {
                     .listRowInsets(EdgeInsets())
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
-                if !store.loaded.contains("overview") && store.channels.isEmpty && store.people.isEmpty {
+                if (!store.loaded.contains("overview") || !store.loaded.contains("channels")) && store.channels.isEmpty && store.people.isEmpty {
                     ChatSkeletonRows()
                         .listRowInsets(EdgeInsets()).listRowSeparator(.hidden).listRowBackground(Color.clear)
                 } else if store.channels.isEmpty && store.people.isEmpty {
@@ -181,7 +187,7 @@ struct ChatHomeView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, 40)
-            .refreshable { await store.refresh(); await store.loadInbox() }
+            .refreshable { await store.loadLists(lists, policy: .now) }
         }
         .background(Theme.Colors.surface)
         .toolbar(.hidden, for: .navigationBar)
@@ -246,7 +252,7 @@ struct ChatHomeView: View {
                     .accessibilityLabel("New message")
             }
         }
-        .refreshable { await store.refresh() }
+        .refreshable { await store.loadLists(lists, policy: .now) }
     }
 
     // MARK: Parts

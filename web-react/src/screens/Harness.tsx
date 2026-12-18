@@ -475,6 +475,8 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   const [confirmDelete, setConfirmDelete] = useState(false)
   const { busy, error, act } = useAct()
   const pendingCellWrites=useRef(0)
+  const pendingCalendarMoves=useRef(new Map<string,Promise<Row|undefined>>())
+  const calendarOpenIntent=useRef(0)
   const pendingPersonalSaves=useRef(0)
   const deferAutomaticCommit=useRef<()=>boolean>(()=>false)
   const markAutomaticPending=useRef<()=>void>(()=>{})
@@ -646,11 +648,32 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
     : view.type === 'calendar' ? shownDays.reduce((n,day)=>n+day.rows.length,shownUndated.length) : data.rows.length
 
   const save = async (row: Row, column: Column, value: unknown) => {
+    let saved: Row | undefined
     pendingCellWrites.current++
     try { await act(`cell:${row.id}`, async () => {
-      await api.updateRow(table.id, row.id, { [column.id]: value }, row.updatedAt)
+      saved = (await api.updateRow(table.id, row.id, { [column.id]: value }, row.updatedAt))?.row
       await load()
     }) } finally { pendingCellWrites.current--;retryRefresh.current() }
+    return saved
+  }
+  const moveCalendarRecord = async (row: Row, date: string) => {
+    const column = table.columns.find(c => c.id === view.dateColumn)
+    if (!column) return
+    const moves = pendingCalendarMoves.current
+    const pending = save(row, column, date)
+    moves.set(row.id, pending)
+    try { return await pending }
+    finally { if (moves.get(row.id) === pending) moves.delete(row.id) }
+  }
+  const openCalendarRecord = (row: Row) => {
+    const intent = ++calendarOpenIntent.current
+    const pending = pendingCalendarMoves.current.get(row.id)
+    if (!pending) { setEditingRecord(row);return }
+    void pending.then(saved => {
+      if (saved && intent === calendarOpenIntent.current && currentApi.current === api && currentAppId.current === appId && annotationSection.current === 'data') {
+        setEditingRecord(open => open ?? saved)
+      }
+    })
   }
   const addRow = () => setCreating(true)
 
@@ -706,7 +729,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
         await load()
       })}>{t('Add calendar view')}</button>}
 
-      {view.type === 'calendar' && <AppCalendar key={`${view.id}:${view.timeZone||'UTC'}`} view={{...view,days:shownDays,undated:shownUndated}} table={table} displayCellText={displayCellText} onOpen={setEditingRecord} onMove={(row, date) => { const column = table.columns.find(c => c.id === view.dateColumn); if (column) void save(row, column, date) }} />}
+      {view.type === 'calendar' && <AppCalendar key={`${view.id}:${view.timeZone||'UTC'}`} view={{...view,days:shownDays,undated:shownUndated}} table={table} displayCellText={displayCellText} onOpen={openCalendarRecord} onMove={moveCalendarRecord} />}
 
       {view.type === 'metrics' && (
         <div className="hx-metrics">

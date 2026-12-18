@@ -241,7 +241,7 @@ struct YouView: View {
             return
         }
         await appState.refreshWorkspaceMembers()
-        await chat?.refresh()
+        await chat?.loadLists([.overview], policy: .changed)
     }
 
     /// At most 512 points on a side: a face, not a poster.

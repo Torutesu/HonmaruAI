@@ -282,13 +282,13 @@ struct HarnessAppDetailView: View {
                     if let data {
                         HarnessRowEditor(table: data.table, row: target.row) { values in
                             if let row = target.row {
-                                try await HarnessService.updateRow(table: data.table.id, row: row.id, values: values, orgId: at.orgId, base: at.base)
+                                try await HarnessService.updateRow(table: data.table.id, row: row, values: values, orgId: at.orgId, base: at.base)
                             } else {
                                 try await HarnessService.addRow(table: data.table.id, values: values, orgId: at.orgId, base: at.base)
                             }
                             await load(at)
                         } onDelete: { row in
-                            try await HarnessService.deleteRow(table: data.table.id, row: row.id, orgId: at.orgId, base: at.base)
+                            try await HarnessService.deleteRow(table: data.table.id, row: row, orgId: at.orgId, base: at.base)
                             await load(at)
                         }
                     }
@@ -520,42 +520,38 @@ struct HarnessRowEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button(String(localized: "Cancel")) { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button(String(localized: "Save")) { save() }.disabled(busy) }
             }
-            .onAppear(perform: fill)
         }
     }
 
     @ViewBuilder
     private func field(_ c: HarnessService.Column) -> some View {
+        let original = row?.values[c.id]
+        let text = Binding(get: { texts[c.id] ?? original?.text ?? "" }, set: { texts[c.id] = $0 })
         switch c.type {
         case "checkbox":
-            Toggle(c.name, isOn: Binding(get: { flags[c.id] ?? false }, set: { flags[c.id] = $0 }))
+            Toggle(c.name, isOn: Binding(get: { flags[c.id] ?? (original == .bool(true)) }, set: { flags[c.id] = $0 }))
         case "select":
-            Picker(c.name, selection: Binding(get: { texts[c.id] ?? "" }, set: { texts[c.id] = $0 })) {
+            Picker(c.name, selection: text) {
                 Text("—").tag("")
                 ForEach(c.options ?? [], id: \.self) { Text($0).tag($0) }
             }
-        default:
-            TextField(c.name, text: Binding(get: { texts[c.id] ?? "" }, set: { texts[c.id] = $0 }))
+        case _ where c.isEditable:
+            TextField(c.name, text: text)
                 .keyboardType(c.type == "number" ? .decimalPad : c.type == "email" ? .emailAddress : c.type == "url" ? .URL : .default)
                 .textInputAutocapitalization(["email", "url", "person"].contains(c.type) ? TextInputAutocapitalization.never : TextInputAutocapitalization.sentences)
-        }
-    }
-
-    private func fill() {
-        guard let row else { return }
-        for c in table.columns {
-            let v = row.values[c.id]
-            if c.type == "checkbox", case .bool(let on) = v { flags[c.id] = on }
-            else { texts[c.id] = v?.text ?? "" }
+        default:
+            let value = original?.text ?? ""
+            LabeledContent {
+                Text(value.isEmpty ? "—" : value)
+            } label: {
+                Text(c.name)
+                Text("Read only")
+            }
         }
     }
 
     private func save() {
-        var values: [String: Any] = [:]
-        for c in table.columns {
-            if c.type == "checkbox" { values[c.id] = flags[c.id] ?? false }
-            else if let text = texts[c.id] { values[c.id] = HarnessService.value(for: c, from: text) }
-        }
+        let values = HarnessService.rowValues(columns: table.columns, row: row, texts: texts, flags: flags)
         busy = true
         Task {
             defer { busy = false }

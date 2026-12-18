@@ -35,6 +35,7 @@ import { closedThreadView, type ThreadSnapshot } from '../utils/threadMessageCac
 import { channelMessageCache, mergeLatestMessages } from '../utils/channelMessageCache'
 import { reconcileMessage } from '../utils/messageState'
 import { ReadGuard } from '../utils/readGuard'
+import { mergeInboxRows, trackInboxRead, useReplyInboxUpdates } from '../utils/replyInboxUpdates'
 import { ReadWrites } from '../utils/readWrites'
 import { toggleReaction } from '../utils/reactions'
 import { useTranslationPreference } from '../utils/useTranslationPreference'
@@ -146,6 +147,7 @@ interface Props {
   pending: DecisionCard[]
   sent: DecisionCard[]
   decided: DecisionCard[]
+  olderDecisions?: React.ReactNode
   businesses: Business[]
   presence: Presence
   onOpen: (cardId: string) => void
@@ -363,7 +365,7 @@ function when(iso?: string): string {
 /// the relay's, not invented. On a phone it is one pane at a time: the
 /// sidebar, then the conversation with a way back.
 export const ClassicList: React.FC<Props> = ({
-  linkedFile = null, jamStates, harness = false, newRequest = 0, homeRequest = 0, sourceAppId = null, sourceAppSection, sourceAppDraft, linkedThreadId = null, userId, translationEnabled = null, translationPreferenceRevision = 0, orgName, pending, sent, decided, businesses, presence,
+  linkedFile = null, jamStates, harness = false, newRequest = 0, homeRequest = 0, sourceAppId = null, sourceAppSection, sourceAppDraft, linkedThreadId = null, userId, translationEnabled = null, translationPreferenceRevision = 0, orgName, pending, sent, decided, olderDecisions, businesses, presence,
   onOpen, onNudge, onDecide, api, onSearch, onCompose, onTellAI, onDeleteCard, onViewChange, onOpenRecord, onImmersive, renderCard, onWorkspace, onApps, onWorkflow, workspaceMenu,
   onCreateRoom, onCreateChannel, onRenameChannel, onDeleteChannel, onOpenScreen, onOpenAgentProfile, onPlaces, onStatus, statusOpen, active = true,
 }) => {
@@ -371,7 +373,10 @@ export const ClassicList: React.FC<Props> = ({
   // from keyboard navigation and the accessibility tree (React 18 DOM ref).
   const interactionRoot = useCallback((node: HTMLDivElement | null) => { node?.toggleAttribute('inert', !active) }, [active])
   // Files' addresses are renewed for the workspace open now (mediaUrls).
-  useEffect(() => { configureMediaUrls(api) }, [api.httpBase, api.orgId, api.sessionToken])
+  useEffect(() => {
+    configureMediaUrls(api)
+    return () => configureMediaUrls(null)
+  }, [api.httpBase, api.orgId, api.sessionToken])
   useEffect(() => { configurePerfSamples({ httpBase: api.httpBase, sessionToken: api.sessionToken }); drainConnectionFailures() }, [api.httpBase, api.sessionToken])
   const threadPins = useThreadPins(api,harness)
   const t = useT()
@@ -979,12 +984,13 @@ export const ClassicList: React.FC<Props> = ({
       .then((data) => { if (data) { readReferences(data.items || []); views.set('sent', data.items || []); setSentItems(data.items || []) } })
       .catch(() => { /* the list stays as it was */ })
   }, [api.httpBase, api.orgId, authHeaders, views])
+  const inboxReads = useMemo(() => new Set<Promise<unknown>>(), [views])
   const [threadItems, setThreadItems] = useState<ThreadItem[] | null>(() => views.get<ThreadItem[]>('threads') ?? null)
   useEffect(() => { if (threadItems) views.set('threads', threadItems, { read: false }) }, [threadItems, views])
   const loadThreads = useCallback(() => {
     const ticket = readGuard.ask('threads')
     const readReferences = referenceRead()
-    return fetch(`${api.httpBase}/channels/threads?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
+    return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/threads?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!data || !readGuard.fresh('threads', ticket)) return
@@ -992,8 +998,8 @@ export const ClassicList: React.FC<Props> = ({
         readReferences(list.flatMap(x => [x.parent, ...x.replies]))
         views.set('threads', list); setThreadItems(list)
       })
-      .catch(() => { /* the list stays as it was */ })
-  }, [api.httpBase, api.orgId, authHeaders, views])
+      .catch(() => { /* the list stays as it was */ }))
+  }, [api.httpBase, api.orgId, authHeaders, views, inboxReads])
   useEffect(() => { void loadThreads() }, [loadThreads])
   const threadsUnread = (threadItems || []).filter((x) => x.unread).length
   /// Threads read up to a point, wherever that was done: each one whose
@@ -1031,7 +1037,7 @@ export const ClassicList: React.FC<Props> = ({
   const loadActivity = useCallback(() => {
     const ticket = readGuard.ask('activity')
     const readReferences = referenceRead()
-    return fetch(`${api.httpBase}/channels/activity?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
+    return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/activity?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!data || !readGuard.fresh('activity', ticket)) return
@@ -1040,8 +1046,8 @@ export const ClassicList: React.FC<Props> = ({
         readReferences(list.map(x => x.message))
         views.set('activity', list); setActivityItems(list)
       })
-      .catch(() => { /* nothing new is the same as nothing loaded */ })
-  }, [api.httpBase, api.orgId, authHeaders, views])
+      .catch(() => { /* nothing new is the same as nothing loaded */ }))
+  }, [api.httpBase, api.orgId, authHeaders, views, inboxReads])
   useEffect(() => { void loadActivity(); const refresh=()=>{void loadActivity()}; window.addEventListener('honmaru:app-activity-changed',refresh);return()=>window.removeEventListener('honmaru:app-activity-changed',refresh) }, [loadActivity])
   const stillNew = (i: ActivityItem) => i.unread
   const activityKey = (i: ActivityItem) => i.key || `${i.type}-${i.message.id}-${i.emoji || ''}-${i.at || ''}`
@@ -2291,16 +2297,13 @@ export const ClassicList: React.FC<Props> = ({
   /// double tap before the box has cleared does not send them twice. Said
   /// again on purpose, they go again (isDoubleSend).
   const justSent = useRef(new Map<string, number>())
-  /// A message for later, waiting for the server's answer: the box still
-  /// holds it until then, so Enter again meanwhile does not schedule it twice.
-  const scheduling = useRef(new Set<string>())
   const goingKey = (o: Pick<Outgoing, 'channel' | 'parentId' | 'body' | 'files'>) => [o.channel, o.parentId || '', o.body, o.files.map((f) => f.id).join(',')].join('\n')
   /// A conversation's messages go one after another, in the order they were
   /// sent — as they did from the box that locked — or two sent in a blink
   /// could reach the server, and be kept, the other way round.
   const inLine = useRef(new Map<string, Promise<unknown>>())
 
-  const send = async (channel: string, decide: boolean, parentId?: string, sendAt?: string) => {
+  const send = async (channel: string, decide: boolean, parentId?: string) => {
     if (parentId && thread?.parent.deleted) return
     let body = (parentId ? threadDraft : draft).trim()
     const up = parentId ? threadUploads : uploads
@@ -2309,7 +2312,7 @@ export const ClassicList: React.FC<Props> = ({
     if (up.busy) { setProblem(t('Wait for the files to finish uploading.')); return }
     if (harness && resourceBuild?.channel === channel && !parentId) {
       if (resourceBuildLock.current) return
-      if (sendAt || up.ids.length) { setProblem(t('Describe the resource without attachments or scheduled sending.')); return }
+      if (up.ids.length) { setProblem(t('Describe the resource without attachments or scheduled sending.')); return }
       resourceBuildLock.current = true; setResourceBuilding(true); setProblem(null)
       const clearGeneratedDraft = () => {
         try {
@@ -2351,38 +2354,21 @@ export const ClassicList: React.FC<Props> = ({
       finally { resourceBuildLock.current = false; setResourceBuilding(false) }
       return
     }
-    if (sendAt && up.ids.length) { setProblem(t('A scheduled message cannot carry files yet.')); return }
     // A command, not a message: done here, with a note only you see.
-    const cmd = !parentId && !sendAt ? /^\/(\w+)\s*([\s\S]*)$/.exec(body) : null
+    const cmd = !parentId ? /^\/(\w+)\s*([\s\S]*)$/.exec(body) : null
     if (cmd) {
-      const [, name, rest] = cmd
-      const done = await runCommand(channel, name.toLowerCase(), rest.trim())
-      if (done === 'send-decide') { body = rest.trim(); decide = true }
-      else if (done === 'send-later') return
+      const name = cmd[1].toLowerCase()
+      const rest = cmd[2].trim()
+      if (name === 'schedule') return sendAtTime(channel, { command: rest })
+      const done = await runCommand(channel, name, rest)
+      if (done === 'send-decide') { body = rest; decide = true }
       else { if (done) clearDraftOf(channel); return }
       if (!body) return
     }
     const files = up.items.flatMap((i) => (i.state === 'done' && i.file ? [i.file] : []))
     const key = goingKey({ channel, parentId, body, files })
-    if (sendAt ? scheduling.current.has(key) : isDoubleSend(justSent.current, key)) return
+    if (isDoubleSend(justSent.current, key)) return
     setProblem(null)
-    // Written now, sent later: nothing shows in the conversation until it
-    // goes, so this one still waits for the server's answer.
-    if (sendAt) {
-      scheduling.current.add(key)
-      const res = await fetch(`${api.httpBase}/channels/messages`, {
-        method: 'POST',
-        headers: { ...authHeaders, 'content-type': 'application/json' },
-        body: JSON.stringify({ orgId: api.orgId, channel, body, decide, ...(parentId ? { parentId, ...(threadAlso ? { alsoChannel: true } : {}) } : {}), sendAt }),
-      }).catch(() => null)
-      const data = res ? await res.json().catch(() => ({})) : {}
-      scheduling.current.delete(key)
-      if (!res?.ok || !data.scheduled) { setProblem(res && !res.ok ? refusal(data) : t('That did not send. Try again.')); return }
-      if (parentId) { setThreadDraft(''); setThreadAlso(false) } else clearDraftOf(channel)
-      setScheduled((prev) => [...prev, data.scheduled].sort((a, b) => a.sendAt.localeCompare(b.sendAt)))
-      note(channel, t('Scheduled for {when}.', { when: new Date(data.scheduled.sendAt).toLocaleString(locale, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }))
-      return
-    }
     // In the conversation at once, marked as on its way, and the box free
     // for the next line while it goes — the files in it are already up.
     // The conversation's own box answers the message it is replying to, and
@@ -2642,6 +2628,8 @@ export const ClassicList: React.FC<Props> = ({
 
   const [scheduled, setScheduled] = useState<Array<{ id: string; body: string; sendAt: string; channel: string; parentId?: string | null }>>([])
   const [scheduleOpen, setScheduleOpen] = useState(false)
+  // The draft stays in the box until the server has saved it.
+  const scheduling = useRef(new Set<string>())
   const [scheduledOpen, setScheduledOpen] = useState(false)
   const loadScheduled = useCallback(() => {
     fetch(`${api.httpBase}/channels/scheduled?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
@@ -2712,8 +2700,8 @@ export const ClassicList: React.FC<Props> = ({
   }
 
   /// "/name rest": returns 'send-decide' to send the rest as a decision,
-  /// 'send-later' when it scheduled, true when handled, false when not a command.
-  const runCommand = async (channel: string, name: string, rest: string): Promise<'send-decide' | 'send-later' | boolean> => {
+  /// true when handled, false when not a command.
+  const runCommand = async (channel: string, name: string, rest: string): Promise<'send-decide' | boolean> => {
     const post = (path: string, body: unknown) => fetch(`${api.httpBase}${path}`, { method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' }, body: JSON.stringify(body) })
     if (name === 'decide') return rest ? 'send-decide' : (note(channel, t('Write what needs deciding after /decide.')), true)
     if (name === 'remember') {
@@ -2730,13 +2718,6 @@ export const ClassicList: React.FC<Props> = ({
       note(channel, res?.ok ? t('Your AI will do this {when}.', { when: parsed.schedule || '' }) : ((await res?.json().catch(() => null))?.message || t('That did not save.')))
       return true
     }
-    if (name === 'schedule') {
-      const p = parseScheduleCommand(rest)
-      if (!p) { note(channel, t('Try /schedule 30m …, /schedule 2h …, /schedule tomorrow … or /schedule monday …')); return true }
-      setDraft(p.text)
-      await sendAtTime(channel, p.at, p.text)
-      return 'send-later'
-    }
     if (name === 'shortcuts') { window.dispatchEvent(new CustomEvent('honmaru:shortcuts')); return true }
     note(channel, t('/{name} is not a command. Try /decide, /remember, /routine, /schedule or /shortcuts.', { name }))
     return true
@@ -2745,20 +2726,38 @@ export const ClassicList: React.FC<Props> = ({
   const refusal = (data: { code?: string; rules?: string[]; files?: string[]; message?: string }) => (data.code === 'dlp-blocked'
     ? t("This can't be sent here: it looks like it contains {what}. Take it out and try again.", { what: (data.rules || []).map((r) => t(r)).join(', ') + (data.files?.length ? ` (${data.files.join(', ')})` : '') })
     : data.message || t('That did not send. Try again.'))
-  const sendAtTime = async (channel: string, at: string, text?: string) => {
-    const body = (text ?? draft).trim()
+  const sendAtTime = async (channel: string, when: { at: string } | { command: string }) => {
+    if (uploads.items.length) { setProblem(t('A scheduled message cannot carry files yet.')); return }
+    const parsed = 'command' in when ? parseScheduleCommand(when.command) : { at: when.at, text: draft.trim() }
+    if (!parsed) {
+      setProblem(t('Try /schedule 30m …, /schedule 2h …, /schedule tomorrow … or /schedule monday …'))
+      return
+    }
+    const { at, text: body } = parsed
     if (!body) return
     // Said, not dropped: a scheduled message would go without its quote.
     if (replyingTo?.view === channel) { setProblem(t('A scheduled message cannot be a reply yet.')); return }
-    const res = await fetch(`${api.httpBase}/channels/messages`, {
-      method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' },
-      body: JSON.stringify({ orgId: api.orgId, channel, body, sendAt: at }),
-    }).catch(() => null)
-    const data = res ? await res.json().catch(() => ({})) : {}
-    if (!res?.ok) { setProblem(refusal(data)); return }
-    clearDraftOf(channel)
-    setScheduled((prev) => [...prev, data.scheduled].sort((a, b) => a.sendAt.localeCompare(b.sendAt)))
-    note(channel, t('Scheduled for {when}.', { when: new Date(data.scheduled.sendAt).toLocaleString(locale, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }))
+    const key = draftKey(channel)
+    if (scheduling.current.has(key)) return
+    scheduling.current.add(key)
+    setProblem(null)
+    try {
+      const res = await fetch(`${api.httpBase}/channels/messages`, {
+        method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ orgId: api.orgId, channel, body, sendAt: at }),
+      }).catch(() => null)
+      const data = res ? await res.json().catch(() => ({})) : {}
+      if (cacheScope.current !== messageCache) return
+      if (!res?.ok || !data.scheduled) { setProblem(refusal(data)); return }
+      try {
+        const kept = draftView.current === channel ? boxes.current.draft : localStorage.getItem(key)
+        if (kept === draft) clearDraftOf(channel)
+      } catch { /* A newer or inaccessible draft is retained. */ }
+      setScheduled((prev) => [...prev, data.scheduled].sort((a, b) => a.sendAt.localeCompare(b.sendAt)))
+      note(channel, t('Scheduled for {when}.', { when: new Date(data.scheduled.sendAt).toLocaleString(locale, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }))
+    } finally {
+      scheduling.current.delete(key)
+    }
   }
 
   // ---- What you can do to a message ----
@@ -3741,21 +3740,24 @@ export const ClassicList: React.FC<Props> = ({
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.view, messages[current?.view || '']?.length, tick])
-  // Somebody named you, answered in your thread, or replied to you: the
-  // inbox refreshes.
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const on = (e: Event) => {
-      const m = (e as CustomEvent<ChannelMessage>).detail
-      const toMe = Boolean(m?.replyTo?.authorRef && m.replyTo.authorRef === membersRef.current.find((x) => x.mine)?.ref)
-      if (m?.deleted) { void loadThreads(); return }
-      if (!m || m.mine || (!m.parentId && !toMe && !/[@＠]/.test(m.body || ''))) return
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(() => { void loadActivity(); if (m.parentId) void loadThreads() }, 800)
-    }
-    window.addEventListener('honmaru:channel-message', on)
-    return () => { window.removeEventListener('honmaru:channel-message', on); if (timer) clearTimeout(timer) }
-  }, [loadActivity, loadThreads])
+  useReplyInboxUpdates<{ thread: ThreadItem | null; items: ActivityItem[] }>({
+    api, fullReads: inboxReads, loadActivity, loadThreads,
+    myRef: () => membersRef.current.find(member => member.mine)?.ref ?? undefined,
+    knowsReply: message => Boolean(threadItems?.some(item => item.parent.id === message.parentId)
+      || activityItems?.some(item => item.message.id === message.id)),
+    prepareUpdate: parentId => {
+      const readReferences = referenceRead()
+      return ({ thread, items }) => {
+        const threadList = thread ? readGuard.threadList([thread]) : []
+        const activityList = readGuard.activity(items, activityKey)
+        readReferences([...threadList.flatMap(item => [item.parent, ...item.replies]), ...activityList.map(item => item.message)])
+        setThreadItems(previous => mergeInboxRows(previous, threadList, item => item.parent.id === parentId, item => item.lastReplyAt, 30))
+        setActivityItems(previous => mergeInboxRows(previous, activityList,
+          item => !item.app && (item.message.parentId || item.message.id) === parentId,
+          item => item.at || item.message.createdAt, 100))
+      }
+    },
+  })
   // Where a notification, a link or a search asked to go, kept until its
   // conversation is in the list. A click that arrives while the list is
   // still being read (a notification from another screen, a window just
@@ -3903,7 +3905,10 @@ export const ClassicList: React.FC<Props> = ({
   // thread — never by leaving the list for the feed.
   const [detailId, setDetailId] = useState<string | null>(null)
   const detail = detailId ? cardsById.get(detailId) : undefined
-  const openCard = (id: string) => { setThread(null); setProfile(null); setSide(null); setDetailId(id) }
+  const openCard = (id: string) => {
+    if (!cardsById.has(id)) { onOpen(id); return }
+    setThread(null); setProfile(null); setSide(null); setDetailId(id)
+  }
 
   // ---- What the header opens ----
   // The journal ("Context"), or the channel's details on one of its tabs.
@@ -4520,6 +4525,14 @@ export const ClassicList: React.FC<Props> = ({
           {c.business && current?.kind !== 'channel' && <span className="slk-where">#{nameOfBusiness(c.business)}</span>}
         </div>
       </div>
+    )
+  }
+
+  const messageAttachment = (cardId?: string | null) => {
+    if (!cardId) return null
+    const card = cardsById.get(cardId)
+    return card ? attachment(card) : (
+      <button type="button" className="slk-made" onClick={() => openCard(cardId)}>{t('→ Decision')}</button>
     )
   }
 
@@ -5231,7 +5244,7 @@ export const ClassicList: React.FC<Props> = ({
                   <>
                     {words(thread.channel, m)}
                     {i > 0 && m.alsoChannel && <div className="slk-also-sent" data-also-sent={m.id}>{t('Also sent to the conversation')}</div>}
-                    {m.cardId && cardsById.get(m.cardId) && attachment(cardsById.get(m.cardId)!)}
+                    {!m.deleted && messageAttachment(m.cardId)}
                     {underneath(thread.channel, m, true)}
                   </>
                 ))}
@@ -5447,13 +5460,12 @@ export const ClassicList: React.FC<Props> = ({
             continue
           }
           if (m.kind === 'ai') {
-            const card = m.cardId ? cardsById.get(m.cardId) : undefined
             out.push(block(m.id, { joined: false, at: m.createdAt, app: 'ai', name: t('Your AI'), badge: t('AI'), msgId: m.id, pinned: m.pinned, mentionsMe: callsMe(m), tools: toolsFor(thread.view!, m), onHold: holdFor(thread.view!, m), onMenu: menuFor(thread.view!, m) },
               <>
                 <div className="slk-text">{rich(shownBody(m).text, m.channel)}</div>
                 {recurringOffer(m)}
                 {translationNote(m)}
-                {card && attachment(card)}
+                {!m.deleted && messageAttachment(m.cardId)}
                 {jams[thread.view!]?.messageId === m.id && jamCard(thread.view!, jams[thread.view!])}
                 {underneath(thread.view!, m)}
               </>))
@@ -5663,7 +5675,7 @@ export const ClassicList: React.FC<Props> = ({
             onShow={() => { setJamShown(true); const th = everything.find((x) => x.view === call.channel); if (th && th.key !== current?.key) choose(th.key) }}
           />
         )}
-        <nav className="slk-tabs" role="tablist" aria-label={t('View')} hidden={harness && !thread.cards.length}>
+        <nav className="slk-tabs" role="tablist" aria-label={t('View')} hidden={harness && !thread.cards.length && !olderDecisions}>
           <button role="tab" aria-selected={tab === 'messages'} className={tab === 'messages' ? 'on' : ''} onClick={() => setTab('messages')}>
             {thread.view ? t('Messages') : t('Activity')}
           </button>
@@ -5712,7 +5724,7 @@ export const ClassicList: React.FC<Props> = ({
         {problem && <p className="cl-problem" role="alert">{problem}</p>}
         {tab === 'decisions' ? (
           <div className="slk-log slk-decisions">
-            {thread.cards.length === 0 && <p className="slk-empty">{t('No decisions here yet.')}</p>}
+            {thread.cards.length === 0 && !olderDecisions && <p className="slk-empty">{t('No decisions here yet.')}</p>}
             {(['waiting', 'decided'] as const).map((group) => {
               const list = thread.cards.filter((c) => (group === 'waiting' ? c.status === 'pending' : c.status !== 'pending'))
               if (!list.length) return null
@@ -5756,6 +5768,7 @@ export const ClassicList: React.FC<Props> = ({
                 </section>
               )
             })}
+            {olderDecisions}
           </div>
         ) : (
         <div className={thread.view ? 'slk-log with-typing' : 'slk-log'} ref={logAt} onScroll={(e) => {
@@ -5943,7 +5956,7 @@ export const ClassicList: React.FC<Props> = ({
                 {!harness && <button type="button" className="slk-send more" disabled={!draft.trim() || draft.trim().startsWith('/')} onClick={() => setScheduleOpen((o) => !o)} aria-label={t('Schedule message')} title={t('Schedule message')} aria-expanded={scheduleOpen}>
                   <Icon name="chevron-down" size={14} />
                 </button>}
-                {scheduleOpen && <SchedulePicker onPick={(at) => void sendAtTime(thread.view!, at)} onClose={() => setScheduleOpen(false)} />}
+                {scheduleOpen && <SchedulePicker onPick={(at) => void sendAtTime(thread.view!, { at })} onClose={() => setScheduleOpen(false)} />}
               </span>
             </div>
           </form>

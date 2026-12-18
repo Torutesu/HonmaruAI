@@ -421,6 +421,61 @@ final class ChannelRecordTests: XCTestCase {
         XCTAssertNil(refused)
     }
 
+    @MainActor
+    func testChatPhotoReusesItsBytesAfterAddressRotationOnlyWithAValidLease() async throws {
+        let media = ChatMediaURLs()
+        let base = try XCTUnwrap(URL(string: "https://api.example.com"))
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }
+        var downloads: [URL] = []
+        let fetch: (URL) async -> UIImage? = { url in
+            downloads.append(url)
+            return image
+        }
+        let now = Date().timeIntervalSince1970 * 1000
+        func file(_ url: String, expires: Double) -> ChatFile {
+            ChatFile(id: "f_photo", name: "photo.png", type: "image/png", size: 200,
+                     width: 1, height: 1, url: url, expiresAt: expires)
+        }
+
+        let original = await media.photo(file("/files/photo?s=one", expires: now + 60_000), base: base, fetch: fetch)
+        let expired = await media.photo(file("/files/photo?s=one", expires: now - 1), base: base, fetch: fetch)
+        let renewed = file("/files/photo?s=two", expires: now + 120_000)
+        let reused = await media.photo(renewed, base: base, fetch: fetch)
+        XCTAssertTrue(original === image)
+        XCTAssertNil(expired)
+        XCTAssertTrue(reused === image)
+        XCTAssertEqual(downloads.count, 1)
+
+        media.reset()
+        let reopened = await media.photo(renewed, base: base, fetch: fetch)
+        XCTAssertTrue(reopened === image)
+        XCTAssertEqual(downloads.count, 2)
+    }
+
+    @MainActor
+    func testPhotoPreviewRequiresAnUnexpiredAddressAndActiveSession() throws {
+        let media = ChatMediaURLs()
+        let base = try XCTUnwrap(URL(string: "https://api.example.com"))
+        let now = Date().timeIntervalSince1970 * 1000
+        var file = ChatFile(id: "f_photo", name: "photo.png", type: "image/png", size: 200,
+                            width: 1, height: 1, url: "/files/photo?s=one", expiresAt: now - 1)
+        XCTAssertNil(media.previewAddress(file, base: base))
+
+        file.expiresAt = now + 60_000
+        XCTAssertNotNil(media.previewAddress(file, base: base))
+        var signedOut = false
+        media.onSessionRejected = { signedOut = true }
+        media.rejectSession()
+        XCTAssertTrue(signedOut)
+        XCTAssertNil(media.previewAddress(file, base: base))
+        XCTAssertNil(media.photoSource(file, base: base))
+
+        file.expiresAt = nil
+        XCTAssertNil(media.previewAddress(file, base: base))
+        media.reset()
+        XCTAssertNotNil(media.previewAddress(file, base: base))
+    }
+
     func testAFailedRenewalIsTriedAgainSoonAndNeverLeftForGood() {
         XCTAssertEqual(ChatMediaURLs.retryDelay(afterFailures: 1), 10)
         XCTAssertEqual(ChatMediaURLs.retryDelay(afterFailures: 2), 20)
@@ -712,6 +767,85 @@ final class ChatOutboxTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: ChatOutbox.key))
         // Signing out takes away every "chat.draft." key, these with them.
         XCTAssertTrue(ChatOutbox.key.hasPrefix("chat.draft."))
+    }
+}
+
+@MainActor
+final class ChatListRefreshTests: XCTestCase {
+    func testTabVisitsShareFreshReadsAndLiveChangesGetAnotherRead() async {
+        var now = ContinuousClock.Instant.now
+        let refresh = ChatListRefresh(now: { now })
+        var overviewReads = 0
+        let readOverview: @MainActor () async -> Bool = {
+            overviewReads += 1
+            return true
+        }
+
+        let first = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        let duplicate = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        await duplicate?.value
+        await first?.value
+        XCTAssertEqual(overviewReads, 1)
+        XCTAssertNil(refresh.request(.overview, policy: .ifStale, read: readOverview))
+
+        var inboxReads = 0
+        let inbox = refresh.request(.inbox, policy: .ifStale) {
+            inboxReads += 1
+            if inboxReads == 1 {
+                _ = refresh.request(.inbox, policy: .changed) {
+                    XCTFail("Live changes should share the running read")
+                    return false
+                }
+            }
+            return true
+        }
+        await inbox?.value
+        XCTAssertEqual(inboxReads, 2)
+        XCTAssertEqual(overviewReads, 1)
+        XCTAssertNil(refresh.request(.inbox, policy: .ifStale) { false })
+
+        let pulled = refresh.request(.overview, policy: .now, read: readOverview)
+        await pulled?.value
+        XCTAssertEqual(overviewReads, 2)
+
+        now = now.advanced(by: .seconds(15))
+        let staleVisit = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        await staleVisit?.value
+        XCTAssertEqual(overviewReads, 3)
+    }
+
+    func testInvalidationRefreshesARecentlyReadList() async {
+        let refresh = ChatListRefresh()
+        var reads = 0
+        let read: @MainActor () async -> Bool = { reads += 1; return true }
+        let beforeJoining = refresh.request(.threads, policy: .ifStale, read: read)
+        await beforeJoining?.value
+        XCTAssertNil(refresh.request(.threads, policy: .ifStale, read: read))
+
+        for list in refresh.requested { refresh.invalidate(list) }
+        let afterJoining = refresh.request(.threads, policy: .ifStale, read: read)
+        XCTAssertNotNil(afterJoining)
+        await afterJoining?.value
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testInvalidatedSnapshotCannotReplaceLocalLaterOrScheduledChanges() async {
+        let refresh = ChatListRefresh()
+        for list: ChatListRefresh.List in [.later, .scheduled] {
+            var reads = 0
+            let first = refresh.request(list, policy: .ifStale) {
+                reads += 1
+                if reads == 1 {
+                    refresh.invalidate(list)
+                    XCTAssertFalse(refresh.canApply(list))
+                } else {
+                    XCTAssertTrue(refresh.canApply(list))
+                }
+                return true
+            }
+            await first?.value
+            XCTAssertEqual(reads, 2)
+        }
     }
 }
 

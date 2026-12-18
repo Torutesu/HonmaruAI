@@ -89,10 +89,7 @@ struct AppShell: View {
         .task(id: appState.activeSessionID) {
             guard appState.isAuthenticated else { return }
             composer.bind(to: appState)
-            chat.bind(appState)
             guard !appState.isGuest else { return }
-            await chat.refresh()
-            await chat.loadInbox()
             await appState.refreshWorkspaceMembers()
             await offerDailyReportIfNeeded()
             while !Task.isCancelled {
@@ -105,11 +102,14 @@ struct AppShell: View {
                 Task { await offerDailyReportIfNeeded() }
             }
         }
-        .onChange(of: appState.currentUser?.teamID) { _, team in
+        .task(id: "\(appState.isAuthenticated)|\(appState.currentUser?.id ?? "")|\(appState.currentUser?.teamID ?? "")") {
+            chat.bind(appState)
+            guard appState.isAuthenticated, !appState.isGuest else { return }
+            // Badges and the channel names in Activity, whichever tab is showing.
+            await chat.loadLists([.overview, .channels, .inbox])
+        }
+        .onChange(of: appState.currentUser?.teamID) { _, _ in
             composer.teamChanged(appState: appState)
-            // The chat emptied itself for the new workspace: its own counts
-            // for the tab bar, whichever tab is showing.
-            if team != nil && !appState.isGuest { Task { await chat.refresh() } }
         }
         // A notification: its workspace, then its conversation or its card.
         // Also on appearing, for the tap that launched the app.

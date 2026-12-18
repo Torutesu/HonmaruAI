@@ -702,20 +702,25 @@ function AccountApp() {
     return () => window.removeEventListener('storage', on)
   }, [])
 
-  // A workspace's login rules ended this sign-in (utils/authGuard): out,
-  // with the reason, to sign in again.
+  // The server ended this sign-in. Use the regular sign-out cleanup.
   useEffect(() => {
     const on = (event: Event) => {
-      const detail = (event as CustomEvent<{ base?: string }>).detail
+      const detail = (event as CustomEvent<{ base?: string; orgId?: string }>).detail
       if (detail?.base) {
         try { if (new URL(detail.base).origin !== new URL(httpBase(host)).origin) return } catch { return }
       }
       if (!sameSession({ server: httpBase(host), token: sessionToken, user: userId, org: orgId })) return
-      setSignedOutWhy(t("This workspace's login rules ask you to sign in again."))
+      const rejected = event.type === 'honmaru:session-rejected'
+      if (rejected && detail?.orgId !== orgId) return
+      setSignedOutWhy(t(rejected ? 'Sign in again' : "This workspace's login rules ask you to sign in again."))
       logout(true)
     }
     window.addEventListener('honmaru:session-policy', on)
-    return () => window.removeEventListener('honmaru:session-policy', on)
+    window.addEventListener('honmaru:session-rejected', on)
+    return () => {
+      window.removeEventListener('honmaru:session-policy', on)
+      window.removeEventListener('honmaru:session-rejected', on)
+    }
   })
 
   if (restoring) return <div className="screen"><div className="screen-body boot-body">

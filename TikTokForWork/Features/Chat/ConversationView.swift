@@ -157,6 +157,9 @@ struct ConversationView: View {
                     if highlight == id { withAnimation { highlight = nil } }
                 }
             }
+            .task(id: "\(appState.currentUser?.id ?? "")|\(appState.currentUser?.teamID ?? "")") {
+                await store.loadLists([.emoji, .userGroups, .scheduled])
+            }
             // Read again in another workspace: one channel name can be two
             // workspaces' conversations.
             .task(id: "\(appState.currentUser?.id ?? "")|\(appState.currentUser?.teamID ?? "")|\(view)|\(thread ?? "")|\(jump ?? "")") {
