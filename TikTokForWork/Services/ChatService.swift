@@ -523,10 +523,11 @@ enum ChatService {
     struct FreshFile: Decodable { let url: String; let expiresAt: Double }
     static func freshFileURLs(orgId: String, ids: [String], base: URL) async throws -> [String: FreshFile] {
         struct R: Decodable { let files: [String: FreshFile] }
-        return try await call("POST", "/media/urls", base: base, body: ["orgId": orgId, "ids": ids], as: R.self).files
+        // The renewer fences its own sign-out to the account that asked.
+        return try await call("POST", "/media/urls", base: base, body: ["orgId": orgId, "ids": ids], reportSessionPolicy: false, as: R.self).files
     }
 
-    static func call<T: Decodable>(_ method: String, _ path: String, base: URL, query: [String: String] = [:], body: [String: Any]? = nil, timeout: TimeInterval = 20, as type: T.Type) async throws -> T {
+    static func call<T: Decodable>(_ method: String, _ path: String, base: URL, query: [String: String] = [:], body: [String: Any]? = nil, timeout: TimeInterval = 20, reportSessionPolicy: Bool = true, as type: T.Type) async throws -> T {
         guard let token = SessionStore.sessionToken else { throw Failure.notSignedIn }
         var components = URLComponents(url: base, resolvingAgainstBaseURL: true)
         components?.path = path
@@ -551,7 +552,7 @@ enum ChatService {
             #if SHARE_EXTENSION
             if http.statusCode == 401 { throw Failure.notSignedIn }
             #else
-            SessionPolicy.noticeIfEnded(status: http.statusCode, data: data)
+            if reportSessionPolicy { SessionPolicy.noticeIfEnded(status: http.statusCode, data: data) }
             if http.statusCode == 401 && !Reauth.isAsked(status: 401, data: data) { throw Failure.notSignedIn }
             #endif
             if http.statusCode == 409 || http.statusCode == 422, let said = try? JSONDecoder().decode(DataRuleAnswer.self, from: data),

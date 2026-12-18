@@ -127,6 +127,23 @@ test("an address altered, from another key, or out of its window opens nothing",
   expect(await verifyFileUrl(ON, new URL(old.url))).toMatchObject({ orgId: ORG, id: up.file.id });
 });
 
+test("a photo address stays the same within its window and expires on schedule", async () => {
+  const { file } = await (await upload(mika, "b:cafe")).json();
+  const photo = { orgId: ORG, id: file.id, type: file.type, name: file.name };
+  const windowMs = WINDOW_SECONDS * 1000;
+  const start = Math.floor(Date.now() / windowMs) * windowMs;
+  const first = await signFileUrl(ON, photo, start);
+  expect(await signFileUrl(ON, photo, start + windowMs - 1)).toEqual(first);
+  const next = await signFileUrl(ON, photo, start + windowMs);
+  expect(next.url).not.toBe(first.url);
+
+  const before = await fetchMedia(first.url, {}, first.expiresAt - 1000);
+  expect(before.status).toBe(200);
+  expect(before.headers.get("cache-control")).toBe("private, max-age=1");
+  expect((await fetchMedia(first.url, {}, first.expiresAt)).status).toBe(404);
+  expect((await fetchMedia(next.url, {}, first.expiresAt)).status).toBe(200);
+});
+
 test("anything not shown is a download from the media origin too", async () => {
   const up = await (await upload(mika, "b:cafe", { name: "page.html", type: "text/html", bytes: enc("<script>alert(1)</script>") })).json();
   const res = await fetchMedia(up.file.url);

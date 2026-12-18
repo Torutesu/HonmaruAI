@@ -86,6 +86,17 @@ test('account deletion and browser unload do not silently lose pending changes',
   act(()=>ui.tree.unmount())
 })
 
+test('a rejected media session follows the forced sign-out path for its workspace',async()=>{
+  const ui=await setup(),pending=pendingQueue()
+  await act(async()=>ui.fire('honmaru:session-rejected',{type:'honmaru:session-rejected',detail:{base:'http://synthetic.invalid',orgId:'other'}}))
+  expect(ui.values.get('sessionToken')).toBe('old-token')
+  await act(async()=>ui.fire('honmaru:session-rejected',{type:'honmaru:session-rejected',detail:{base:'http://synthetic.invalid',orgId:'org'}}))
+  expect(ui.values.has('sessionToken')).toBe(false)
+  expect(pending.aborted).toBe(true)
+  expect(ui.confirm).not.toHaveBeenCalled()
+  act(()=>ui.tree.unmount())
+})
+
 test('forced policy logout cancels pending work without offering to remain signed in',async()=>{
   const ui=await setup(),pending=pendingQueue()
   await act(async()=>ui.fire('honmaru:session-policy',{}))
