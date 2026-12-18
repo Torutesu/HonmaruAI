@@ -770,6 +770,85 @@ final class ChatOutboxTests: XCTestCase {
     }
 }
 
+@MainActor
+final class ChatListRefreshTests: XCTestCase {
+    func testTabVisitsShareFreshReadsAndLiveChangesGetAnotherRead() async {
+        var now = ContinuousClock.Instant.now
+        let refresh = ChatListRefresh(now: { now })
+        var overviewReads = 0
+        let readOverview: @MainActor () async -> Bool = {
+            overviewReads += 1
+            return true
+        }
+
+        let first = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        let duplicate = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        await duplicate?.value
+        await first?.value
+        XCTAssertEqual(overviewReads, 1)
+        XCTAssertNil(refresh.request(.overview, policy: .ifStale, read: readOverview))
+
+        var inboxReads = 0
+        let inbox = refresh.request(.inbox, policy: .ifStale) {
+            inboxReads += 1
+            if inboxReads == 1 {
+                _ = refresh.request(.inbox, policy: .changed) {
+                    XCTFail("Live changes should share the running read")
+                    return false
+                }
+            }
+            return true
+        }
+        await inbox?.value
+        XCTAssertEqual(inboxReads, 2)
+        XCTAssertEqual(overviewReads, 1)
+        XCTAssertNil(refresh.request(.inbox, policy: .ifStale) { false })
+
+        let pulled = refresh.request(.overview, policy: .now, read: readOverview)
+        await pulled?.value
+        XCTAssertEqual(overviewReads, 2)
+
+        now = now.advanced(by: .seconds(15))
+        let staleVisit = refresh.request(.overview, policy: .ifStale, read: readOverview)
+        await staleVisit?.value
+        XCTAssertEqual(overviewReads, 3)
+    }
+
+    func testInvalidationRefreshesARecentlyReadList() async {
+        let refresh = ChatListRefresh()
+        var reads = 0
+        let read: @MainActor () async -> Bool = { reads += 1; return true }
+        let beforeJoining = refresh.request(.threads, policy: .ifStale, read: read)
+        await beforeJoining?.value
+        XCTAssertNil(refresh.request(.threads, policy: .ifStale, read: read))
+
+        for list in refresh.requested { refresh.invalidate(list) }
+        let afterJoining = refresh.request(.threads, policy: .ifStale, read: read)
+        XCTAssertNotNil(afterJoining)
+        await afterJoining?.value
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testInvalidatedSnapshotCannotReplaceLocalLaterOrScheduledChanges() async {
+        let refresh = ChatListRefresh()
+        for list: ChatListRefresh.List in [.later, .scheduled] {
+            var reads = 0
+            let first = refresh.request(list, policy: .ifStale) {
+                reads += 1
+                if reads == 1 {
+                    refresh.invalidate(list)
+                    XCTAssertFalse(refresh.canApply(list))
+                } else {
+                    XCTAssertTrue(refresh.canApply(list))
+                }
+                return true
+            }
+            await first?.value
+            XCTAssertEqual(reads, 2)
+        }
+    }
+}
+
 /// What the chat store does when the server cannot be reached. With no
 /// session on the phone every request fails before it leaves it.
 @MainActor
