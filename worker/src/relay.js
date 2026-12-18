@@ -7,7 +7,7 @@ import {
 } from "./agui/adapter.js";
 import { toolCallResult, runError, custom as customEvent } from "./agui/events.js";
 import {
-  loadStore, saveCard, removeCard, loadContexts, saveContext,
+  loadStore, loadJoinStore, saveCard, removeCard, loadContexts, saveContext,
   getSession, getCard, getUserByLogin, upsertBusiness, businessSlug, getMemberProfile,
   isOrgMemberLogin,
 } from "./db.js";
@@ -661,7 +661,7 @@ export class OrgRelay {
       // The session's row (its hash, never the token) names this device, so
       // signing that one session out closes this socket and no other.
       ws.serializeAttachment({ ...current, joins, userId, githubId: String(session.github_id), agui, authed: true, guest, deadline: deadline || null, session: session.token, checkedAt });
-      const store = await loadStore(this.db, orgId);
+      const store = await loadJoinStore(this.db, orgId);
       // A guest's feed is the decisions they are on, nobody else's; nobody's
       // feed carries another person's personal cards, or a private channel's
       // cards to someone outside it (mayReadCard, as the HTTP routes).

@@ -8,6 +8,7 @@ import { useT, t as tt } from '../utils/i18n'
 interface Props {
   pending: DecisionCard[]
   decided: DecisionCard[]
+  olderDecisions?: React.ReactNode
   businesses: Business[]
   selectedId: string | null
   onSelect: (cardId: string) => void
@@ -61,7 +62,7 @@ const Row: React.FC<{ card: DecisionCard; meta: string; tone?: string; locale: s
 /// what you decided lately, one line each, with a search box on top. Pick a
 /// row and the card opens beside it. On a phone none of this renders — the
 /// card is the screen there, and this is what the screen would cover.
-export const Inbox: React.FC<Props> = ({ pending, decided, businesses, selectedId, onSelect }) => {
+export const Inbox: React.FC<Props> = ({ pending, decided, olderDecisions, businesses, selectedId, onSelect }) => {
   const t = useT()
   const locale = getLocale()
   const [query, setQuery] = useState('')
@@ -92,7 +93,9 @@ export const Inbox: React.FC<Props> = ({ pending, decided, businesses, selectedI
       .some((s) => (s || '').toLowerCase().includes(q))
   }
   const waiting = pending.filter(matches)
-  const done = decided.filter(matches).slice(0, 40)
+  const [decidedLimit, setDecidedLimit] = useState(40)
+  const matchingDecisions = decided.filter(matches)
+  const done = matchingDecisions.slice(0, decidedLimit)
 
   return (
     <aside className="inbox" aria-label={t('Inbox')}>
@@ -172,6 +175,9 @@ export const Inbox: React.FC<Props> = ({ pending, decided, businesses, selectedI
           </ul>
         </>
       )}
+      {matchingDecisions.length > decidedLimit
+        ? <button type="button" className="pill-btn" onClick={() => setDecidedLimit((limit) => limit + 40)}>{t('Load more')}</button>
+        : !stale && olderDecisions}
     </aside>
   )
 }

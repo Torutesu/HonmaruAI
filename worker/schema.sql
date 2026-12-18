@@ -1675,6 +1675,8 @@ CREATE TABLE IF NOT EXISTS app_connection_tombstones (
 CREATE INDEX IF NOT EXISTS idx_sessions_github ON sessions(github_id);
 CREATE INDEX IF NOT EXISTS idx_memberships_user ON memberships(user_github_id);
 CREATE INDEX IF NOT EXISTS idx_cards_org_created ON cards(org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_cards_recent_decided ON cards (org_id, COALESCE(julianday(decided_at), julianday(json_extract(data, '$.decision.decidedAt')), julianday(created_at), 0) DESC, card_id DESC) WHERE COALESCE(status, json_extract(data, '$.status'), 'pending') <> 'pending';
+CREATE INDEX IF NOT EXISTS idx_cards_legacy_pending ON cards (org_id) WHERE status IS NULL AND COALESCE(json_extract(data, '$.status'), 'pending') = 'pending';
 /* Daily report drafts, which the 15-minute cron looks for (dailyReport.js).
    Partial, so a card that is not a draft costs nothing here. */
 CREATE INDEX IF NOT EXISTS idx_cards_daily_draft ON cards(created_at) WHERE json_extract(data, '$.dailyReport.status') = 'draft';

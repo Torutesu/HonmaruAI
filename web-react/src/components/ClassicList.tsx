@@ -147,6 +147,7 @@ interface Props {
   pending: DecisionCard[]
   sent: DecisionCard[]
   decided: DecisionCard[]
+  olderDecisions?: React.ReactNode
   businesses: Business[]
   presence: Presence
   onOpen: (cardId: string) => void
@@ -364,7 +365,7 @@ function when(iso?: string): string {
 /// the relay's, not invented. On a phone it is one pane at a time: the
 /// sidebar, then the conversation with a way back.
 export const ClassicList: React.FC<Props> = ({
-  linkedFile = null, jamStates, harness = false, newRequest = 0, homeRequest = 0, sourceAppId = null, sourceAppSection, sourceAppDraft, linkedThreadId = null, userId, translationEnabled = null, translationPreferenceRevision = 0, orgName, pending, sent, decided, businesses, presence,
+  linkedFile = null, jamStates, harness = false, newRequest = 0, homeRequest = 0, sourceAppId = null, sourceAppSection, sourceAppDraft, linkedThreadId = null, userId, translationEnabled = null, translationPreferenceRevision = 0, orgName, pending, sent, decided, olderDecisions, businesses, presence,
   onOpen, onNudge, onDecide, api, onSearch, onCompose, onTellAI, onDeleteCard, onViewChange, onOpenRecord, onImmersive, renderCard, onWorkspace, onApps, onWorkflow, workspaceMenu,
   onCreateRoom, onCreateChannel, onRenameChannel, onDeleteChannel, onOpenScreen, onOpenAgentProfile, onPlaces, onStatus, statusOpen, active = true,
 }) => {
@@ -3904,7 +3905,10 @@ export const ClassicList: React.FC<Props> = ({
   // thread — never by leaving the list for the feed.
   const [detailId, setDetailId] = useState<string | null>(null)
   const detail = detailId ? cardsById.get(detailId) : undefined
-  const openCard = (id: string) => { setThread(null); setProfile(null); setSide(null); setDetailId(id) }
+  const openCard = (id: string) => {
+    if (!cardsById.has(id)) { onOpen(id); return }
+    setThread(null); setProfile(null); setSide(null); setDetailId(id)
+  }
 
   // ---- What the header opens ----
   // The journal ("Context"), or the channel's details on one of its tabs.
@@ -4521,6 +4525,14 @@ export const ClassicList: React.FC<Props> = ({
           {c.business && current?.kind !== 'channel' && <span className="slk-where">#{nameOfBusiness(c.business)}</span>}
         </div>
       </div>
+    )
+  }
+
+  const messageAttachment = (cardId?: string | null) => {
+    if (!cardId) return null
+    const card = cardsById.get(cardId)
+    return card ? attachment(card) : (
+      <button type="button" className="slk-made" onClick={() => openCard(cardId)}>{t('→ Decision')}</button>
     )
   }
 
@@ -5232,7 +5244,7 @@ export const ClassicList: React.FC<Props> = ({
                   <>
                     {words(thread.channel, m)}
                     {i > 0 && m.alsoChannel && <div className="slk-also-sent" data-also-sent={m.id}>{t('Also sent to the conversation')}</div>}
-                    {m.cardId && cardsById.get(m.cardId) && attachment(cardsById.get(m.cardId)!)}
+                    {!m.deleted && messageAttachment(m.cardId)}
                     {underneath(thread.channel, m, true)}
                   </>
                 ))}
@@ -5448,13 +5460,12 @@ export const ClassicList: React.FC<Props> = ({
             continue
           }
           if (m.kind === 'ai') {
-            const card = m.cardId ? cardsById.get(m.cardId) : undefined
             out.push(block(m.id, { joined: false, at: m.createdAt, app: 'ai', name: t('Your AI'), badge: t('AI'), msgId: m.id, pinned: m.pinned, mentionsMe: callsMe(m), tools: toolsFor(thread.view!, m), onHold: holdFor(thread.view!, m), onMenu: menuFor(thread.view!, m) },
               <>
                 <div className="slk-text">{rich(shownBody(m).text, m.channel)}</div>
                 {recurringOffer(m)}
                 {translationNote(m)}
-                {card && attachment(card)}
+                {!m.deleted && messageAttachment(m.cardId)}
                 {jams[thread.view!]?.messageId === m.id && jamCard(thread.view!, jams[thread.view!])}
                 {underneath(thread.view!, m)}
               </>))
@@ -5664,7 +5675,7 @@ export const ClassicList: React.FC<Props> = ({
             onShow={() => { setJamShown(true); const th = everything.find((x) => x.view === call.channel); if (th && th.key !== current?.key) choose(th.key) }}
           />
         )}
-        <nav className="slk-tabs" role="tablist" aria-label={t('View')} hidden={harness && !thread.cards.length}>
+        <nav className="slk-tabs" role="tablist" aria-label={t('View')} hidden={harness && !thread.cards.length && !olderDecisions}>
           <button role="tab" aria-selected={tab === 'messages'} className={tab === 'messages' ? 'on' : ''} onClick={() => setTab('messages')}>
             {thread.view ? t('Messages') : t('Activity')}
           </button>
@@ -5713,7 +5724,7 @@ export const ClassicList: React.FC<Props> = ({
         {problem && <p className="cl-problem" role="alert">{problem}</p>}
         {tab === 'decisions' ? (
           <div className="slk-log slk-decisions">
-            {thread.cards.length === 0 && <p className="slk-empty">{t('No decisions here yet.')}</p>}
+            {thread.cards.length === 0 && !olderDecisions && <p className="slk-empty">{t('No decisions here yet.')}</p>}
             {(['waiting', 'decided'] as const).map((group) => {
               const list = thread.cards.filter((c) => (group === 'waiting' ? c.status === 'pending' : c.status !== 'pending'))
               if (!list.length) return null
@@ -5757,6 +5768,7 @@ export const ClassicList: React.FC<Props> = ({
                 </section>
               )
             })}
+            {olderDecisions}
           </div>
         ) : (
         <div className={thread.view ? 'slk-log with-typing' : 'slk-log'} ref={logAt} onScroll={(e) => {
