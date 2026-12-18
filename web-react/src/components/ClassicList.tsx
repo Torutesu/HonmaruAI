@@ -4297,7 +4297,13 @@ export const ClassicList: React.FC<Props> = ({
   useEffect(() => {
     const el = logEl
     if (!el) return
-    const settle = () => { if (keepHeld(el)) return; if (pinned.current && keepScroll.current === null) el.scrollTop = el.scrollHeight }
+    // Back at the bottom without a scroll (a taller window, a row taken out):
+    // no scroll event comes to put "Jump to present" away.
+    const settle = () => {
+      if (keepHeld(el) || keepScroll.current !== null) return
+      if (pinned.current) el.scrollTop = el.scrollHeight
+      else if (isAtBottom(el)) { pinned.current = true; setReadingUp(null) }
+    }
     const onScroll = () => { pinned.current = isAtBottom(el) }
     const letGo = (event?: Event) => {
       held.current = null
