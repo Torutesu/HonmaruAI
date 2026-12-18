@@ -68,6 +68,8 @@ const FLAG_REASONS: Array<{ id: FlagReason; label: string }> = [
 ]
 
 const SWIPE_THRESHOLD = 96
+const TRACKPAD_SWIPE_THRESHOLD = 180
+const TRACKPAD_SWIPE_PAUSE = 140
 
 /// What kind of thing this card is. English keys, translated where they are
 /// read — the card wore the raw type ("notification") in any language before.
@@ -342,7 +344,8 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
 
   // The card leaves the way it was decided: off to the right for yes, to
   // the left for no, turning as it goes — then the decision is sent. Every
-  // way of deciding goes through here: a drag, a flick, a button, a key.
+  // way of deciding goes through here: a drag, a flick, a trackpad swipe,
+  // a button, a key.
   const [flying, setFlying] = useState<'approve' | 'decline' | null>(null)
   const decide = useCallback((action: string, optionId?: string) => {
     if (decided || flying) return
@@ -367,7 +370,6 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
   const last = useRef<{ x: number; t: number }[]>([])
   // A draft that has to be posted cannot be swiped away.
   const mustPost = awaitsPost(card)
-  // A swipe starts with contact on the card. Wheel events are for scrolling.
   const onPointerDown = (e: React.PointerEvent) => {
     if (decided || flying || mustPost) return
     // A report is read, and its words can be selected; dragging across one
@@ -394,6 +396,35 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
     release(dx, speed)
   }
 
+  const surface = useRef<HTMLElement>(null)
+  const wheel = useRef<{ distance: number; samples: number; rejected: boolean; timer?: ReturnType<typeof setTimeout> } | null>(null)
+  const onWheel = (e: React.WheelEvent) => {
+    if (decided || flying || mustPost) return
+    const gesture = wheel.current ?? { distance: 0, samples: 0, rejected: false, timer: undefined }
+    const el = surface.current
+    // Only the card's bare surface can take a swipe. A scroll that touches
+    // content or turns diagonal stays a scroll until the fingers pause.
+    if (!el || e.target !== el || el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight
+      || start.current || e.defaultPrevented || e.ctrlKey || e.shiftKey || e.deltaMode !== 0
+      || Math.abs(e.deltaX) <= 3 * Math.abs(e.deltaY)) {
+      gesture.rejected = true
+    }
+    gesture.distance -= e.deltaX
+    gesture.samples++
+    clearTimeout(gesture.timer)
+    gesture.timer = setTimeout(() => {
+      wheel.current = null
+      if (gesture.rejected || start.current || gesture.samples < 2 || Math.abs(gesture.distance) < TRACKPAD_SWIPE_THRESHOLD) return
+      if (gesture.distance > 0) decide(yes)
+      else if (!isFyi(card)) decide('decline')
+    }, TRACKPAD_SWIPE_PAUSE)
+    wheel.current = gesture
+  }
+  useEffect(() => () => {
+    clearTimeout(wheel.current?.timer)
+    wheel.current = null
+  }, [decide, mustPost, yes])
+
   const hint = flying || (dx > 24 ? 'approve' : dx < -24 ? 'decline' : null)
   // How sure the gesture looks, 0 to 1: the stamp's ink.
   const certainty = flying ? 1 : Math.min(1, Math.abs(dx) / SWIPE_THRESHOLD)
@@ -408,9 +439,11 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onWheel={onWheel}
     >
       <div className="page-inner">
         <article
+          ref={surface}
           className={`card${decided || mustPost ? '' : ' swipeable'}`}
           aria-label={title}
           style={cardStyle}
