@@ -21,8 +21,16 @@ export const IMAGE_RETRY_DELAYS = [15_000, 60_000]
 interface State { url: string | null; failed: boolean; tries: number }
 
 // ponytail: kept for the page's life; a reload asks every address afresh.
-const failedTries = new Map<string, number>()
+interface Failure { tries: number; at: number }
+const failures = new Map<string, Failure>()
 const asking = new Map<string, Promise<boolean>>()
+/// Every face showing an address, told when it comes back: one face's
+/// retry succeeding brings back every other face with that photo.
+const waiting = new Map<string, Set<() => void>>()
+/// A face drawn anew after the retries ran out asks once more, out of
+/// sight, if the last ask is at least this old: a photo put back shows
+/// again in a newly opened thread, without each remount asking.
+export const IMAGE_RECHECK_AFTER = 60_000
 
 /// Whether the picture at `url` loads, asked once however many faces wait.
 function probe(url: string): Promise<boolean> {
@@ -41,8 +49,10 @@ function probe(url: string): Promise<boolean> {
   return answer
 }
 
-const fresh = (url: string | null): State =>
-  ({ url, failed: url !== null && failedTries.has(url), tries: (url && failedTries.get(url)) || 0 })
+const fresh = (url: string | null): State => {
+  const failure = url ? failures.get(url) : undefined
+  return { url, failed: Boolean(failure), tries: failure?.tries || 0 }
+}
 
 export function useImageRetry(url: string | null | undefined, delays: number[] = IMAGE_RETRY_DELAYS) {
   const key = url || null
@@ -53,25 +63,37 @@ export function useImageRetry(url: string | null | undefined, delays: number[] =
 
   useEffect(() => {
     if (!current.failed || !key) return
-    let live = true
+    const back = () => setState((s) => (s.url === key && s.failed ? { ...s, failed: false, tries: s.tries + 1 } : s))
+    const faces = waiting.get(key) ?? new Set()
+    waiting.set(key, faces.add(back))
     const retry = () => {
       void probe(key).then((ok) => {
-        if (ok) failedTries.delete(key)
-        else failedTries.set(key, current.tries + 1)
-        if (live) setState((s) => (s.url === key && s.failed ? { ...s, failed: !ok, tries: s.tries + 1 } : s))
+        if (ok) {
+          failures.delete(key)
+          for (const face of [...(waiting.get(key) ?? [])]) face()
+          return
+        }
+        failures.set(key, { tries: current.tries + 1, at: Date.now() })
+        setState((s) => (s.url === key && s.failed && s.tries === current.tries ? { ...s, tries: s.tries + 1 } : s))
       })
     }
     const page = typeof window === 'undefined' ? null : window
     page?.addEventListener?.('online', retry)
-    const delay = delays[current.tries]
+    const last = failures.get(key)?.at ?? 0
+    const delay = delays[current.tries] ?? (Date.now() - last >= IMAGE_RECHECK_AFTER ? 0 : undefined)
     const timer = delay === undefined ? undefined : setTimeout(retry, delay)
-    return () => { live = false; page?.removeEventListener?.('online', retry); if (timer !== undefined) clearTimeout(timer) }
+    return () => {
+      faces.delete(back)
+      if (!faces.size) waiting.delete(key)
+      page?.removeEventListener?.('online', retry)
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }, [key, current.failed, current.tries, delays])
 
   const onError = useCallback(() => {
     setState((s) => {
       if (s.url !== key) return s
-      if (key && !failedTries.has(key)) failedTries.set(key, s.tries)
+      if (key && !failures.has(key)) failures.set(key, { tries: s.tries, at: Date.now() })
       return { ...s, failed: true }
     })
   }, [key])

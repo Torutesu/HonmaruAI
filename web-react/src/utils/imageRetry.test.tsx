@@ -80,6 +80,50 @@ describe('a face', () => {
     act(() => tree.unmount())
   })
 
+  it('brings back every face with the photo when one face finds it again', async () => {
+    vi.useFakeTimers()
+    loads = false
+    vi.stubGlobal('Image', FakeImage)
+    let first!: ReactTestRenderer
+    act(() => { first = create(<Avatar name="Cy" url="https://images.test/c.png" />) })
+    fail(first)
+    for (const wait of [15_000, 60_000]) { act(() => { vi.advanceTimersByTime(wait) }); await settle() }
+    expect(imgs(first)).toHaveLength(0)
+    loads = true
+    act(() => { vi.advanceTimersByTime(60_000) })
+    let second!: ReactTestRenderer
+    act(() => { second = create(<Avatar name="Cy" url="https://images.test/c.png" />) })
+    act(() => { vi.advanceTimersByTime(0) })
+    await settle()
+    expect(imgs(second)).toHaveLength(1)
+    expect(imgs(first)).toHaveLength(1)
+    act(() => { first.unmount(); second.unmount() })
+  })
+
+  it('asks again for a newly drawn face only once the last ask is a minute old', async () => {
+    vi.useFakeTimers()
+    loads = false
+    const asked: string[] = []
+    vi.stubGlobal('Image', class extends FakeImage { set src(url: string) { asked.push(url); super.src = url } })
+    let first!: ReactTestRenderer
+    act(() => { first = create(<Avatar name="Di" url="https://images.test/d.png" />) })
+    fail(first)
+    for (const wait of [15_000, 60_000]) { act(() => { vi.advanceTimersByTime(wait) }); await settle() }
+    expect(asked).toHaveLength(2)
+    let soon!: ReactTestRenderer
+    act(() => { soon = create(<Avatar name="Di" url="https://images.test/d.png" />) })
+    await settle()
+    expect(asked).toHaveLength(2)
+    act(() => { vi.advanceTimersByTime(60_000) })
+    let later!: ReactTestRenderer
+    act(() => { later = create(<Avatar name="Di" url="https://images.test/d.png" />) })
+    act(() => { vi.advanceTimersByTime(0) })
+    await settle()
+    expect(asked).toHaveLength(3)
+    expect(imgs(later)).toHaveLength(0)
+    act(() => { first.unmount(); soon.unmount(); later.unmount() })
+  })
+
   it('draws every other face with a photo that would not load as the letter at once', () => {
     let first!: ReactTestRenderer
     act(() => { first = create(<Avatar name="Bob" url="https://images.test/gone.png" />) })
