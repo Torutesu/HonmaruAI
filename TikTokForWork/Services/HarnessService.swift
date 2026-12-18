@@ -30,6 +30,13 @@ enum HarnessService {
         let name: String
         let type: String
         let options: [String]?
+
+        var isEditable: Bool {
+            switch type {
+            case "text", "number", "date", "datetime", "select", "checkbox", "url", "person", "email": true
+            default: false
+            }
+        }
     }
 
     struct Table: Decodable, Identifiable {
@@ -41,6 +48,7 @@ enum HarnessService {
     struct Row: Decodable, Identifiable {
         let id: String
         let values: [String: JSONValue]
+        let updatedAt: String
     }
 
     struct Metric: Decodable, Identifiable {
@@ -305,11 +313,17 @@ enum HarnessService {
     static func addRow(table: String, values: [String: Any], orgId: String, base: URL) async throws {
         _ = try await call("POST", "/tables/\(table)/rows", orgId: orgId, base: base, body: ["values": values], as: Done.self)
     }
-    static func updateRow(table: String, row: String, values: [String: Any], orgId: String, base: URL) async throws {
-        _ = try await call("PATCH", "/tables/\(table)/rows/\(row)", orgId: orgId, base: base, body: ["values": values], as: Done.self)
+    static func updateRow(table: String, row: Row, values: [String: Any], orgId: String, base: URL) async throws {
+        guard !values.isEmpty else { return }
+        _ = try await call("PATCH", "/tables/\(table)/rows/\(row.id)", orgId: orgId, base: base,
+                           body: rowUpdateBody(row: row, values: values), as: Done.self)
     }
-    static func deleteRow(table: String, row: String, orgId: String, base: URL) async throws {
-        _ = try await call("DELETE", "/tables/\(table)/rows/\(row)", orgId: orgId, base: base, as: Done.self)
+    static func rowUpdateBody(row: Row, values: [String: Any]) -> [String: Any] {
+        ["values": values, "expectedUpdatedAt": row.updatedAt]
+    }
+    static func deleteRow(table: String, row: Row, orgId: String, base: URL) async throws {
+        _ = try await call("DELETE", "/tables/\(table)/rows/\(row.id)", orgId: orgId, base: base,
+                           query: ["expectedUpdatedAt": row.updatedAt], as: Done.self)
     }
     static func tables(orgId: String, base: URL) async throws -> [Table] {
         struct R: Decodable { let tables: [Table] }
@@ -425,6 +439,22 @@ enum HarnessService {
         return f.string(from: NSNumber(value: n)) ?? String(n)
     }
 
+    /// Compare the draft with the values shown when the editor opened.
+    static func rowValues(columns: [Column], row: Row?, texts: [String: String], flags: [String: Bool]) -> [String: Any] {
+        var values: [String: Any] = [:]
+        for column in columns where column.isEditable {
+            let original = row?.values[column.id]
+            if column.type == "checkbox" {
+                let wasOn = original == .bool(true)
+                let isOn = flags[column.id] ?? wasOn
+                if row == nil || isOn != wasOn { values[column.id] = isOn }
+            } else if let text = texts[column.id], row == nil || text != (original?.text ?? "") {
+                values[column.id] = value(for: column, from: text)
+            }
+        }
+        return values
+    }
+
     /// What a typed field means for its column, in the Worker's terms.
     static func value(for column: Column, from text: String) -> Any {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -443,12 +473,12 @@ enum HarnessService {
     }
 }
 
-/// Any JSON value: a row's cells are text, numbers, dates, booleans or
-/// nothing, by the column.
+/// A row's cells are text, numbers, dates, booleans, links or nothing, by the column.
 enum JSONValue: Codable, Hashable {
     case string(String)
     case number(Double)
     case bool(Bool)
+    case strings([String])
     case null
 
     init(from decoder: Decoder) throws {
@@ -457,6 +487,7 @@ enum JSONValue: Codable, Hashable {
         else if let b = try? c.decode(Bool.self) { self = .bool(b) }
         else if let n = try? c.decode(Double.self) { self = .number(n) }
         else if let s = try? c.decode(String.self) { self = .string(s) }
+        else if let strings = try? c.decode([String].self) { self = .strings(strings) }
         else { self = .null }
     }
 
@@ -466,6 +497,7 @@ enum JSONValue: Codable, Hashable {
         case .string(let s): try c.encode(s)
         case .number(let n): try c.encode(n)
         case .bool(let b): try c.encode(b)
+        case .strings(let strings): try c.encode(strings)
         case .null: try c.encodeNil()
         }
     }
@@ -475,6 +507,7 @@ enum JSONValue: Codable, Hashable {
         case .string(let s): s
         case .number(let n): n.rounded() == n && abs(n) < 1e15 ? String(Int(n)) : String(n)
         case .bool(let b): b ? "✓" : ""
+        case .strings(let strings): strings.joined(separator: ", ")
         case .null: ""
         }
     }
