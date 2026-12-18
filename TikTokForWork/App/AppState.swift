@@ -96,7 +96,9 @@ final class AppState: ObservableObject {
             let named = try? await TeamService.teamName(orgId: orgID, backendBaseURL: base, sessionToken: token)
             guard generation == sessionGeneration, currentUser?.teamID == orgID else { return }
             if let named { workspaceName = named.name; canRenameWorkspace = named.canRename }
-            if githubService.connection == nil {
+            // A joined team that is not the GitHub repository has no repo
+            // graph to load, so its members are the teammates list.
+            if githubService.connection?.repository != orgID {
                 organization = OrganizationGraph(nodes: members.map { OrgNode(id: $0.id, kind: .person, label: "\($0.name) · \($0.role)") }, edges: [])
             }
             membersError = nil
