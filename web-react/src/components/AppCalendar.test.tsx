@@ -25,8 +25,8 @@ test('calendar displays dated and undated records and sends date edits to the ca
   act(() => tree!.root.findByProps({ type: 'month' }).props.onChange({ target: { value: '2028-02' } }))
   expect(JSON.stringify(tree!.toJSON())).toContain('Invoice')
   expect(JSON.stringify(tree!.toJSON())).toContain('Draft')
-  act(() => tree!.root.findAllByProps({ type: 'date' })[0].props.onChange({ target: { value: '2028-03-01' } }))
-  expect(onMove).toHaveBeenCalledWith(dated, '2028-03-01')
+  act(() => tree!.root.findAllByProps({ type: 'date' })[0].props.onBlur({ currentTarget: { value: '2028-03-01', validity: { valid: true } } }))
+  expect(onMove).toHaveBeenCalledExactlyOnceWith(dated, '2028-03-01')
   act(()=>tree!.root.findByProps({'aria-label':'Invoiceの詳細を開く'}).props.onClick())
   expect(onOpen).toHaveBeenCalledWith(dated)
   act(()=>tree!.root.findByProps({'aria-label':'Draftの詳細を開く'}).props.onClick())
@@ -44,6 +44,47 @@ test('calendar formats titles without an open action and keeps preferring text c
   act(()=>tree!.unmount())
 })
 
+test('calendar waits for date entry to finish and discards cancelled or incomplete edits', () => {
+  const onMove = vi.fn()
+  const row = { id: 'r', values: { due: '2028-02-18' }, updatedAt: '' }
+  let tree: ReturnType<typeof create>
+  act(() => { tree = create(<AppCalendar view={{ id: 'v', type: 'calendar', name: 'Calendar', dateColumn: 'due', days: [{ date: '2028-02-18', rows: [row] }] }} table={{ id: 't', name: 'Tasks', columns: [{ id: 'due', name: 'Due', type: 'date' }] }} onMove={onMove} />) })
+  act(() => tree!.root.findByProps({ type: 'month' }).props.onChange({ target: { value: '2028-02' } }))
+  const editor = tree!.root.findByProps({ type: 'date' })
+  const input = {
+    value: row.values.due,
+    validity: { valid: true },
+    blur: () => editor.props.onBlur({ currentTarget: input }),
+  }
+  const change = (value: string) => act(() => {
+    input.value = value
+    editor.props.onChange?.({ target: input, currentTarget: input })
+  })
+  const press = (key: string) => act(() => editor.props.onKeyDown({
+    key, currentTarget: input, preventDefault: vi.fn(), stopPropagation: vi.fn(),
+  }))
+
+  change('2028-02-02')
+  change('2028-02-25')
+  expect(onMove).not.toHaveBeenCalled()
+  press('Escape')
+  expect(input.value).toBe('2028-02-18')
+  act(input.blur)
+  expect(onMove).not.toHaveBeenCalled()
+
+  change('')
+  act(input.blur)
+  expect(onMove).not.toHaveBeenCalled()
+
+  change('0002-02-18')
+  change('2030-02-18')
+  expect(onMove).not.toHaveBeenCalled()
+  press('Enter')
+  act(input.blur)
+  expect(onMove).toHaveBeenCalledExactlyOnceWith(row, '2030-02-18')
+  act(() => tree!.unmount())
+})
+
 test('datetime values round-trip in the selected timezone and calendar edits preserve the instant contract', () => {
   expect(localDateTimeInZone('2028-03-01T00:30:00.000Z','America/Los_Angeles')).toBe('2028-02-29T16:30:00')
   expect(instantFromLocalDateTime('2026-11-01T01:30:00','America/Los_Angeles')).toBe('2026-11-01T08:30:00.000Z')
@@ -52,9 +93,12 @@ test('datetime values round-trip in the selected timezone and calendar edits pre
   let tree:ReturnType<typeof create>
   act(()=>{tree=create(<AppCalendar view={{id:'v',type:'calendar',name:'Calendar',dateColumn:'starts',timeZone:'America/Los_Angeles',days:[{date:'2028-02-29',rows:[row]}]}} table={{id:'t',name:'Events',columns:[{id:'name',name:'Name',type:'text'},{id:'starts',name:'Starts',type:'datetime'}]}} onMove={onMove}/>)})
   act(()=>tree!.root.findByProps({type:'month'}).props.onChange({target:{value:'2028-02'}}))
-  expect(tree!.root.findByProps({type:'datetime-local'}).props.value).toBe('2028-02-29T16:30:00')
-  act(()=>tree!.root.findByProps({type:'datetime-local'}).props.onChange({target:{value:'2028-02-29T17:00:00'}}))
-  expect(onMove).toHaveBeenCalledWith(row,'2028-03-01T01:00:00.000Z')
+  const editor=tree!.root.findByProps({type:'datetime-local'})
+  expect(editor.props.defaultValue).toBe('2028-02-29T16:30:00')
+  act(()=>editor.props.onBlur({currentTarget:{value:'2028-02-29T16:30',validity:{valid:true}}}))
+  expect(onMove).not.toHaveBeenCalled()
+  act(()=>editor.props.onBlur({currentTarget:{value:'2028-02-29T17:00',validity:{valid:true}}}))
+  expect(onMove).toHaveBeenCalledExactlyOnceWith(row,'2028-03-01T01:00:00.000Z')
   expect(JSON.stringify(tree!.toJSON())).toContain('America/Los_Angeles')
   act(()=>tree!.unmount())
 })
