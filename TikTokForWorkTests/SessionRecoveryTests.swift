@@ -20,6 +20,31 @@ final class SessionRecoveryTests: XCTestCase {
         XCTAssertTrue(GitHubServiceError.api(statusCode: 401, message: "Session expired").invalidatesSavedSession)
     }
 
+    func testPermanentGitHubRestoreErrorsRequireSignIn() {
+        XCTAssertTrue(GitHubServiceError.api(statusCode: 404, message: "Not Found").requiresSignInToRestore)
+        XCTAssertTrue(GitHubServiceError.api(statusCode: 403, message: "Repository access forbidden").requiresSignInToRestore)
+        XCTAssertTrue(GitHubServiceError.api(statusCode: 401, message: "Session expired").requiresSignInToRestore)
+        XCTAssertFalse(GitHubServiceError.api(statusCode: 403, message: "API rate limit exceeded").requiresSignInToRestore)
+        XCTAssertFalse(GitHubServiceError.api(statusCode: 502, message: "Bad gateway").requiresSignInToRestore)
+    }
+
+    @MainActor
+    func testReadEligibilityRequiresTheCurrentWorkspacesLiveSnapshot() {
+        let service = DecisionCardService()
+        service.setActiveUser("alice")
+        service.adoptOrganization("acme/app")
+        XCTAssertFalse(service.hasLiveSnapshot(in: "acme/app"))
+
+        service.applySnapshot([:])
+        XCTAssertTrue(service.hasLiveSnapshot(in: "acme/app"))
+        XCTAssertFalse(service.hasLiveSnapshot(in: "acme/other"))
+
+        service.adoptOrganization("acme/other")
+        XCTAssertFalse(service.hasLiveSnapshot(in: "acme/other"))
+        service.reset()
+        XCTAssertFalse(service.hasLiveSnapshot(in: "acme/app"))
+    }
+
     func testRestoreRejectsADifferentAccountEvenWhenItsLoginMatches() {
         XCTAssertTrue(AppState.matchesSavedIdentity(login: "alice", accountID: "123", savedLogin: "alice", savedAccountID: "123"))
         XCTAssertTrue(AppState.matchesSavedIdentity(login: "alice", accountID: "123", savedLogin: "alice", savedAccountID: nil))

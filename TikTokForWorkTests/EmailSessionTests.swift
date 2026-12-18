@@ -18,7 +18,8 @@ final class EmailSessionTests: XCTestCase {
         let data = Data(#"{"login":"member","userId":"account-a","orgId":"primary","orgs":[{"id":"primary"},{"id":"last-used"}]}"#.utf8)
         let restored = try EmailAuthService.decodeRestoredSession(data, status: 200, token: "saved-token")
         XCTAssertEqual(restored.workspace(restoring: "last-used"), "last-used")
-        XCTAssertEqual(restored.workspace(restoring: "removed"), "primary")
+        XCTAssertNil(restored.workspace(restoring: "removed"))
+        XCTAssertEqual(restored.workspace(restoring: nil), "primary")
     }
 
     func testRestoreWithoutMembershipDoesNotInventWorkspace() throws {

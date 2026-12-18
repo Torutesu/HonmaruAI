@@ -103,8 +103,10 @@ private struct CardHomeContent: View {
     /// The feed on screen: every app's card in it has been seen, so the icon
     /// stops counting them, here and on the web.
     private func markAppsSeen() {
-        guard scenePhase == .active, appState.isAuthenticated, !appState.isGuest else { return }
-        AppReads.shared.seen(cards, orgId: appState.currentUser?.teamID, base: appState.backendBaseURL)
+        guard scenePhase == .active, appState.isAuthenticated, !appState.isGuest,
+              appState.connectionState == .connected, let orgID = appState.currentUser?.teamID,
+              service.hasLiveSnapshot(in: orgID) else { return }
+        AppReads.shared.seen(cards, orgId: orgID, base: appState.backendBaseURL)
     }
     private var selectedCard: DecisionCard? { cards.first { $0.id == selectedID } ?? cards.first }
     /// A tapped notification's card not here yet: the tap, and how many
@@ -184,6 +186,7 @@ private struct CardHomeContent: View {
             markAppsSeen()
             openTappedCard()
         }
+        .onChange(of: appState.connectionState) { _, state in if state == .connected { markAppsSeen() } }
         .onChange(of: scenePhase) { _, phase in if phase == .active { markAppsSeen() } }
         .onChange(of: push.pendingCard) { _, _ in openTappedCard() }
         .alert("That card is no longer available", isPresented: $tappedCardGone) {

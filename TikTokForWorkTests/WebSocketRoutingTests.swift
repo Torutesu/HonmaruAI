@@ -3,6 +3,14 @@ import XCTest
 
 @MainActor
 final class WebSocketRoutingTests: XCTestCase {
+    func testTheRelayDistinguishesAccountAndMembershipLoss() {
+        XCTAssertEqual(WorkspaceAccessLoss(relayCode: "sign-in-required"), .signInRequired)
+        XCTAssertEqual(WorkspaceAccessLoss(relayCode: "session-policy"), .signInRequired)
+        XCTAssertEqual(WorkspaceAccessLoss(relayCode: "not-a-member"), .membershipRevoked)
+        XCTAssertEqual(WorkspaceAccessLoss(relayCode: "deactivated"), .membershipRevoked)
+        XCTAssertNil(WorkspaceAccessLoss(relayCode: "temporary-failure"))
+    }
+
     func testOrganizationIsPresentBeforeWebSocketUpgrade() throws {
         let url = try XCTUnwrap(WebSocketService.connectionURL(relayURL: "wss://relay.example.test", orgID: "company/team"))
         let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))

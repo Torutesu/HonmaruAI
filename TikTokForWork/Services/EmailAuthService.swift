@@ -20,9 +20,9 @@ enum EmailAuthService {
         let created: Bool
         let workspaceIDs: [String]
 
-        func workspace(restoring savedWorkspace: String?) -> String {
-            if let savedWorkspace, workspaceIDs.contains(savedWorkspace) { return savedWorkspace }
-            return orgId
+        func workspace(restoring savedWorkspace: String?) -> String? {
+            guard let savedWorkspace else { return orgId }
+            return savedWorkspace == orgId || workspaceIDs.contains(savedWorkspace) ? savedWorkspace : nil
         }
     }
 

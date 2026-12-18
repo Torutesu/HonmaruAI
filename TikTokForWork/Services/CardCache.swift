@@ -13,6 +13,7 @@ import Foundation
 @MainActor
 enum CardCache {
     private static let filename = "cards.json"
+    static let maximumOfflineAge: TimeInterval = 7 * 24 * 60 * 60
 
     private static var fileURL: URL? {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -32,27 +33,33 @@ enum CardCache {
 
     struct Snapshot: Codable {
         let scope: Scope
+        let lastSyncedAt: Date
         let cardsByUser: [String: [DecisionCard]]
         let awaitingDeliveryIDs: Set<String>
         let pendingDeliveries: [String: PendingCardDelivery]
     }
 
-    static func load(scope: Scope) -> Snapshot? {
+    static func isRecent(_ lastSyncedAt: Date, at now: Date) -> Bool {
+        let age = now.timeIntervalSince(lastSyncedAt)
+        return age >= 0 && age < maximumOfflineAge
+    }
+
+    static func load(scope: Scope, now: Date = .now) -> Snapshot? {
         guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        // Older files record only the workspace. The next relay snapshot
-        // replaces them once there is an account and session to bind them to.
+        // The next relay snapshot replaces older files that lack a timestamp
+        // or were saved before the cache was scoped to a sign-in.
         guard let snapshot = try? decoder.decode(Snapshot.self, from: data),
-              snapshot.scope == scope else { return nil }
+              snapshot.scope == scope, isRecent(snapshot.lastSyncedAt, at: now) else { return nil }
         return snapshot
     }
 
-    static func save(scope: Scope, cardsByUser: [String: [DecisionCard]], awaitingDeliveryIDs: Set<String> = [], pendingDeliveries: [String: PendingCardDelivery] = [:]) {
+    static func save(scope: Scope, lastSyncedAt: Date, cardsByUser: [String: [DecisionCard]], awaitingDeliveryIDs: Set<String> = [], pendingDeliveries: [String: PendingCardDelivery] = [:]) {
         guard let fileURL else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        let snapshot = Snapshot(scope: scope, cardsByUser: cardsByUser, awaitingDeliveryIDs: awaitingDeliveryIDs, pendingDeliveries: pendingDeliveries)
+        let snapshot = Snapshot(scope: scope, lastSyncedAt: lastSyncedAt, cardsByUser: cardsByUser, awaitingDeliveryIDs: awaitingDeliveryIDs, pendingDeliveries: pendingDeliveries)
         guard let data = try? encoder.encode(snapshot) else { return }
         try? data.write(to: fileURL, options: .atomic)
     }

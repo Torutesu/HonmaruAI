@@ -3,7 +3,7 @@ import Foundation
 enum WorkspaceMemberService {
     private struct Response: Decodable { let members: [TeamMember] }
 
-    private enum ServiceError: Error {
+    enum ServiceError: Error {
         case invalidResponse
         case httpStatus(Int)
 

@@ -25,7 +25,7 @@ final class PendingDeliveryTests: XCTestCase {
         approved.decision = Decision(action: "approve", optionId: nil, note: nil, replyText: nil, actorUserID: "alice", decidedAt: .now)
         let expected = PendingCardDelivery(card: approved, operation: .decision)
         let scope = CardCache.Scope(orgID: "acme/app", accountID: "alice", login: "alice", sessionMark: "session-a")
-        CardCache.save(scope: scope, cardsByUser: ["alice": [approved]], awaitingDeliveryIDs: [approved.id], pendingDeliveries: [approved.id: expected])
+        CardCache.save(scope: scope, lastSyncedAt: .now, cardsByUser: ["alice": [approved]], awaitingDeliveryIDs: [approved.id], pendingDeliveries: [approved.id: expected])
         let service = DecisionCardService()
         let socket = WebSocketService()
         service.attach(webSocketService: socket)

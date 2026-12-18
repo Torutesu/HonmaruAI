@@ -199,6 +199,19 @@ enum ConnectionState: Equatable {
     case refused(String)
 }
 
+enum WorkspaceAccessLoss: Equatable {
+    case signInRequired
+    case membershipRevoked
+
+    init?(relayCode: String) {
+        switch relayCode {
+        case "sign-in-required", "session-policy": self = .signInRequired
+        case "not-a-member", "deactivated": self = .membershipRevoked
+        default: return nil
+        }
+    }
+}
+
 @MainActor
 final class WebSocketService: ObservableObject {
     @Published private(set) var state: ConnectionState = .offline
@@ -220,7 +233,7 @@ final class WebSocketService: ObservableObject {
     private var lastOrgID = "core-team"
     private var lastSessionToken: String?
     private var lastRefusal: String?
-    private(set) var joinRequiresSignIn = false
+    private(set) var accessLoss: WorkspaceAccessLoss?
     private var connectionGeneration = UUID()
     private let session = URLSession(configuration: .default)
     // Lazy so its main-actor initializer runs on first use rather than in a
@@ -344,7 +357,7 @@ final class WebSocketService: ObservableObject {
         if intentional {
             state = .offline
             lastRefusal = nil
-            joinRequiresSignIn = false
+            accessLoss = nil
         }
         onlineUserIDs = []
     }
@@ -564,9 +577,16 @@ final class WebSocketService: ObservableObject {
         // {type, payload} messages so older relays keep working.
         if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
            AGUIEventAssembler.isAGUIEvent(json) {
-            if state == .connecting, json["type"] as? String == "RUN_ERROR",
-               let code = json["code"] as? String, code == "sign-in-required" || code == "session-policy" {
-                joinRequiresSignIn = true
+            if json["type"] as? String == "RUN_ERROR",
+               let code = json["code"] as? String, let loss = WorkspaceAccessLoss(relayCode: code) {
+                if code == "session-policy" { SessionPolicy.announce() }
+                // The relay can revoke access on an already joined socket.
+                // Stop here before the ordinary error handler schedules a retry.
+                disconnect()
+                accessLoss = loss
+                let message = json["message"] as? String ?? String(localized: "No access")
+                state = .refused(String(message.prefix(500)))
+                return
             }
             for event in aguiAssembler.handle(json) {
                 dispatch(resolveRecipient(for: event))

@@ -11,6 +11,8 @@ struct RootView: View {
         Group {
             if appState.isAwaitingAIConsent {
                 AIDataConsentView { appState.resolveAIConsent($0) }
+            } else if appState.needsWorkspaceSelection {
+                WorkspaceSwitcherSheet(requiresSelection: true)
             } else if appState.isShowingSavedFeed || (appState.isAuthenticated && appState.currentUser != nil) {
                 AppShell(launchFinished: launchFinished)
             } else if appState.restoreStatus == .accountOffline {

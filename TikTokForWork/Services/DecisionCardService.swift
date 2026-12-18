@@ -34,6 +34,9 @@ final class DecisionCardService: ObservableObject {
     private var orgID: String?
     private var cacheScope: CardCache.Scope?
     private var persistTask: Task<Void, Never>?
+    private var expiryTask: Task<Void, Never>?
+    private var lastSyncedAt: Date?
+    private var receivedLiveSnapshot = false
     private var scopeGeneration = UUID()
     @Published private(set) var revision = 0
     /// How many times the relay has sent the workspace's cards whole: a card
@@ -56,6 +59,7 @@ final class DecisionCardService: ObservableObject {
     private var badgeCount = -1
 
     var onCardsUpdated: (() -> Void)?
+    var onCachedFeedExpired: (() -> Void)?
     var onContextReceived: ((String) -> Void)?
     var onServerError: ((String) -> Void)?
 
@@ -88,6 +92,9 @@ final class DecisionCardService: ObservableObject {
         persistTask?.cancel()
         self.cacheScope = cacheScope
         let snapshot = cacheScope.flatMap { CardCache.load(scope: $0) }
+        lastSyncedAt = snapshot?.lastSyncedAt
+        receivedLiveSnapshot = false
+        scheduleCacheExpiry()
         cardsByUser = snapshot?.cardsByUser ?? [:]
         awaitingDeliveryIDs = snapshot?.awaitingDeliveryIDs ?? []
         pendingDeliveries = snapshot?.pendingDeliveries ?? [:]
@@ -101,7 +108,41 @@ final class DecisionCardService: ObservableObject {
         // on another device. Ignoring an empty snapshot resurrected that card
         // from the cache on every launch.
         cardsByUser = incoming
+        lastSyncedAt = .now
+        receivedLiveSnapshot = true
+        scheduleCacheExpiry()
         changed()
+    }
+
+    func hasLiveSnapshot(in workspaceID: String) -> Bool {
+        receivedLiveSnapshot && orgID == workspaceID
+    }
+
+    func discardExpiredCachedFeed(now: Date = .now) {
+        guard webSocketService?.state != .connected, let lastSyncedAt,
+              !CardCache.isRecent(lastSyncedAt, at: now) else { return }
+        self.lastSyncedAt = nil
+        receivedLiveSnapshot = false
+        cardsByUser = [:]
+        awaitingDeliveryIDs = []
+        pendingDeliveries = [:]
+        rejectedDeliveryIDs = []
+        persistTask?.cancel()
+        expiryTask?.cancel()
+        CardCache.clear()
+        changed(save: false)
+        onCachedFeedExpired?()
+    }
+
+    private func scheduleCacheExpiry() {
+        expiryTask?.cancel()
+        guard let lastSyncedAt else { return }
+        let expiresAt = lastSyncedAt.addingTimeInterval(CardCache.maximumOfflineAge)
+        expiryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, expiresAt.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            self?.discardExpiredCachedFeed(now: max(.now, expiresAt))
+        }
     }
 
     func bootstrap(for user: User) {
@@ -174,6 +215,9 @@ final class DecisionCardService: ObservableObject {
         cardsByUser = [:]
         orgID = nil
         cacheScope = nil
+        lastSyncedAt = nil
+        receivedLiveSnapshot = false
+        expiryTask?.cancel()
         persistTask?.cancel()
         CardCache.clear()
         changed()
@@ -205,7 +249,7 @@ final class DecisionCardService: ObservableObject {
     /// Debounced: a snapshot arriving as a burst of upserts would otherwise
     /// rewrite the whole file once per card.
     private func persist() {
-        guard !isDemo, let cacheScope else { return }
+        guard !isDemo, receivedLiveSnapshot, let cacheScope, let lastSyncedAt else { return }
         persistTask?.cancel()
         let snapshot = cardsByUser
         let pendingDelivery = awaitingDeliveryIDs
@@ -213,7 +257,7 @@ final class DecisionCardService: ObservableObject {
         persistTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, self != nil else { return }
-            CardCache.save(scope: cacheScope, cardsByUser: snapshot, awaitingDeliveryIDs: pendingDelivery, pendingDeliveries: expectations)
+            CardCache.save(scope: cacheScope, lastSyncedAt: lastSyncedAt, cardsByUser: snapshot, awaitingDeliveryIDs: pendingDelivery, pendingDeliveries: expectations)
         }
     }
 

@@ -46,6 +46,18 @@ enum GitHubServiceError: LocalizedError {
         }
     }
 
+    var requiresSignInToRestore: Bool {
+        if invalidatesSavedSession { return true }
+        switch self {
+        case .invalidRepository, .api(statusCode: 404, message: _):
+            return true
+        case .api(statusCode: 403, message: let message):
+            return !message.localizedCaseInsensitiveContains("rate limit")
+        default:
+            return false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .missingCredentials:

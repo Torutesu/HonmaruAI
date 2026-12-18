@@ -29,7 +29,7 @@ final class CardCacheTests: XCTestCase {
     @MainActor
     func testARoundTripKeepsTheFeed() {
         clean()
-        CardCache.save(scope: scope, cardsByUser: ["alice": [card("c-1"), card("c-2")]])
+        CardCache.save(scope: scope, lastSyncedAt: .now, cardsByUser: ["alice": [card("c-1"), card("c-2")]])
 
         let loaded = CardCache.load(scope: scope)?.cardsByUser
         XCTAssertEqual(loaded?["alice"]?.count, 2)
@@ -42,7 +42,7 @@ final class CardCacheTests: XCTestCase {
     @MainActor
     func testAnotherOrganizationsCacheIsNotOurs() {
         clean()
-        CardCache.save(scope: scope, cardsByUser: ["alice": [card("c-1")]])
+        CardCache.save(scope: scope, lastSyncedAt: .now, cardsByUser: ["alice": [card("c-1")]])
 
         // Switching repositories switches organizations. Showing the previous
         // one's decisions would be showing another team's work.
@@ -52,11 +52,40 @@ final class CardCacheTests: XCTestCase {
     @MainActor
     func testAnotherAccountOrSignInCannotRestoreTheSameWorkspaceCache() {
         clean()
-        CardCache.save(scope: scope, cardsByUser: ["alice": [card("c-1")]])
+        CardCache.save(scope: scope, lastSyncedAt: .now, cardsByUser: ["alice": [card("c-1")]])
 
         XCTAssertNotNil(CardCache.load(scope: scope))
         XCTAssertNil(CardCache.load(scope: .init(orgID: scope.orgID, accountID: "account-b", login: scope.login, sessionMark: scope.sessionMark)))
         XCTAssertNil(CardCache.load(scope: .init(orgID: scope.orgID, accountID: scope.accountID, login: scope.login, sessionMark: "session-b")))
+    }
+
+    @MainActor
+    func testOfflineCacheExpiresSevenDaysAfterTheLastSync() {
+        clean()
+        let synced = Date(timeIntervalSince1970: 1_760_000_000)
+        CardCache.save(scope: scope, lastSyncedAt: synced, cardsByUser: ["alice": [card("c-1")]])
+        let cutoff = synced.addingTimeInterval(7 * 24 * 60 * 60)
+
+        XCTAssertNil(CardCache.load(scope: scope, now: synced.addingTimeInterval(-1)))
+        XCTAssertNotNil(CardCache.load(scope: scope, now: cutoff.addingTimeInterval(-1)))
+        XCTAssertNil(CardCache.load(scope: scope, now: cutoff))
+    }
+
+    @MainActor
+    func testAnOpenOfflineFeedIsRemovedWhenItsCacheExpires() {
+        clean()
+        let synced = Date.now.addingTimeInterval(-60)
+        CardCache.save(scope: scope, lastSyncedAt: synced, cardsByUser: ["alice": [card("c-1")]])
+        let service = DecisionCardService()
+        service.setActiveUser("alice")
+        XCTAssertTrue(service.adoptOrganization(scope.orgID, cacheScope: scope))
+        XCTAssertNotNil(service.card(id: "c-1"))
+        XCTAssertFalse(service.hasLiveSnapshot(in: scope.orgID))
+
+        service.discardExpiredCachedFeed(now: synced.addingTimeInterval(CardCache.maximumOfflineAge))
+
+        XCTAssertNil(service.card(id: "c-1"))
+        XCTAssertNil(CardCache.load(scope: scope))
     }
 
     @MainActor
@@ -68,7 +97,7 @@ final class CardCacheTests: XCTestCase {
     @MainActor
     func testClearingLeavesNothingBehind() {
         clean()
-        CardCache.save(scope: scope, cardsByUser: ["alice": [card("c-1")]])
+        CardCache.save(scope: scope, lastSyncedAt: .now, cardsByUser: ["alice": [card("c-1")]])
         CardCache.clear()
         // Sign-out clears this. A cache that survived would show the next person
         // on the device the previous account's decisions.
