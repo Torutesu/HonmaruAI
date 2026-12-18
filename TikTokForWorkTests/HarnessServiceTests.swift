@@ -48,6 +48,29 @@ final class HarnessServiceTests: XCTestCase {
         XCTAssertEqual(row.updatedAt, "2026-10-15T09:55:15.007Z")
     }
 
+    func testRenamingARowSendsOnlyItsNameAndVersion() throws {
+        let json = """
+        {"id":"row_1","updatedAt":"2026-10-15T09:55:15.007Z",
+         "values":{"name":"Acme","notes":"Pending","active":null,"links":["row_2","row_3"]}}
+        """
+        let row = try JSONDecoder().decode(HarnessService.Row.self, from: Data(json.utf8))
+        let columns = [
+            HarnessService.Column(id: "name", name: "Name", type: "text", options: nil),
+            HarnessService.Column(id: "notes", name: "Notes", type: "text", options: nil),
+            HarnessService.Column(id: "active", name: "Active", type: "checkbox", options: nil),
+            HarnessService.Column(id: "links", name: "Links", type: "relation", options: nil)
+        ]
+        let values = HarnessService.rowValues(columns: columns, row: row,
+                                              texts: ["name": "New name", "notes": "Pending", "links": ""], flags: [:])
+        let data = try JSONSerialization.data(withJSONObject: HarnessService.rowUpdateBody(row: row, values: values))
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        XCTAssertEqual(row.values["links"], .strings(["row_2", "row_3"]))
+        XCTAssertEqual(Set(body.keys), ["values", "expectedUpdatedAt"])
+        XCTAssertEqual(body["values"] as? [String: String], ["name": "New name"])
+        XCTAssertEqual(body["expectedUpdatedAt"] as? String, "2026-10-15T09:55:15.007Z")
+    }
+
     func testAWorkflowAndItsRunsDecodeWhateverElseTheStepsCarry() throws {
         let json = """
         {"workflow":{"id":"wf_1","orgId":"o","name":"Chase overdue invoices","enabled":true,
