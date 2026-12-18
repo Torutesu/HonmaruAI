@@ -32,7 +32,7 @@ test.each([
         onDecide={onDecide} onAsk={vi.fn()} onFlag={vi.fn()} onUndo={vi.fn()}
       />)
     })
-    const source = tree!.root.findByType(target)
+    const source = tree!.root.findByType(target as React.ElementType)
     act(() => {
       // The wheel event bubbles from the place the person is scrolling.
       for (let node: ReactTestInstance | null = source; node; node = node.parent) {
