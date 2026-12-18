@@ -62,7 +62,7 @@ export class WebSocketClient {
   /// Somebody said something under a card, or reacted to one. The card's
   /// own counts arrive as a card update; these carry the words.
   /// Something said in a channel this person can see, in their own terms.
-  onChannelMessage?: (message: ChannelMessage) => void
+  onChannelMessage?: (message: ChannelMessage, inboxScoped?: boolean) => void
   /// The server's word that a message is for this person: what a phone is pushed for.
   onMessageForYou?: (v: { id: string; reason: string }) => void
   /// What the AI is doing with a message it was asked to make a decision of.
@@ -472,7 +472,9 @@ export class WebSocketClient {
     } else if (event.name === 'channel_group' && event.value?.view) {
       this.onChannelGroup?.({ view: String(event.value.view), refs: Array.isArray(event.value.refs) ? event.value.refs : [] })
     } else if (event.name === 'channel_message' && event.value?.message) {
-      this.onChannelMessage?.(event.value.message)
+      this.onChannelMessage?.(event.value.message, event.value.inboxScoped === true)
+    } else if (event.name === 'channel_inbox_changed' && event.value) {
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('honmaru:channel-inbox-changed', { detail: event.value }))
     } else if (event.name === 'message_for_you' && typeof event.value?.id === 'string') {
       this.onMessageForYou?.({ id: event.value.id, reason: String(event.value.reason || '') })
     } else if (event.name === 'channel_ai_progress' && event.value?.channel) {

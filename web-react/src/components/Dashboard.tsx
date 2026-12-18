@@ -451,9 +451,9 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       if (!ignore) window.dispatchEvent(new CustomEvent('honmaru:channel-group', { detail: group }))
     }
     // Something said in a channel: the list listens for its own.
-    wsClient.onChannelMessage = (message) => {
+    wsClient.onChannelMessage = (message, inboxScoped) => {
       if (ignore) return
-      window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: message }))
+      window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: inboxScoped ? { ...message, inboxScoped } : message }))
       if (message?.id && !message.deleted) {
         const ready = forYou.current.message(message)
         if (ready) banner(ready)

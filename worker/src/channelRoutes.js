@@ -75,7 +75,7 @@ import {
   resolveChannel, listMessages, postMessage, getMessage, linkCard, transcriptUpTo, channelActivity,
   viewOf, asksTheAI, asksForDecision, withoutAI, MAX_MESSAGE_CHARS,
   present, referenceMessages, listThread, threadReadable, threadPageRequest, listPins, editMessage, deleteMessage, toggleReaction, setPinned, setPreviewsHidden,
-  markRead, markUnreadFrom, markActivitySeen, readThreadsSeenInActivity, readsFor, activityFeed, searchMessages, threadsFor, roomThreads,
+  markRead, markUnreadFrom, markActivitySeen, readThreadsSeenInActivity, readsFor, activityFeed, searchMessages, threadsFor, roomThreads, replyInboxDeliveries,
 } from "./channels.js";
 import { safe } from "./log.js";
 import { emitMessage, emitCard } from "./webhooks.js";
@@ -183,14 +183,17 @@ function agentConversationAlias(value) {
 /// pin, and a thread's new count — the browser replaces by id.
 async function broadcast(env, orgId, resolved, row, members, options = {}) {
   const fresh = (await getMessage(env.DB, orgId, row.id)) || row;
+  const payload = (message) => customEvent("channel_message", {
+    message, ...(options.inboxScoped ? { inboxScoped: true } : {}),
+  });
   if (resolved.kind === "business" && !resolved.logins) {
     const [message] = await present(env.DB, orgId, [fresh], null, resolved.key, members);
-    await announceEvents(env, orgId, [customEvent("channel_message", { message })], options);
+    await announceEvents(env, orgId, [payload(message)], options);
     return;
   }
   await announceTo(env, orgId, await Promise.all(resolved.logins.map(async (login) => {
     const [message] = await present(env.DB, orgId, [fresh], login, viewOf(resolved.key, login, members), members);
-    return { to: login, event: customEvent("channel_message", { message }) };
+    return { to: login, event: payload(message), ...(options.inboxScoped ? { channel: resolved.key } : {}) };
   })), options);
 }
 
@@ -228,11 +231,20 @@ async function broadcastReplies(env, orgId, resolved, ids, members) {
 
 /// A reply changes its parent too: the count and faces under it.
 export async function broadcastWithParent(env, orgId, resolved, row, members, options = {}) {
-  await broadcast(env, orgId, resolved, row, members, options);
-  if (row.parent_id) {
-    const parent = await getMessage(env.DB, orgId, row.parent_id);
-    if (parent) await broadcast(env, orgId, resolved, parent, members, options);
+  if (!row.parent_id) {
+    await broadcast(env, orgId, resolved, row, members, options);
+    return;
   }
+  const parent = await getMessage(env.DB, orgId, row.parent_id);
+  if (!parent || parent.channel !== resolved.key || parent.parent_id || (parent.deleted_at && !parent.keep_replies && !row.deleted_at)) return;
+
+  // Keep the chat event for open conversations and older apps. Only inbox
+  // readers get the separate signal to refresh this one thread.
+  const scoped = { ...options, inboxScoped: true };
+  await broadcast(env, orgId, resolved, row, members, scoped);
+  await broadcast(env, orgId, resolved, parent, members, scoped);
+  const deliveries = await replyInboxDeliveries(env.DB, orgId, row, members, resolved.logins);
+  await announceTo(env, orgId, deliveries, options);
 }
 
 const flat = (text) => String(text || "").replace(/\s+/g, " ").trim();
@@ -1970,6 +1982,22 @@ export async function handleChannels(request, env, url, { route, after }) {
     let apps=[],appActivityUnavailable=!proof;
     if(proof)try{apps=await appActivity(env.DB,orgId,who.user.github_id,proof)}catch{appActivityUnavailable=true}
     return json({...feed,items:[...feed.items,...apps].sort((a,b)=>String(b.at).localeCompare(String(a.at))).slice(0,100),...(appActivityUnavailable?{appActivityUnavailable:true}:{})});
+  }
+
+  if (path === "/channels/inbox-thread" && request.method === "GET") {
+    const orgId = url.searchParams.get("orgId");
+    const channel = url.searchParams.get("channel");
+    const parentId = url.searchParams.get("parentId");
+    const ctx = await inChannel(env, request, { orgId, channel });
+    if (ctx.denied) return ctx.denied;
+    const root = parentId && await getMessage(env.DB, orgId, parentId);
+    if (!root || root.parent_id || root.channel !== ctx.resolved.key) return json({ message: "No such thread." }, 404);
+    if (root.deleted_at && !root.keep_replies) return json({ thread: null, items: [] });
+    const [[thread], { items }] = await Promise.all([
+      threadsFor(env.DB, orgId, ctx.who.user.login, ctx.members, { parentId, limit: 1 }),
+      activityFeed(env.DB, orgId, ctx.who.user.login, ctx.members, { parentId }),
+    ]);
+    return json({ thread: thread || null, items });
   }
 
   // Search what was said, with Slack's filters.
