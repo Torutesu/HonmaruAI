@@ -342,8 +342,7 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
 
   // The card leaves the way it was decided: off to the right for yes, to
   // the left for no, turning as it goes — then the decision is sent. Every
-  // way of deciding goes through here: a drag, a flick, a trackpad swipe,
-  // a button, a key.
+  // way of deciding goes through here: a drag, a flick, a button, a key.
   const [flying, setFlying] = useState<'approve' | 'decline' | null>(null)
   const decide = useCallback((action: string, optionId?: string) => {
     if (decided || flying) return
@@ -368,6 +367,7 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
   const last = useRef<{ x: number; t: number }[]>([])
   // A draft that has to be posted cannot be swiped away.
   const mustPost = awaitsPost(card)
+  // A swipe starts with contact on the card. Wheel events are for scrolling.
   const onPointerDown = (e: React.PointerEvent) => {
     if (decided || flying || mustPost) return
     // A report is read, and its words can be selected; dragging across one
@@ -394,20 +394,6 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
     release(dx, speed)
   }
 
-  // A trackpad's two-finger swipe, on a laptop: the same gesture as a
-  // finger on a phone. Sideways only — scrolling the card still scrolls.
-  const wheel = useRef<{ acc: number; timer: ReturnType<typeof setTimeout> | null }>({ acc: 0, timer: null })
-  const onWheel = (e: React.WheelEvent) => {
-    if (decided || flying) return
-    if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || Math.abs(e.deltaX) < 1) return
-    const w = wheel.current
-    w.acc = Math.max(-SWIPE_THRESHOLD * 2, Math.min(SWIPE_THRESHOLD * 2, w.acc - e.deltaX))
-    setDx(w.acc)
-    if (w.timer) clearTimeout(w.timer)
-    w.timer = setTimeout(() => { const acc = w.acc; w.acc = 0; w.timer = null; release(acc, 0) }, 140)
-  }
-  useEffect(() => () => { if (wheel.current.timer) clearTimeout(wheel.current.timer) }, [])
-
   const hint = flying || (dx > 24 ? 'approve' : dx < -24 ? 'decline' : null)
   // How sure the gesture looks, 0 to 1: the stamp's ink.
   const certainty = flying ? 1 : Math.min(1, Math.abs(dx) / SWIPE_THRESHOLD)
@@ -422,7 +408,6 @@ const FeedPage: React.FC<PageProps> = ({ card, userId, businessName, onDecide, o
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      onWheel={onWheel}
     >
       <div className="page-inner">
         <article
