@@ -60,3 +60,10 @@ test('a sample says which data centre answered, and nothing else about where', a
   await worker.fetch(req, env, ctx);
   expect((await env.DB.prepare('SELECT kind, value, colo FROM perf_samples').all()).results).toEqual([{ kind: 'read.server', value: 42, colo: 'NRT' }]);
 });
+
+test('how long an app could not reach the server is kept by why, up to a week', () => {
+  expect(cleanSamples([
+    { k: 'conn.network', v: 90_000 }, { k: 'conn.unreadable', v: 3_000 }, { k: 'conn.server', v: 60_000 },
+    { k: 'conn.timeout', v: 20_000 }, { k: 'conn.socket', v: 600_000 }, { k: 'conn.network', v: 8 * 86_400_000 }, { k: 'conn.other', v: 1 },
+  ]).map((s) => s.kind)).toEqual(['conn.network', 'conn.unreadable', 'conn.server', 'conn.timeout', 'conn.socket']);
+});

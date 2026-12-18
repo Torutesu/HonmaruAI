@@ -53,6 +53,21 @@ export function findings(rows) {
   ];
 }
 
+/// Times an app could not reach the server: why, from which app, and the
+/// data centre that took the report once it could (near where it was).
+/// Sent when it ended, so a sample's time is the end, not the start.
+export function outages(rows) {
+  const conn = rows.filter((r) => String(r.kind).startsWith("conn."));
+  const head = ["### Could not reach the server", ""];
+  if (!conn.length) return [...head, "- none reported", ""];
+  const min = (ms) => (ms == null ? "—" : ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`);
+  return [...head,
+    "| why | app | data centre | n | p50 | p95 | longest |", "| --- | --- | --- | --- | --- | --- | --- |",
+    ...summarize(conn.map((r) => ({ ...r, client: `${r.client}\u0000${r.colo || "—"}` })))
+      .map((s) => { const [client, colo] = s.client.split("\u0000"); return `| ${s.kind.slice(5)} | ${client} | ${colo} | ${s.n} | ${min(s.p50)} | ${min(s.p95)} | ${min(s.max)} |`; }), "",
+  ];
+}
+
 async function main() {
   const since = new Date(Date.now() - days * 86_400_000).toISOString();
   const { stdout } = await run(command, [...prefix, "d1", "execute", DB, "--remote", "--json", "--command",
@@ -68,6 +83,7 @@ async function main() {
     "| kind | app | data centre | n | p50 ms | p95 ms |", "| --- | --- | --- | --- | --- | --- |",
     ...summarize(rows.filter((r) => r.colo && ["send.http", "send.server", "read.server", "open.cold", "open.revalidate"].includes(r.kind)).map((r) => ({ ...r, client: `${r.client}\u0000${r.colo}` })))
       .map((s) => { const [client, colo] = s.client.split("\u0000"); return `| ${s.kind} | ${client} | ${colo} | ${s.n} | ${s.p50} | ${s.p95} |`; }), "",
+    ...outages(rows),
   ];
   const text = lines.join("\n") + "\n";
   process.stdout.write(text);

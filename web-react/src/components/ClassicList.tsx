@@ -97,6 +97,7 @@ import { copyImage, forwardMessage } from '../utils/forward'
 import { clipboardFiles, useUploads, PendingUploads, MessageFiles } from './Attachments'
 import { configureMediaUrls } from '../utils/mediaUrls'
 import { perfSample, serverTotal, configurePerfSamples } from '../utils/perfSamples'
+import { drainConnectionFailures } from '../utils/connectionFailures'
 import { playSound, setOpenView, rememberLevels, rememberLevel, startRing, stopRing } from '../utils/sound'
 import { closeMessageNotifications, closeThreadNotifications } from '../utils/notifications'
 import { hasOlder, olderThan } from '../utils/historyPage'
@@ -371,7 +372,7 @@ export const ClassicList: React.FC<Props> = ({
   const interactionRoot = useCallback((node: HTMLDivElement | null) => { node?.toggleAttribute('inert', !active) }, [active])
   // Files' addresses are renewed for the workspace open now (mediaUrls).
   useEffect(() => { configureMediaUrls(api) }, [api.httpBase, api.orgId, api.sessionToken])
-  useEffect(() => { configurePerfSamples({ httpBase: api.httpBase, sessionToken: api.sessionToken }) }, [api.httpBase, api.sessionToken])
+  useEffect(() => { configurePerfSamples({ httpBase: api.httpBase, sessionToken: api.sessionToken }); drainConnectionFailures() }, [api.httpBase, api.sessionToken])
   const threadPins = useThreadPins(api,harness)
   const t = useT()
   // Cozy or compact, as chosen on You: the stylesheet does the rest.
