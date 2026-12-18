@@ -417,7 +417,7 @@ test('calendar titles and search use relation labels with an ID fallback, and da
   act(()=>search().props.onChange({target:{value:'customer_missing'}}))
   expect(visible('Acme')).toBe(0);expect(visible('customer_missing')).toBe(1)
   act(()=>search().props.onChange({target:{value:''}}))
-  await act(async()=>{tree!.root.findAllByProps({type:'date'})[0].props.onChange({target:{value:'2028-03-01'}});await new Promise(resolve=>setTimeout(resolve,0))})
+  await act(async()=>{tree!.root.findAllByProps({type:'date'})[0].props.onBlur({currentTarget:{value:'2028-03-01',validity:{valid:true}}});await new Promise(resolve=>setTimeout(resolve,0))})
   expect(state.api.updateRow).toHaveBeenCalledWith('tasks','known',{due:'2028-03-01'},known.updatedAt)
 })
 
