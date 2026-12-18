@@ -1,7 +1,5 @@
-// The root of the landing page. The pages themselves are static files; this
-// answers "/" (it runs for pages, not for scripts, fonts and images — see
-// _routes.json in build.mjs), and sends each visitor to the page in their
-// language:
+// The pages themselves are static files. This answers "/" and sends each
+// visitor to the page in their language:
 //
 //   1. an old ?lang= link keeps working (a permanent redirect);
 //   2. a language chosen on the page — the hm_lang cookie — wins;
@@ -18,6 +16,7 @@
 
 const LANGS = ['en', 'ja', 'es', 'fr', 'de'];
 const CANONICAL = '';
+const RELEASES = 'https://github.com/Torutesu/HonmaruAI/releases';
 
 function pickLanguage(request) {
   const url = new URL(request.url);
@@ -33,12 +32,36 @@ function isAlias(host, canonical) {
   return host === 'www.' + canonical || /^[^.]+\.pages\.dev$/.test(host);
 }
 
+async function macInstaller() {
+  // The release workflows carry the Mac feed and its files forward even
+  // when only another platform gets an update. Keep the tag GitHub picked
+  // for the feed so the installer still comes from that same release.
+  const latest = await fetch(RELEASES + '/latest/download/latest-mac.yml', { redirect: 'manual' });
+  const feedUrl = latest.headers.get('Location');
+  if (!feedUrl?.startsWith(RELEASES + '/download/') || !feedUrl.endsWith('/latest-mac.yml')) return;
+  const feed = await fetch(feedUrl);
+  if (!feed.ok) return;
+
+  const dmg = /^[ \t]*-[ \t]+url:[ \t]+(['"]?)([a-z0-9._ -]+\.dmg)\1[ \t]*\r?$/im.exec(await feed.text());
+  if (dmg) return feedUrl.slice(0, -'latest-mac.yml'.length) + dmg[2].replace(/ /g, '-');
+}
+
 export function makeWorker(canonical) {
   return {
     async fetch(request, env) {
       const url = new URL(request.url);
       if (canonical && isAlias(url.hostname, canonical)) {
         return Response.redirect('https://' + canonical + url.pathname + url.search, 301);
+      }
+      if (url.pathname === '/download/mac') {
+        const installer = await macInstaller().catch(() => undefined);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: installer || RELEASES + '/latest',
+            'Cache-Control': 'no-store',
+          },
+        });
       }
       if (url.pathname !== '/') return env.ASSETS.fetch(request);
       const { lang, permanent } = pickLanguage(request);
