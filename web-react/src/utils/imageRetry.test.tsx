@@ -30,24 +30,65 @@ describe('a face', () => {
     act(() => tree.unmount())
   })
 
-  it('tries the same address again later, twice, and when back online, never in a loop', () => {
+  // A stand-in for the browser's out-of-sight load: `loads` says whether
+  // the picture comes this time.
+  let loads = false
+  class FakeImage { onload?: () => void; onerror?: () => void; referrerPolicy = ''; set src(_: string) { queueMicrotask(() => (loads ? this.onload : this.onerror)?.()) } }
+  const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
+
+  it('tries the same address again later, twice, and when back online, never in a loop', async () => {
     vi.useFakeTimers()
+    loads = false
+    vi.stubGlobal('Image', FakeImage)
     const listeners = new Map<string, () => void>()
     vi.stubGlobal('window', { addEventListener: (type: string, fn: () => void) => listeners.set(type, fn), removeEventListener: (type: string) => listeners.delete(type) })
     let tree!: ReactTestRenderer
     act(() => { tree = create(<Avatar name="Alice" url="https://images.test/a.png" />) })
     fail(tree)
     act(() => { vi.advanceTimersByTime(15_000) })
-    expect(imgs(tree)).toHaveLength(1)
-    fail(tree)
-    act(() => { vi.advanceTimersByTime(60_000) })
-    expect(imgs(tree)).toHaveLength(1)
-    fail(tree)
-    act(() => { vi.advanceTimersByTime(10 * 60_000) })
+    await settle()
     expect(imgs(tree)).toHaveLength(0)
+    act(() => { vi.advanceTimersByTime(60_000) })
+    await settle()
+    expect(imgs(tree)).toHaveLength(0)
+    act(() => { vi.advanceTimersByTime(10 * 60_000) })
+    await settle()
+    expect(imgs(tree)).toHaveLength(0)
+    loads = true
     act(() => listeners.get('online')!())
+    await settle()
     expect(imgs(tree)).toHaveLength(1)
     act(() => tree.unmount())
+  })
+
+  it('keeps the letter while it asks again, and swaps the photo in only once it has come', async () => {
+    vi.useFakeTimers()
+    loads = false
+    vi.stubGlobal('Image', FakeImage)
+    let tree!: ReactTestRenderer
+    act(() => { tree = create(<Avatar name="Alice" url="https://images.test/b.png" />) })
+    fail(tree)
+    act(() => { vi.advanceTimersByTime(15_000) })
+    expect(imgs(tree)).toHaveLength(0)
+    await settle()
+    expect(imgs(tree)).toHaveLength(0)
+    loads = true
+    act(() => { vi.advanceTimersByTime(60_000) })
+    expect(imgs(tree)).toHaveLength(0)
+    await settle()
+    expect(imgs(tree).map((i) => i.props.src)).toEqual(['https://images.test/b.png'])
+    act(() => tree.unmount())
+  })
+
+  it('draws every other face with a photo that would not load as the letter at once', () => {
+    let first!: ReactTestRenderer
+    act(() => { first = create(<Avatar name="Bob" url="https://images.test/gone.png" />) })
+    fail(first)
+    let second!: ReactTestRenderer
+    act(() => { second = create(<Avatar name="Bob" url="https://images.test/gone.png" />) })
+    expect(imgs(second)).toHaveLength(0)
+    expect(second.root.findByType('span').props.className).toBe('avatar-initial')
+    act(() => { first.unmount(); second.unmount() })
   })
 })
 
