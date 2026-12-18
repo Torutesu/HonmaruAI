@@ -69,7 +69,7 @@ struct TikTokForWorkApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                RootView()
+                RootView(launchFinished: !splashing)
                     .environmentObject(appState)
                     .environmentObject(push)
                     .environmentObject(SubscriptionService.shared)
@@ -93,7 +93,7 @@ struct TikTokForWorkApp: App {
             // receive-loop error to react to, so nothing would ever notice it
             // died. Coming back to the foreground is the signal.
             guard phase == .active else { return }
-            appState.webSocketService.reconnectIfNeeded()
+            appState.resumeConnectivity()
             Task { await push.refreshAuthorization() }
             // The language may have been changed on the web meanwhile.
             Task { await appState.adoptAccountLanguage() }

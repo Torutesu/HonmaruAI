@@ -18,6 +18,12 @@ enum EmailAuthService {
         let userID: String
         let orgId: String
         let created: Bool
+        let workspaceIDs: [String]
+
+        func workspace(restoring savedWorkspace: String?) -> String? {
+            guard let savedWorkspace else { return orgId }
+            return savedWorkspace == orgId || workspaceIDs.contains(savedWorkspace) ? savedWorkspace : nil
+        }
     }
 
     enum Failure: LocalizedError {
@@ -143,7 +149,8 @@ enum EmailAuthService {
             login: login,
             userID: userID,
             orgId: (json["orgId"] as? String) ?? "",
-            created: (json["created"] as? Bool) ?? false
+            created: (json["created"] as? Bool) ?? false,
+            workspaceIDs: (json["orgs"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
         )
     }
 

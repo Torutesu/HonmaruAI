@@ -46,6 +46,18 @@ enum GitHubServiceError: LocalizedError {
         }
     }
 
+    var requiresSignInToRestore: Bool {
+        if invalidatesSavedSession { return true }
+        switch self {
+        case .invalidRepository, .api(statusCode: 404, message: _):
+            return true
+        case .api(statusCode: 403, message: let message):
+            return !message.localizedCaseInsensitiveContains("rate limit")
+        default:
+            return false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .missingCredentials:
@@ -138,8 +150,13 @@ final class GitHubService: NSObject, ObservableObject {
         }
 
         let user = try await requestDictionary(path: "/user")
+        guard let login = user["login"] as? String, login == connection?.username,
+              let id = user["id"].map({ String(describing: $0) }),
+              SessionStore.githubUserId.map({ $0 == id }) ?? true else {
+            throw GitHubServiceError.unauthorized
+        }
         // Backfill the numeric id for installs that signed in before it was stored.
-        if let ghId = user["id"] { SessionStore.githubUserId = String(describing: ghId) }
+        SessionStore.githubUserId = id
     }
 
     func signInWithOAuth(backendBaseURL: URL) async throws {

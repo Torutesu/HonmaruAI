@@ -71,18 +71,21 @@ final class AccountLifecycleTests: XCTestCase {
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
         let app = AppState(startServices: false, accountSession: session, accountToken: { "native-unit-test-token" })
-        let requested = expectation(description: "account deletion requested")
-        var pending: DeferredAccountProtocol?
-        DeferredAccountProtocol.onRequest = { value in pending = value; requested.fulfill() }
-        let deletion = Task { try await app.deleteAccount() }
-        await fulfillment(of: [requested], timeout: 2)
-        app.activateGuestSession()
-        let replacementID = app.activeSessionID
-        pending?.complete()
-        try await deletion.value
+        var replacementID: UUID?
+        DeferredAccountProtocol.onRequest = { pending in
+            XCTAssertEqual(pending.request.httpMethod, "DELETE")
+            XCTAssertEqual(pending.request.url?.lastPathComponent, "account")
+            app.activateGuestSession()
+            replacementID = app.activeSessionID
+            pending.complete()
+        }
+
+        try await app.deleteAccount()
+
+        let expectedSessionID = try XCTUnwrap(replacementID)
         XCTAssertTrue(app.isAuthenticated)
         XCTAssertTrue(app.isGuest)
-        XCTAssertEqual(app.activeSessionID, replacementID)
+        XCTAssertEqual(app.activeSessionID, expectedSessionID)
         XCTAssertEqual(app.currentUser?.id, "guest")
     }
 }

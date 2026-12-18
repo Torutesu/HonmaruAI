@@ -16,6 +16,19 @@ final class AppState: ObservableObject {
     @Published private(set) var onlineLogins: Set<String> = []
     @Published var isAuthenticated = false
     @Published private(set) var isBootstrapping = true
+
+    enum RestoreStatus: Equatable {
+        case checkingAccount
+        case accountOffline
+        case joiningWorkspace
+        case workspaceOffline
+    }
+
+    @Published private(set) var restoreStatus: RestoreStatus?
+    @Published private(set) var needsWorkspaceSelection = false
+    var isShowingSavedFeed: Bool { !isAuthenticated && currentUser != nil && restoreStatus != nil }
+    private var restoreRetry: Task<Void, Never>?
+    private var restoreConnectionWatch: AnyCancellable?
     @Published var organization = OrganizationGraph(nodes: [], edges: [])
     @Published private(set) var workspaceMembers: [WorkspaceMember] = []
     @Published private(set) var membersLoading = false
@@ -41,9 +54,10 @@ final class AppState: ObservableObject {
     /// Switch only after the server accepts an invite. Keep the same login
     /// session so the shell's unsent draft survives; discard old relay events.
     func switchToJoinedTeam(_ orgID: String) async throws {
-        guard var user = currentUser, let token = SessionStore.sessionToken, let base = backendBaseURL, !isGuest else { return }
+        guard isAuthenticated, var user = currentUser, let token = SessionStore.sessionToken, let base = backendBaseURL, !isGuest else { return }
         let members = try await WorkspaceMemberService.fetch(orgID: orgID, baseURL: base, sessionToken: token)
         guard currentUser == user, SessionStore.sessionToken == token else { return }
+        restoreStatus = nil
         webSocketService.disconnect()
         webSocketService.clearPendingEvents()
         cardService.reset()
@@ -52,18 +66,19 @@ final class AppState: ObservableObject {
         AppReads.shared.reset()
         user.teamID = orgID; currentUser = user; SessionStore.orgId = orgID
         ShareSession.publish(token: token, org: orgID)
+        needsWorkspaceSelection = false
         workspaceMembers = members
         workspaceName = nil; canRenameWorkspace = false
-        if let named = try? await TeamService.teamName(orgId: orgID, backendBaseURL: base, sessionToken: token),
-           currentUser?.teamID == orgID {
-            workspaceName = named.name; canRenameWorkspace = named.canRename
-        }
+        let named = try? await TeamService.teamName(orgId: orgID, backendBaseURL: base, sessionToken: token)
+        guard currentUser == user, SessionStore.sessionToken == token else { return }
+        if let named { workspaceName = named.name; canRenameWorkspace = named.canRename }
         organization = OrganizationGraph(nodes: members.map { OrgNode(id: $0.id, kind: .person, label: "\($0.name) · \($0.role)") }, edges: [])
         // "How I work" is per workspace: the one you wrote for the team you
         // are leaving must not ride along. The new team's snapshot brings
         // the one you wrote there, if any.
         userContext = ""
-        cardService.setActiveUser(user.id); cardService.adoptOrganization(orgID)
+        cardService.setActiveUser(user.id)
+        cardService.adoptOrganization(orgID, cacheScope: cacheScope(for: user, accountID: SessionStore.accountID, token: token))
         try await webSocketService.connect(urlString: relayURL, userId: user.id, orgId: orgID, sessionToken: token)
     }
 
@@ -78,17 +93,32 @@ final class AppState: ObservableObject {
             guard generation == sessionGeneration, !isGuest, currentUser?.teamID == orgID,
                   SessionStore.sessionToken == token else { return }
             workspaceMembers = members
-            if let named = try? await TeamService.teamName(orgId: orgID, backendBaseURL: base, sessionToken: token),
-               generation == sessionGeneration, currentUser?.teamID == orgID {
-                workspaceName = named.name; canRenameWorkspace = named.canRename
-            }
-            if githubService.connection == nil {
+            let named = try? await TeamService.teamName(orgId: orgID, backendBaseURL: base, sessionToken: token)
+            guard generation == sessionGeneration, currentUser?.teamID == orgID else { return }
+            if let named { workspaceName = named.name; canRenameWorkspace = named.canRename }
+            // A joined team that is not the GitHub repository has no repo
+            // graph to load, so its members are the teammates list.
+            if githubService.connection?.repository != orgID {
                 organization = OrganizationGraph(nodes: members.map { OrgNode(id: $0.id, kind: .person, label: "\($0.name) · \($0.role)") }, edges: [])
             }
             membersError = nil
         } catch {
             guard generation == sessionGeneration, !isGuest, currentUser?.teamID == orgID,
                   SessionStore.sessionToken == token else { return }
+            if let error = error as? WorkspaceMemberService.ServiceError {
+                switch error {
+                case .httpStatus(401):
+                    signOut()
+                    return
+                // A GitHub join can establish membership. While that join is
+                // in flight, only the relay can say the workspace is lost.
+                case .httpStatus(403) where githubService.connection == nil || connectionState == .connected:
+                    requireWorkspaceSelection()
+                    return
+                default:
+                    break
+                }
+            }
             membersError = String(localized: "Could not load teammates. Try again.")
         }
         membersLoading = false
@@ -176,11 +206,18 @@ final class AppState: ObservableObject {
         Bundle.setAppLanguage(language.locale?.identifier)
         cardService.attach(webSocketService: webSocketService)
         cardService.onContextReceived = { [weak self] text in self?.userContext = text }
+        cardService.onCachedFeedExpired = { [weak self] in
+            guard let self, !self.isAuthenticated else { return }
+            self.currentUser = nil
+        }
         webSocketService.$state.assign(to: &$connectionState)
         cardService.$pendingCount.assign(to: &$pendingCount)
         webSocketService.$onlineUserIDs.assign(to: &$onlineLogins)
+        restoreConnectionWatch = webSocketService.$state
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in self?.restoreConnectionChanged(state) }
         networkMonitor.onBecameOnline = { [weak self] in
-            self?.webSocketService.reconnectIfNeeded()
+            self?.resumeConnectivity()
         }
         if startServices { networkMonitor.start() }
         githubService.onRepositoryChanged = { [weak self] in
@@ -221,62 +258,158 @@ final class AppState: ObservableObject {
     func bootstrapBackend() async {
         defer { isBootstrapping = false }
 
-        // Configure RevenueCat before restoring the session, so a restored account is
-        // re-identified to the SDK and the entitlement is known before the first screen.
         SubscriptionService.shared.configure()
-
         guard let backendBaseURL else { return }
         aiService.configure(backendBaseURL: backendBaseURL)
         PushService.shared.configure(backendBaseURL: backendBaseURL)
         await restoreSessionIfNeeded()
     }
 
-    func restoreSessionIfNeeded() async {
-        guard !isGuest else { return }
+    func resumeConnectivity() {
+        cardService.discardExpiredCachedFeed()
+        if restoreStatus == .accountOffline {
+            Task { await restoreSessionIfNeeded() }
+        } else {
+            webSocketService.reconnectIfNeeded()
+        }
+    }
+
+    func retrySessionRestore() async {
+        if restoreStatus == .workspaceOffline || (isAuthenticated && connectionState == .offline) {
+            webSocketService.reconnectIfNeeded()
+        } else {
+            await restoreSessionIfNeeded()
+        }
+    }
+
+    private func restoreSessionIfNeeded() async {
+        guard !isGuest, restoreStatus != .checkingAccount,
+              let token = SessionStore.sessionToken, let backendBaseURL else { return }
+        let isEmail = SessionStore.hasSavedEmailSession
+        guard isEmail || (SessionStore.hasSavedGitHubSession && githubService.restoreSavedSession()) else { return }
         let generation = sessionGeneration
-        if SessionStore.hasSavedEmailSession, let login = SessionStore.currentUserID {
-            if let token = SessionStore.sessionToken, let backendBaseURL {
-                do {
-                    let restored = try await EmailAuthService.restore(token: token, baseURL: backendBaseURL)
-                    guard generation == sessionGeneration else { return }
-                    await activateEmailSession(login: restored.login, orgId: restored.orgId, name: nil,
-                                               sessionToken: restored.token, accountID: restored.userID)
-                    return
-                } catch EmailAuthService.Failure.invalidSession {
-                    guard generation == sessionGeneration else { return }
+        let savedLogin = SessionStore.currentUserID
+        let savedAccount = SessionStore.accountID
+        let savedTeam = SessionStore.orgId
+
+        restoreRetry?.cancel()
+        restoreRetry = nil
+        restoreStatus = .checkingAccount
+        let sessionMark = SessionStore.consentMark(forSessionToken: token)
+        // The saved consent binds the local identity to this sign-in. The
+        // cache independently binds the cards to that session and workspace.
+        if !isAuthenticated, currentUser == nil,
+           let savedLogin, isEmail || savedLogin == githubService.connection?.username,
+           let savedTeam, let savedAccount, isEmail || savedAccount == SessionStore.githubUserId,
+           SessionStore.aiConsentSession == sessionMark {
+            cardService.setActiveUser(savedLogin)
+            let scope = CardCache.Scope(orgID: savedTeam, accountID: savedAccount, login: savedLogin, sessionMark: sessionMark)
+            if cardService.adoptOrganization(savedTeam, cacheScope: scope) {
+                currentUser = User(id: savedLogin, name: Self.readableLogin(savedLogin), role: "Member", teamID: savedTeam,
+                                   githubUsername: isEmail ? nil : savedLogin)
+                isBootstrapping = false
+            }
+        }
+
+        do {
+            if isEmail {
+                let restored = try await EmailAuthService.restore(token: token, baseURL: backendBaseURL)
+                guard generation == sessionGeneration, SessionStore.sessionToken == token else { return }
+                guard Self.matchesSavedIdentity(login: restored.login, accountID: restored.userID,
+                                                savedLogin: savedLogin, savedAccountID: savedAccount) else {
                     signOut()
                     return
-                } catch {
-                    // Offline or temporary server failure: retain cached work and retry connectivity.
-                    guard generation == sessionGeneration, !Task.isCancelled else { return }
+                }
+                await activateEmailSession(login: restored.login, orgId: restored.workspace(restoring: savedTeam), name: nil,
+                                           sessionToken: token, accountID: restored.userID, restoring: true)
+            } else {
+                try await githubService.validateSavedSession()
+                guard generation == sessionGeneration, SessionStore.sessionToken == token else { return }
+                guard let connection = githubService.connection, let accountID = SessionStore.githubUserId,
+                      Self.matchesSavedIdentity(login: connection.username, accountID: accountID,
+                                                savedLogin: savedLogin, savedAccountID: savedAccount) else {
+                    signOut()
+                    return
+                }
+                // The joined workspace can differ from the linked repository.
+                // Join it directly and let the relay check membership there.
+                await activateGitHubSession(connection: connection, restoringWorkspace: savedTeam ?? connection.repository)
+            }
+        } catch {
+            guard generation == sessionGeneration, SessionStore.sessionToken == token, !Task.isCancelled else { return }
+            if case EmailAuthService.Failure.invalidSession = error {
+                signOut()
+            } else if (error as? GitHubServiceError)?.requiresSignInToRestore == true {
+                signOut()
+            } else {
+                restoreStatus = .accountOffline
+                if networkMonitor.isOnline {
+                    restoreRetry = Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(10))
+                        guard !Task.isCancelled, let self else { return }
+                        self.restoreRetry = nil
+                        if self.networkMonitor.isOnline { await self.restoreSessionIfNeeded() }
+                    }
                 }
             }
-            await activateEmailSession(login: login, orgId: SessionStore.orgId ?? "", name: nil, accountID: SessionStore.accountID)
-            return
         }
-        guard SessionStore.hasSavedGitHubSession,
-              githubService.restoreSavedSession() else {
-            return
-        }
-        do {
-            try await githubService.validateSavedSession()
-        } catch {
-            guard generation == sessionGeneration else { return }
-            if (error as? GitHubServiceError)?.invalidatesSavedSession == true {
-                githubService.disconnect()
-                SessionStore.clear()
+    }
+
+    nonisolated static func matchesSavedIdentity(login: String, accountID: String, savedLogin: String?, savedAccountID: String?) -> Bool {
+        (savedLogin == nil || savedLogin == login) && (savedAccountID == nil || savedAccountID == accountID)
+    }
+
+    private func restoreConnectionChanged(_ state: ConnectionState) {
+        guard webSocketService.state == state else { return }
+        cardService.discardExpiredCachedFeed()
+        if case .refused = state {
+            switch webSocketService.accessLoss {
+            case .signInRequired:
+                signOut()
                 return
+            case .membershipRevoked:
+                requireWorkspaceSelection()
+                return
+            case nil:
+                break
             }
-            // The saved identity and cached feed remain usable during an
-            // outage. The relay will validate membership again on reconnect.
         }
-        guard generation == sessionGeneration else { return }
-        guard let connection = githubService.connection else { return }
-        let savedTeam = SessionStore.orgId
-        await activateGitHubSession(connection: connection)
-        if let savedTeam, savedTeam != connection.repository, currentUser?.id == connection.username {
-            try? await switchToJoinedTeam(savedTeam)
+        guard restoreStatus == .joiningWorkspace || restoreStatus == .workspaceOffline else { return }
+        switch state {
+        case .connected:
+            restoreStatus = nil
+        case .refused:
+            cardService.reset()
+            restoreStatus = nil
+        case .offline:
+            restoreStatus = .workspaceOffline
+        case .connecting:
+            break
         }
+    }
+
+    private func requireWorkspaceSelection() {
+        guard isAuthenticated, var user = currentUser else { return }
+        finishRestore()
+        webSocketService.disconnect()
+        cardService.reset()
+        AppReads.shared.reset()
+        user.teamID = nil
+        currentUser = user
+        SessionStore.orgId = nil
+        ShareSession.clear()
+        organization = OrganizationGraph(nodes: [], edges: [])
+        workspaceMembers = []
+        workspaceName = nil; canRenameWorkspace = false
+        membersLoading = false
+        membersError = nil
+        userContext = ""
+        needsWorkspaceSelection = true
+    }
+
+    private func cacheScope(for user: User, accountID: String?, token: String?) -> CardCache.Scope? {
+        guard let orgID = user.teamID, !orgID.isEmpty, let accountID, let token else { return nil }
+        return .init(orgID: orgID, accountID: accountID, login: user.id, sessionMark: SessionStore.consentMark(forSessionToken: token))
     }
 
     static func user(from connection: GitHubConnection) -> User {
@@ -307,6 +440,7 @@ final class AppState: ObservableObject {
     /// no relay or connected external tool receives them.
     func activateGuestSession() {
         sessionGeneration = UUID()
+        finishRestore()
         webSocketService.disconnect()
         webSocketService.clearPendingEvents()
         cardService.reset()
@@ -335,10 +469,13 @@ final class AppState: ObservableObject {
     /// Signed in with an email code. Same shape as a GitHub session minus the
     /// repository: the org comes from the server, and the person's teammates
     /// are whoever else is in it rather than a repo's collaborators.
-    func activateEmailSession(login: String, orgId: String, name: String?, sessionToken: String? = nil, accountID: String? = nil) async {
+    func activateEmailSession(login: String, orgId: String?, name: String?, sessionToken: String? = nil, accountID: String? = nil, restoring: Bool = false) async {
         guard let token = sessionToken ?? SessionStore.sessionToken, !token.isEmpty, !login.isEmpty else { return }
+        let needsWorkspaceSelection = restoring && orgId == nil
+        let orgId = orgId ?? ""
         sessionGeneration = UUID()
         let generation = sessionGeneration
+        if !restoring { finishRestore() }
         webSocketService.disconnect()
         guard await requestAIConsent(sessionToken: token), generation == sessionGeneration else {
             if generation == sessionGeneration { signOut() }
@@ -364,30 +501,18 @@ final class AppState: ObservableObject {
         membersError = nil
         let display = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let user = User(id: login, name: display.flatMap { $0.isEmpty ? nil : $0 } ?? AppState.readableLogin(login), role: "Member", teamID: orgId.isEmpty ? nil : orgId, githubUsername: nil)
-        currentUser = user
-        isAuthenticated = true
-        if orgId.isEmpty {
-            cardService.reset()
-            cardService.setActiveUser(user.id)
-            membersError = String(localized: "This account has no workspace. Join a team to send requests.")
-        } else {
-            cardService.setActiveUser(user.id)
-            cardService.adoptOrganization(orgId)
-            do {
-                try await webSocketService.connect(urlString: relayURL, userId: user.id, orgId: orgId, sessionToken: token)
-            } catch { }
-        }
-        guard generation == sessionGeneration else { return }
-        if let accountID { await SubscriptionService.shared.identify(accountID) }
+        self.needsWorkspaceSelection = needsWorkspaceSelection
+        await openWorkspace(user: user, token: token, accountID: accountID, restoring: restoring)
         guard generation == sessionGeneration else { return }
         PushService.shared.registerExistingToken(sessionToken: token)
         Task { await refreshWorkspaceMembers() }
         Task { await adoptAccountLanguage() }
     }
 
-    func activateGitHubSession(connection: GitHubConnection) async {
+    func activateGitHubSession(connection: GitHubConnection, restoringWorkspace: String? = nil) async {
         sessionGeneration = UUID()
         let generation = sessionGeneration
+        if restoringWorkspace == nil { finishRestore() }
         webSocketService.disconnect()
         let sessionToken = SessionStore.sessionToken
         guard await requestAIConsent(sessionToken: sessionToken), generation == sessionGeneration else {
@@ -402,50 +527,71 @@ final class AppState: ObservableObject {
         workspaceMembers = []
         workspaceName = nil; canRenameWorkspace = false
         membersError = nil
-        let user = AppState.user(from: connection)
+        var user = AppState.user(from: connection)
+        let orgId = restoringWorkspace ?? connection.repository
+        user.teamID = orgId
         if currentUser?.teamID != user.teamID {
             organization = OrganizationGraph(nodes: [], edges: [])
         }
-        currentUser = user
-        isAuthenticated = true
+        let accountID = SessionStore.githubUserId
         SessionStore.currentUserID = user.id
-        SessionStore.orgId = connection.repository
-        ShareSession.publish(token: sessionToken, org: connection.repository)
-        SessionStore.accountID = SessionStore.githubUserId
-        cardService.setActiveUser(user.id)
-        let orgId = connection.repository            // "owner/repo"
-        // The cached feed goes up before the socket is even dialled. Waiting for
-        // the relay means a blank screen on a slow network and a permanently
-        // blank one with no network at all.
-        cardService.adoptOrganization(orgId)
-        do {
-            try await webSocketService.connect(
-                urlString: relayURL,
-                userId: user.id,
-                orgId: orgId,
-                sessionToken: SessionStore.sessionToken
-            )
-        } catch {
-            // Relay unreachable: still let the user in; the feed will be empty.
-        }
-        guard generation == sessionGeneration else { return }
-        // RevenueCat's app_user_id must match what the Worker asks about.
-        if let githubId = SessionStore.githubUserId {
-            await SubscriptionService.shared.identify(githubId)
-        }
+        SessionStore.orgId = orgId
+        ShareSession.publish(token: sessionToken, org: orgId)
+        SessionStore.accountID = accountID
+        await openWorkspace(user: user, token: sessionToken, accountID: accountID, restoring: restoringWorkspace != nil)
         guard generation == sessionGeneration else { return }
         // The device token is bound to a person on the server. Re-binding it on
         // sign-in is what stops a phone that changed hands from receiving the
         // previous account's decisions.
         PushService.shared.registerExistingToken(sessionToken: SessionStore.sessionToken)
         // Load the org in the background so entry never blocks on reachability.
-        Task { await loadOrganization(owner: orgOwner(orgId), repo: orgRepo(orgId)) }
+        if orgId == connection.repository {
+            Task { await loadOrganization(owner: orgOwner(orgId), repo: orgRepo(orgId)) }
+        }
         Task { await refreshWorkspaceMembers() }
         // And the account's language: chosen here, on the web or on another
         // phone, it is one choice. Pushing this phone's language on every
         // start used to overwrite a choice made anywhere else, and the web
         // stayed in English beside cards written in Japanese.
         Task { await adoptAccountLanguage() }
+    }
+
+    private func openWorkspace(user: User, token: String?, accountID: String?, restoring: Bool) async {
+        let generation = sessionGeneration
+        let orgID = user.teamID ?? ""
+        if orgID.isEmpty {
+            cardService.reset()
+            membersError = String(localized: "This account has no workspace. Join a team to send requests.")
+        }
+        cardService.setActiveUser(user.id)
+        if !orgID.isEmpty {
+            cardService.adoptOrganization(orgID, cacheScope: cacheScope(for: user, accountID: accountID, token: token))
+        }
+        currentUser = user
+        isAuthenticated = true
+        if restoring {
+            isBootstrapping = false
+            restoreStatus = orgID.isEmpty ? nil : .joiningWorkspace
+        }
+
+        // Billing and the relay both need the confirmed identity. They can
+        // start together, and a slow purchase service need not hold the feed.
+        let billing = Task {
+            guard generation == sessionGeneration, let accountID else { return }
+            await SubscriptionService.shared.identify(accountID)
+        }
+        if !orgID.isEmpty {
+            try? await webSocketService.connect(urlString: relayURL, userId: user.id, orgId: orgID, sessionToken: token)
+        }
+        if !restoring { await billing.value }
+    }
+
+    private func finishRestore() {
+        restoreRetry?.cancel()
+        restoreRetry = nil
+        restoreStatus = nil
+        needsWorkspaceSelection = false
+        isBootstrapping = false
     }
 
     private func orgOwner(_ full: String) -> String { full.split(separator: "/").first.map(String.init) ?? "" }
@@ -472,6 +618,7 @@ final class AppState: ObservableObject {
 
     func signOut() {
         sessionGeneration = UUID()
+        finishRestore()
         resolveAIConsent(false)
         let generation = sessionGeneration
         let sessionToken = SessionStore.sessionToken

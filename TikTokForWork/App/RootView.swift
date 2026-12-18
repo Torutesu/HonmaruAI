@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct RootView: View {
+    var launchFinished = true
     @EnvironmentObject private var appState: AppState
     @ObservedObject private var updates = AppUpdateService.shared
     /// Signed out by a workspace's login rules: said once, on the way out.
@@ -10,7 +11,18 @@ struct RootView: View {
         Group {
             if appState.isAwaitingAIConsent {
                 AIDataConsentView { appState.resolveAIConsent($0) }
-            } else if appState.isBootstrapping {
+            } else if appState.needsWorkspaceSelection {
+                WorkspaceSwitcherSheet(requiresSelection: true)
+            } else if appState.isShowingSavedFeed || (appState.isAuthenticated && appState.currentUser != nil) {
+                AppShell(launchFinished: launchFinished)
+            } else if appState.restoreStatus == .accountOffline {
+                VStack(spacing: 12) {
+                    Text("Offline").foregroundStyle(Theme.Colors.textSecondary)
+                    Button("Try again") { Task { await appState.retrySessionRestore() } }
+                }
+                .font(Theme.TypeScale.caption)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if appState.isBootstrapping || appState.restoreStatus == .checkingAccount {
                 ProgressView("Restoring session…")
                     .tint(Theme.Colors.accent)
                     .font(Theme.TypeScale.caption)
@@ -18,15 +30,11 @@ struct RootView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, Theme.Spacing.screen)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if appState.isAuthenticated, appState.currentUser != nil {
-                AppShell()
             } else {
                 OnboardingView()
             }
         }
         .appBackground()
-        .animation(.easeOut(duration: 0.2), value: appState.isAuthenticated)
-        .animation(.easeOut(duration: 0.2), value: appState.isBootstrapping)
         .onReceive(NotificationCenter.default.publisher(for: .sessionPolicyEnded)) { _ in
             guard appState.isAuthenticated else { return }
             appState.signOut()

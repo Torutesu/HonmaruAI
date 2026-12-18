@@ -51,7 +51,7 @@ struct RequestDetailView: View {
                         }
                         Text(card.displaySummary).font(.body).lineSpacing(6).fixedSize(horizontal: false, vertical: true)
                         // A daily report: the draft itself, to change and post.
-                        if card.dailyReport != nil, card.recipientUserID == appState.currentUser?.id { DailyReportEditor(card: card) }
+                        if card.dailyReport != nil, card.recipientUserID == appState.currentUser?.id { DailyReportEditor(card: card).disabled(!canAct) }
                         if !card.displayContext.isEmpty { section("Context", text: card.displayContext) }
                         if let source = card.sourceApp {
                             VStack(alignment: .leading, spacing: 9) {
@@ -63,7 +63,7 @@ struct RequestDetailView: View {
                         if let original = card.sourceInstruction, !original.isEmpty, original != card.summary { section("Original request", text: original) }
                         if let videoURL = card.videoURL {
                             CardVideoView(urlString: videoURL) {
-                                guard let base = appState.backendBaseURL, let orgId = appState.currentUser?.teamID else { return nil }
+                                guard appState.isAuthenticated, let base = appState.backendBaseURL, let orgId = appState.currentUser?.teamID else { return nil }
                                 return try? await ChatService.cardVideoURL(orgId: orgId, cardId: card.id, base: base)
                             }
                         }
@@ -71,7 +71,7 @@ struct RequestDetailView: View {
                             Label("Waiting for workspace sync", systemImage: "arrow.triangle.2.circlepath").font(.subheadline).foregroundStyle(Theme.Colors.textSecondary)
                         }
                         if !appState.isGuest, card.dailyReport == nil, let me = appState.currentUser?.id, card.recipientUserID == me || card.senderUserID == me {
-                            flagBlock(card)
+                            flagBlock(card).disabled(appState.isShowingSavedFeed)
                         }
                         if !card.isPending {
                             VStack(alignment: .leading, spacing: 12) {

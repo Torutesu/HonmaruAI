@@ -107,10 +107,10 @@ struct WorkspaceSwitcherButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Switch workspace")
         .accessibilityValue(Text(verbatim: appState.workspaceDisplayName))
-        .disabled(appState.isGuest)
+        .disabled(appState.isGuest || appState.isShowingSavedFeed)
         .sheet(isPresented: $open) { WorkspaceSwitcherSheet { entries = $0 }.environmentObject(appState) }
-        .task(id: appState.currentUser?.teamID) {
-            guard !appState.isGuest, let base = appState.backendBaseURL else { return }
+        .task(id: appState.isAuthenticated ? appState.currentUser?.teamID : nil) {
+            guard appState.isAuthenticated, !appState.isGuest, let base = appState.backendBaseURL else { return }
             entries = (try? await WorkspaceDirectory.list(base: base)) ?? entries
         }
     }
@@ -119,6 +119,7 @@ struct WorkspaceSwitcherButton: View {
 struct WorkspaceSwitcherSheet: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    var requiresSelection = false
     var onLoaded: ([WorkspaceEntry]) -> Void = { _ in }
     @State private var entries: [WorkspaceEntry] = []
     @State private var loading = true
@@ -156,11 +157,13 @@ struct WorkspaceSwitcherSheet: View {
                         .accessibilityAddTraits(w.id == appState.currentUser?.teamID ? .isSelected : [])
                     }
                     Divider().padding(.vertical, 8)
-                    NavigationLink { TeamSettingsView().environmentObject(appState) } label: {
-                        menuLabel("Workspace settings")
+                    if !requiresSelection {
+                        NavigationLink { TeamSettingsView().environmentObject(appState) } label: {
+                            menuLabel("Workspace settings")
+                        }
+                        .buttonStyle(.plain)
+                        Divider().padding(.vertical, 8)
                     }
-                    .buttonStyle(.plain)
-                    Divider().padding(.vertical, 8)
                     Button { adding = true } label: { menuLabel("Add a workspace") }
                         .buttonStyle(.plain)
                     if !appState.isGuest {
@@ -183,7 +186,11 @@ struct WorkspaceSwitcherSheet: View {
             .disabled(busy)
             .overlay { if busy { ProgressView() } }
             .navigationTitle("Workspaces").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+            .toolbar {
+                if !requiresSelection {
+                    ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                }
+            }
             .confirmationDialog("Add a workspace", isPresented: $adding, titleVisibility: .visible) {
                 Button("Create a new workspace") { text = ""; error = nil; mode = .create }
                 Button("Join with an invitation") { text = ""; error = nil; mode = .join }
