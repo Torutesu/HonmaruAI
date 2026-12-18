@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { Icon } from './Icon'
 import { useT } from '../utils/i18n'
 import { cellText, type Column, type Row, type View, type Table } from '../utils/harness'
+import { enterKey } from '../utils/keys'
 import { instantFromLocalDateTime, localDateTimeInZone, timeInZone, yearMonthInZone } from '../utils/zonedDateTime'
 
 // Calendar dates are all-day values, never parsed in the browser's timezone.
@@ -25,10 +26,34 @@ export function AppCalendar({ view, table, onMove, onOpen, displayCellText = cel
   const title = table.columns.find(c => c.type === 'text') || table.columns[0]
   const event = (row: Row) => {
     const label = (title ? displayCellText(title, row.values[title.id]) : '') || t('No value')
+    const datetime = dateColumn?.type === 'datetime'
+    const saved = String(row.values[view.dateColumn!] || '')
+    const value = datetime ? localDateTimeInZone(saved, timeZone) : saved
     return <div className="hx-card" key={row.id}>
       <div className="hx-card-title">{onOpen ? <button className="hx-record-title" onClick={()=>onOpen(row)} aria-label={`${label}の詳細を開く`}>{label}<Icon name="maximize" size={13}/></button> : label}</div>
       {dateColumn?.type==='datetime'&&typeof row.values[view.dateColumn!] === 'string'&&<time className="hx-calendar-event-time" dateTime={String(row.values[view.dateColumn!])}>{timeInZone(String(row.values[view.dateColumn!]),timeZone)} · {timeZone}</time>}
-      <input type={dateColumn?.type==='datetime'?'datetime-local':'date'} step={dateColumn?.type==='datetime'?1:undefined} className="hx-cell-input" aria-label={t(dateColumn?.type==='datetime'?'Date and time':'Date')} value={dateColumn?.type==='datetime'?localDateTimeInZone(String(row.values[view.dateColumn!]||''),timeZone):String(row.values[view.dateColumn!] || '')} onChange={e => {const next=dateColumn?.type==='datetime'?instantFromLocalDateTime(e.target.value,timeZone):e.target.value;if(next)onMove(row,next)}} />
+      <input key={`${view.dateColumn}:${value}`} type={datetime ? 'datetime-local' : 'date'} step={datetime ? 1 : undefined}
+        className="hx-cell-input" aria-label={t(datetime ? 'Date and time' : 'Date')} defaultValue={value}
+        onBlur={e => {
+          const input = e.currentTarget
+          const draft = input.value
+          const valid = input.validity.valid
+          input.value = value
+          // The browser can omit zero seconds from the input value.
+          if (!valid || draft === value || (datetime && `${draft}:00` === value)) return
+          const next = datetime ? instantFromLocalDateTime(draft, timeZone) : /^\d{4}-\d{2}-\d{2}$/.test(draft) ? draft : null
+          if (next) onMove(row, next)
+        }}
+        onKeyDown={e => {
+          if (enterKey(e)) {
+            e.preventDefault()
+            e.currentTarget.blur()
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            e.currentTarget.value = value
+          }
+        }} />
     </div>
   }
   return <section aria-label={view.name}>
