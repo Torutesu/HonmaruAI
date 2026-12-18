@@ -471,6 +471,15 @@ export const ClassicList: React.FC<Props> = ({
   const [sidebarPending, setSidebarPending] = useState(false)
   const [sidebarUncertain, setSidebarUncertain] = useState(false)
   const [sidebarRemote, setSidebarRemote] = useState<SidebarLayout | null>(null)
+  // A star saves in well under a second, and the star itself is the feedback.
+  // Mention the save only when it is slow, and not as an error.
+  const [sidebarSlow, setSidebarSlow] = useState(false)
+  useEffect(() => {
+    setSidebarSlow(false)
+    if (!sidebarPending) return
+    const timer = setTimeout(() => setSidebarSlow(true), 4000)
+    return () => clearTimeout(timer)
+  }, [sidebarPending])
   const [sidebarChecking, setSidebarChecking] = useState(false)
   const sidebarSessionIsCurrent = () => {
     try { return currentSidebarSession(localStorage, api.httpBase, api.sessionToken, userId) } catch { return false }
@@ -6108,7 +6117,7 @@ export const ClassicList: React.FC<Props> = ({
   return (
     <div ref={interactionRoot} className={`classic slk${current || special ? ' in-thread' : ''}${phoneRoot ? ' phone-root' : ''}${detail || thread || profile ? ' with-pane' : ''}${sourceThreadApp ? ' hx-thread-app' : ''}${harness && thread && !detail && !profile && !activityOpen ? ' hx-focused-thread' : ''}${sideHidden ? ' side-hidden' : ''}${density === 'compact' ? ' compact' : ''}`} onClick={onMentionClick} onKeyDown={onMentionKey}>
       <aside className="slk-side" aria-label={t('Conversations')} data-sidebar-ready={sidebarReady ? '1' : undefined}>
-        {sidebarPending && !sidebarUncertain && <p className="cl-problem" role="status">{locale === 'ja' ? 'サイドバーの変更を保存中です。同じタブでこのワークスペースに戻ると未完了の保存を再試行します。' : 'Saving sidebar changes. Pending changes retry when you return to this workspace in the same tab.'}</p>}
+        {sidebarSlow && sidebarPending && !sidebarUncertain && <p className="cl-saving" role="status">{locale === 'ja' ? 'サイドバーの変更を保存中です。同じタブでこのワークスペースに戻ると未完了の保存を再試行します。' : 'Saving sidebar changes. Pending changes retry when you return to this workspace in the same tab.'}</p>}
         {sidebarUncertain && <div className="cl-problem" role="alert">
           <p>{locale === 'ja' ? '保存結果が不明です。変更はこの画面に保留され、追加の変更は停止しています。画面を閉じるか再読み込みすると保留中の変更が失われる可能性があります。' : 'The save result is unknown. Changes remain pending on this screen and further edits are stopped. Closing or reloading this screen may discard pending changes.'}</p>
           <button type="button" disabled={sidebarChecking} onClick={() => void checkSavedSidebar()}>{locale === 'ja' ? '保存状態を確認' : 'Check saved sidebar'}</button>
