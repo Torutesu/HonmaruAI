@@ -20,7 +20,7 @@ import {
   createSession, getSession, upsertUser, upsertMembership, upsertAgent, isMember, listOrgNodes,
   getConnectorConfig, setConnectorConfig, rememberPullWorkspace, ingestWorkspaceOf, createOAuthState, consumeOAuthState,
   getUserByGithubId, getUserByLogin, registerDevice, removeDevice, retainMemberships, cardsCreatedSince,
-  isIngested, markIngested, saveCard,
+  isIngested, markIngested, saveCard, cardHistoryPage, countDecidedCards,
   saveCardLocalization, setUserLocale, setUserNotifyEmail, setUserEmail, normalizeLocale,
   registerSubscription, removeSubscription, listBusinesses, hasPrivateBusinesses, upsertBusiness, createPrivateBusiness, removeBusiness, businessSlug, renameBusiness,
   rememberConnections, getCard, normalizeAliases, setUserAliases, parseAliases,
@@ -2895,6 +2895,31 @@ async function handle(request, env, url, ctx) {
         await announceCards(env, orgId, [result.card], { isNew: false });
       });
       return json({ on: result.on, reactions: result.reactions, card: result.card });
+    }
+
+    if (url.pathname === "/cards" && request.method === "GET") {
+      const orgId = url.searchParams.get("orgId") || "";
+      if (!orgId) return json({ message: "orgId is required" }, 400);
+      const denied = await requireMember(env, request, orgId);
+      if (denied) return denied;
+      const session = await getSession(env.DB, request.headers.get("x-session-token"));
+      const me = session && await getUserByGithubId(env.DB, session.github_id);
+      if (!me?.login) return json({ message: "invalid session" }, 401);
+      if (url.searchParams.get("count") === "1") {
+        return json({ decidedCount: await countDecidedCards(env.DB, orgId, me.login) });
+      }
+      const cursor = url.searchParams.get("before");
+      let before = null;
+      if (cursor !== null) {
+        try { before = JSON.parse(cursor); } catch { /* checked below */ }
+        if (!Array.isArray(before) || before.length !== 2 || !Number.isFinite(before[0]) || typeof before[1] !== "string" || !before[1]) {
+          return json({ message: "invalid history cursor" }, 400);
+        }
+      }
+      const limit = Math.min(100, Math.max(1, Math.trunc(Number(url.searchParams.get("limit"))) || 50));
+      const page = await cardHistoryPage(env.DB, orgId, me.login, limit, before);
+      // Only the people on each card can browse it here, even in a private room.
+      return json({ ...page, cards: page.cards.filter((card) => card.recipientUserID === me.login || card.senderUserID === me.login) });
     }
 
     const cardById = url.pathname.match(/^\/cards\/([^/]+)$/);

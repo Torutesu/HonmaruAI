@@ -7,6 +7,54 @@ export async function loadStore(db, orgId) {
     .prepare("SELECT data FROM cards WHERE org_id = ?1")
     .bind(orgId)
     .all();
+  return cardsByRecipient(results);
+}
+
+const RECENT_DECIDED_CARD_LIMIT = 300;
+const CARD_RECENCY = "COALESCE(julianday(decided_at), julianday(json_extract(data, '$.decision.decidedAt')), julianday(created_at), 0)";
+// The fallback includes old cards whose status was only written into data.
+const DECIDED_CARD = "COALESCE(status, json_extract(data, '$.status'), 'pending') <> 'pending'";
+
+export async function loadJoinStore(db, orgId) {
+  const { results } = await db.prepare(
+    `SELECT data FROM cards WHERE org_id = ?1 AND status = 'pending'
+     UNION ALL
+     SELECT data FROM cards WHERE org_id = ?1 AND status IS NULL
+       AND COALESCE(json_extract(data, '$.status'), 'pending') = 'pending'
+     UNION ALL
+     SELECT data FROM (
+       SELECT data FROM cards WHERE org_id = ?1 AND ${DECIDED_CARD}
+       ORDER BY ${CARD_RECENCY} DESC, card_id DESC LIMIT ?2
+     )`
+  ).bind(orgId, RECENT_DECIDED_CARD_LIMIT).all();
+  return cardsByRecipient(results);
+}
+
+export async function cardHistoryPage(db, orgId, login, limit, before) {
+  const { results } = await db.prepare(
+    `SELECT data, card_id, ${CARD_RECENCY} AS recency FROM cards
+     WHERE org_id = ?1 AND (recipient_user_id = ?2 OR sender_user_id = ?2)
+       AND ${DECIDED_CARD}
+       ${before ? `AND (${CARD_RECENCY}, card_id) < (?4, ?5)` : ""}
+     ORDER BY ${CARD_RECENCY} DESC, card_id DESC LIMIT ?3`
+  ).bind(orgId, login, limit + 1, ...(before || [])).all();
+  const page = results.slice(0, limit);
+  const last = page.at(-1);
+  return {
+    cards: page.map((row) => JSON.parse(row.data)),
+    next: results.length > limit ? JSON.stringify([last.recency, last.card_id]) : null,
+  };
+}
+
+export async function countDecidedCards(db, orgId, login) {
+  const row = await db.prepare(
+    `SELECT COUNT(*) AS total FROM cards
+     WHERE org_id = ?1 AND recipient_user_id = ?2 AND ${DECIDED_CARD}`
+  ).bind(orgId, login).first();
+  return row.total;
+}
+
+function cardsByRecipient(results) {
   const store = {};
   for (const row of results) {
     const card = JSON.parse(row.data);

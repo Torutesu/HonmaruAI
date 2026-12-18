@@ -48,6 +48,7 @@ import { ForYou } from '../utils/forYou'
 import { harnessApi, useWorkspaceMode } from '../utils/harness'
 import { openAppActivityPush } from './DashboardPushNavigation'
 import { connectionAbandoned, connectionFailed, connectionRecovered } from '../utils/connectionFailures'
+import { useCardHistory } from '../utils/useCardHistory'
 
 // The screens a person opens now and then load when they are opened: the
 // first page is the conversation, not the settings behind it.
@@ -300,6 +301,11 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   }, [])
 
   const relayHttpUrl = relayUrl.replace(/^ws/, 'http')
+  const cardHistory = useCardHistory(relayHttpUrl, orgId, sessionToken)
+  const { reset: resetHistory, remove: removeHistoryCard } = cardHistory
+  useEffect(() => {
+    if (screen === 'history' && cardHistory.next === undefined && cardHistory.status === 'idle') void cardHistory.load(state.cardsById)
+  }, [screen, cardHistory.next, cardHistory.status, cardHistory.load, state.cardsById])
   // Simple or harness (docs/kylon-gap-plan.md): what the rail offers.
   const jamSnapshot=useJamSnapshot(JSON.stringify([relayUrl,userId,orgId,sessionToken]))
   const { mode: workspaceMode, simpleOnly, loaded: workspaceModeLoaded,offline:workspaceModeOffline,error:workspaceModeError,retry:retryWorkspaceMode,setSimpleOnly } = useWorkspaceMode(relayHttpUrl, orgId, sessionToken)
@@ -411,6 +417,8 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     wsClient.onSynced = () => {
       if (ignore) return
       setSynced(true)
+      resetHistory()
+      setFetched(null)
       jamSnapshot.reset()
       // A new socket is in no Jam: a call this tab was in joins again.
       window.dispatchEvent(new CustomEvent('honmaru:jam', { detail: { name: 'reset', value: {} } }))
@@ -429,7 +437,12 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       }
     }
     wsClient.onCardUpdated = (card) => { if (!ignore) addDebugLog(`Card updated: ${card.id}`) }
-    wsClient.onCardDeleted = (cardId) => { if (!ignore) addDebugLog(`Card deleted: ${cardId}`) }
+    wsClient.onCardDeleted = (cardId) => {
+      if (ignore) return
+      removeHistoryCard(cardId)
+      setFetched((previous) => previous?.id === cardId ? { id: cardId, card: null } : previous)
+      addDebugLog(`Card deleted: ${cardId}`)
+    }
     wsClient.onPresence = (who, status) => {
       if (ignore) return
       addDebugLog(`Presence: ${who} → ${status}`)
@@ -563,7 +576,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       window.removeEventListener('honmaru:typing-send', typingSend)
       wsClient.disconnect()
     }
-  }, [relayUrl, userId, orgId, sessionToken, addDebugLog, onLeft])
+  }, [relayUrl, userId, orgId, sessionToken, addDebugLog, onLeft, resetHistory, removeHistoryCard])
 
   // Using the app, here: the relay is told at most every thirty seconds, so
   // a message for you reaches your phone only when you are not at a screen.
@@ -1026,7 +1039,12 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   const askedFor = useRef(new Set<string>())
   const noTranslator = useRef(false)
   const locale = getLocale()
-  const rawCards = Object.values(state.cardsById || {})
+  const rawCards = useMemo(() => Object.values({ ...cardHistory.cardsById, ...state.cardsById }), [cardHistory.cardsById, state.cardsById])
+  const olderDecisions = cardHistory.next !== null ? (
+    <button type="button" className="pill-btn" disabled={cardHistory.status === 'loading'} onClick={() => void cardHistory.load(state.cardsById)}>
+      {t(cardHistory.status === 'loading' ? 'Loading…' : cardHistory.status === 'error' ? 'Try again' : 'Load more')}
+    </button>
+  ) : null
   useEffect(() => {
     if (noTranslator.current) return
     // Only what is on screen, and the card in front first: a workspace full
@@ -1064,6 +1082,24 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   const decidedCards = cards
     .filter((c) => c.recipientUserID === userId && (c.status !== 'pending' || c.decision))
     .sort((a, b) => (b.decision?.decidedAt || b.createdAt).localeCompare(a.decision?.decidedAt || a.createdAt))
+  const liveDecidedCount = useMemo(() => Object.values(state.cardsById).filter(
+    (c) => c.recipientUserID === userId && (c.status !== 'pending' || c.decision),
+  ).length, [state.cardsById, userId])
+  const [decidedCount, setDecidedCount] = useState<number | null>(null)
+  useEffect(() => {
+    if (screen !== 'profile') return
+    const controller = new AbortController()
+    const query = new URLSearchParams({ orgId, count: '1' })
+    fetch(`${relayHttpUrl}/cards?${query}`, {
+      signal: controller.signal,
+      headers: { 'x-session-token': sessionToken },
+    }).then(async (response) => {
+      if (!response.ok) return
+      const result = await response.json()
+      if (!controller.signal.aborted && typeof result.decidedCount === 'number') setDecidedCount(result.decidedCount)
+    }).catch(() => { /* show the count of cards we have while offline */ })
+    return () => { controller.abort(); setDecidedCount(null) }
+  }, [screen, orgId, relayHttpUrl, sessionToken, liveDecidedCount, isConnected])
   decidedCardsRef.current = decidedCards
   const sentCards = cards
     .filter((c) => c.senderUserID === userId && c.recipientUserID !== userId)
@@ -1087,6 +1123,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       .then(async (r) => {
         if (ignore) return
         const data = r.ok ? await r.json().catch(() => ({})) : {}
+        if (ignore) return
         setFetched({ id: focusCardId, card: data.card ?? null })
         if (!r.ok) setError(t('That card is not in this workspace.'))
       })
@@ -1147,6 +1184,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
             decided={decidedCards}
             businesses={businesses}
             selectedId={selectedId}
+            olderDecisions={olderDecisions}
             onSelect={(id) => navigate(hashForCard(id))}
           />
           <Feed
@@ -1206,6 +1244,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
           pending={pendingCards}
           sent={sentCards}
           decided={decidedCards}
+          olderDecisions={olderDecisions}
           businesses={businesses}
           presence={presence}
           onOpen={(id) => { try { localStorage.setItem('mode', 'cards') } catch {}; navigate(hashForCard(id)) }}
@@ -1494,6 +1533,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       )}
       {screen === 'history' && (
         <History
+          olderDecisions={olderDecisions}
           decided={decidedCards}
           sent={sentCards}
           businesses={businesses}
@@ -1563,7 +1603,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
           sessionToken={sessionToken}
           businesses={businesses}
           pendingCount={pendingCards.length}
-          decidedCount={decidedCards.length}
+          decidedCount={decidedCount ?? decidedCards.length}
           onOpen={(where) => {
             if (where === 'record') { setScreen(null); setPanel('record') }
             else setScreen(where, 'profile')

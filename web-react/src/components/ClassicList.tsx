@@ -146,6 +146,7 @@ interface Props {
   pending: DecisionCard[]
   sent: DecisionCard[]
   decided: DecisionCard[]
+  olderDecisions?: React.ReactNode
   businesses: Business[]
   presence: Presence
   onOpen: (cardId: string) => void
@@ -363,7 +364,7 @@ function when(iso?: string): string {
 /// the relay's, not invented. On a phone it is one pane at a time: the
 /// sidebar, then the conversation with a way back.
 export const ClassicList: React.FC<Props> = ({
-  linkedFile = null, jamStates, harness = false, newRequest = 0, homeRequest = 0, sourceAppId = null, sourceAppSection, sourceAppDraft, linkedThreadId = null, userId, translationEnabled = null, translationPreferenceRevision = 0, orgName, pending, sent, decided, businesses, presence,
+  linkedFile = null, jamStates, harness = false, newRequest = 0, homeRequest = 0, sourceAppId = null, sourceAppSection, sourceAppDraft, linkedThreadId = null, userId, translationEnabled = null, translationPreferenceRevision = 0, orgName, pending, sent, decided, olderDecisions, businesses, presence,
   onOpen, onNudge, onDecide, api, onSearch, onCompose, onTellAI, onDeleteCard, onViewChange, onOpenRecord, onImmersive, renderCard, onWorkspace, onApps, onWorkflow, workspaceMenu,
   onCreateRoom, onCreateChannel, onRenameChannel, onDeleteChannel, onOpenScreen, onOpenAgentProfile, onPlaces, onStatus, statusOpen, active = true,
 }) => {
@@ -3903,7 +3904,10 @@ export const ClassicList: React.FC<Props> = ({
   // thread — never by leaving the list for the feed.
   const [detailId, setDetailId] = useState<string | null>(null)
   const detail = detailId ? cardsById.get(detailId) : undefined
-  const openCard = (id: string) => { setThread(null); setProfile(null); setSide(null); setDetailId(id) }
+  const openCard = (id: string) => {
+    if (!cardsById.has(id)) { onOpen(id); return }
+    setThread(null); setProfile(null); setSide(null); setDetailId(id)
+  }
 
   // ---- What the header opens ----
   // The journal ("Context"), or the channel's details on one of its tabs.
@@ -5712,7 +5716,7 @@ export const ClassicList: React.FC<Props> = ({
         {problem && <p className="cl-problem" role="alert">{problem}</p>}
         {tab === 'decisions' ? (
           <div className="slk-log slk-decisions">
-            {thread.cards.length === 0 && <p className="slk-empty">{t('No decisions here yet.')}</p>}
+            {thread.cards.length === 0 && !olderDecisions && <p className="slk-empty">{t('No decisions here yet.')}</p>}
             {(['waiting', 'decided'] as const).map((group) => {
               const list = thread.cards.filter((c) => (group === 'waiting' ? c.status === 'pending' : c.status !== 'pending'))
               if (!list.length) return null
@@ -5756,6 +5760,7 @@ export const ClassicList: React.FC<Props> = ({
                 </section>
               )
             })}
+            {olderDecisions}
           </div>
         ) : (
         <div className={thread.view ? 'slk-log with-typing' : 'slk-log'} ref={logAt} onScroll={(e) => {

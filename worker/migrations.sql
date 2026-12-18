@@ -105,6 +105,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_github ON sessions(github_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_sso_connection ON sessions(sso_connection_id);
 CREATE INDEX IF NOT EXISTS idx_memberships_user ON memberships(user_github_id);
 CREATE INDEX IF NOT EXISTS idx_cards_org_created ON cards(org_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_cards_recent_decided ON cards (org_id, COALESCE(julianday(decided_at), julianday(json_extract(data, '$.decision.decidedAt')), julianday(created_at), 0) DESC, card_id DESC) WHERE COALESCE(status, json_extract(data, '$.status'), 'pending') <> 'pending';
 CREATE INDEX IF NOT EXISTS idx_channel_messages_author ON channel_messages(org_id, author_login, created_at);
 CREATE INDEX IF NOT EXISTS idx_push_queue_created ON push_queue(created_at);
 CREATE INDEX IF NOT EXISTS idx_activity_reads_read ON activity_reads(read_at);
