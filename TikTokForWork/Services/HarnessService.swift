@@ -41,6 +41,7 @@ enum HarnessService {
     struct Row: Decodable, Identifiable {
         let id: String
         let values: [String: JSONValue]
+        let updatedAt: String
     }
 
     struct Metric: Decodable, Identifiable {
@@ -305,11 +306,13 @@ enum HarnessService {
     static func addRow(table: String, values: [String: Any], orgId: String, base: URL) async throws {
         _ = try await call("POST", "/tables/\(table)/rows", orgId: orgId, base: base, body: ["values": values], as: Done.self)
     }
-    static func updateRow(table: String, row: String, values: [String: Any], orgId: String, base: URL) async throws {
-        _ = try await call("PATCH", "/tables/\(table)/rows/\(row)", orgId: orgId, base: base, body: ["values": values], as: Done.self)
+    static func updateRow(table: String, row: Row, values: [String: Any], orgId: String, base: URL) async throws {
+        _ = try await call("PATCH", "/tables/\(table)/rows/\(row.id)", orgId: orgId, base: base,
+                           body: ["values": values, "expectedUpdatedAt": row.updatedAt], as: Done.self)
     }
-    static func deleteRow(table: String, row: String, orgId: String, base: URL) async throws {
-        _ = try await call("DELETE", "/tables/\(table)/rows/\(row)", orgId: orgId, base: base, as: Done.self)
+    static func deleteRow(table: String, row: Row, orgId: String, base: URL) async throws {
+        _ = try await call("DELETE", "/tables/\(table)/rows/\(row.id)", orgId: orgId, base: base,
+                           query: ["expectedUpdatedAt": row.updatedAt], as: Done.self)
     }
     static func tables(orgId: String, base: URL) async throws -> [Table] {
         struct R: Decodable { let tables: [Table] }

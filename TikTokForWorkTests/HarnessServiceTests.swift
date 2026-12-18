@@ -14,7 +14,7 @@ final class HarnessServiceTests: XCTestCase {
             {"id":"stage","name":"Stage","type":"select","options":["Lead","Won"]},
             {"id":"value","name":"Value","type":"number"},
             {"id":"hot","name":"Hot","type":"checkbox"}]},
-         "rows":[{"id":"row_1","tableId":"tbl_1","values":{"company":"Acme","stage":"Lead","value":24000,"hot":true,"close":null},"position":1}],
+         "rows":[{"id":"row_1","tableId":"tbl_1","values":{"company":"Acme","stage":"Lead","value":24000,"hot":true,"close":null},"position":1,"updatedAt":"2026-10-15T09:55:15.007Z"}],
          "views":[
             {"id":"v1","type":"board","name":"Pipeline","groupBy":"stage","lanes":[{"key":"Lead","rows":[]},{"key":null,"rows":[]}]},
             {"id":"v2","type":"table","name":"All","rows":[]},
@@ -39,6 +39,13 @@ final class HarnessServiceTests: XCTestCase {
         XCTAssertEqual(HarnessService.cellText(columns[0], row.values["company"]), "Acme")
         XCTAssertEqual(HarnessService.cellText(columns[3], row.values["hot"]), "✓")
         XCTAssertEqual(HarnessService.cellText(columns[2], nil), "")
+    }
+
+    func testARowKeepsTheExactVersionRequiredForEditsAndDeletes() throws {
+        let json = #"{"id":"row_1","values":{"company":"Acme"},"updatedAt":"2026-10-15T09:55:15.007Z"}"#
+        let row = try JSONDecoder().decode(HarnessService.Row.self, from: Data(json.utf8))
+
+        XCTAssertEqual(row.updatedAt, "2026-10-15T09:55:15.007Z")
     }
 
     func testAWorkflowAndItsRunsDecodeWhateverElseTheStepsCarry() throws {

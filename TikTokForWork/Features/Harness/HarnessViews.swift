@@ -282,13 +282,13 @@ struct HarnessAppDetailView: View {
                     if let data {
                         HarnessRowEditor(table: data.table, row: target.row) { values in
                             if let row = target.row {
-                                try await HarnessService.updateRow(table: data.table.id, row: row.id, values: values, orgId: at.orgId, base: at.base)
+                                try await HarnessService.updateRow(table: data.table.id, row: row, values: values, orgId: at.orgId, base: at.base)
                             } else {
                                 try await HarnessService.addRow(table: data.table.id, values: values, orgId: at.orgId, base: at.base)
                             }
                             await load(at)
                         } onDelete: { row in
-                            try await HarnessService.deleteRow(table: data.table.id, row: row.id, orgId: at.orgId, base: at.base)
+                            try await HarnessService.deleteRow(table: data.table.id, row: row, orgId: at.orgId, base: at.base)
                             await load(at)
                         }
                     }
