@@ -1760,6 +1760,10 @@ export const ClassicList: React.FC<Props> = ({
   const draftKey = (v: string) => draftPrefix + v
   const uploads = useUploads(api, setProblem, draftKey(current?.view || ''))
   const threadUploads = useUploads(api, setProblem, draftKey(`thread:${thread?.parent.id || ''}`))
+  // Send pressed while a file is still going up: said quietly in that box,
+  // and gone once the upload ends. Nothing has failed.
+  const [uploadWait, setUploadWait] = useState<string | null>(null)
+  useEffect(() => { if (!uploads.busy && !threadUploads.busy) setUploadWait(null) }, [uploads.busy, threadUploads.busy])
   const camera = useRef<HTMLInputElement>(null)
   const threadCamera = useRef<HTMLInputElement>(null)
   const hasCamera = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches && 'capture' in document.createElement('input')
@@ -1836,11 +1840,13 @@ export const ClassicList: React.FC<Props> = ({
   }, force), [api.httpBase, api.orgId, authHeaders, maybeNewEmoji, messageCache])
   // Scrolled to the top: the page before, kept in place as it arrives.
   const loadingOlder = useRef(false)
+  const [olderFor, setOlderFor] = useState<string | null>(null)
   const keepScroll = useRef<number | null>(null)
   const loadOlder = useCallback(async (channel: string) => {
     const list = messagesRef.current[channel]
     if (loadingOlder.current || !list?.length || !more[channel]) return
     loadingOlder.current = true
+    setOlderFor(channel)
     const readReferences = referenceRead()
     try {
       const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders })
@@ -1862,6 +1868,7 @@ export const ClassicList: React.FC<Props> = ({
       setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
     } catch { /* try again on the next scroll */ } finally {
       loadingOlder.current = false
+      setOlderFor(null)
     }
   }, [api.httpBase, api.orgId, authHeaders, more])
   useEffect(() => { if (view) void loadMessages(view, false) }, [view, loadMessages])
@@ -2318,7 +2325,7 @@ export const ClassicList: React.FC<Props> = ({
     const up = parentId ? threadUploads : uploads
     if (up.invalid()) { setProblem(t('Remove failed or expired files and attach them again.')); return }
     if (!body && !up.ids.length) return
-    if (up.busy) { setProblem(t('Wait for the files to finish uploading.')); return }
+    if (up.busy) { setUploadWait(parentId || channel); return }
     if (harness && resourceBuild?.channel === channel && !parentId) {
       if (resourceBuildLock.current) return
       if (up.ids.length) { setProblem(t('Describe the resource without attachments or scheduled sending.')); return }
@@ -5277,6 +5284,7 @@ export const ClassicList: React.FC<Props> = ({
               <ReplyingBar quote={displayQuote(threadReplying.quote, thread.channel)} name={quoteName(threadReplying.quote)} textId="slk-thread-replying-text" onCancel={() => { setThreadReplying(null); threadComposer.current?.focus() }} />
             )}
             <PendingUploads items={threadUploads.items} onRemove={threadUploads.remove} />
+            {threadUploads.busy && uploadWait === thread.parent.id && <p className="cl-saving" role="status">{t('Wait for the files to finish uploading.')}</p>}
             {threadHl.layer}
             <DraftSuggestion draft={threadSuggestion} onAppend={()=>{
               if(!threadParentId||!threadSuggestion)return
@@ -5791,7 +5799,9 @@ export const ClassicList: React.FC<Props> = ({
         }}
           tabIndex={0} role="region" aria-label={t('Messages in {name}', { name: thread.kind === 'channel' ? `#${thread.name}` : thread.name })}
           onKeyDown={thread.view ? logKeys(thread.view, said, composer) : undefined} onMouseDown={unpick} onFocus={pickLog}>
-          {thread.view && more[thread.view] && <div className="slk-older" role="status">{t('Loading earlier messages…')}</div>}
+          {thread.view && more[thread.view] && <div className="slk-older">{olderFor === thread.view
+            ? <span role="status">{t('Loading earlier messages…')}</span>
+            : <button type="button" className="slk-link-button" onClick={() => void loadOlder(thread.view!)}>{t('Earlier messages')}</button>}</div>}
           {!(thread.view && more[thread.view]) && <div className="slk-start">
             {lead(thread, 'head')}
             <h2>{thread.kind === 'channel' ? t('This is the start of #{name}', { name: thread.name }) : thread.name}</h2>
@@ -5888,6 +5898,7 @@ export const ClassicList: React.FC<Props> = ({
             {harness && resourceBuild?.channel === thread.view && <div className="hx-build-status" role="status"><Icon name={resourceBuild.kind === 'apps' ? 'grid' : 'zap'} size={15} /><span>{t(resourceBuilding ? 'Building…' : resourceBuild.kind === 'apps' ? 'Describe an app' : 'Describe an automation')}</span><button type="button" disabled={resourceBuilding} onClick={() => setResourceBuild(null)}>{t('Cancel')}</button></div>}
             {replying && <ReplyingBar quote={displayQuote(replying, view!)} name={quoteName(replying)} textId="slk-replying-text" onCancel={() => { setReplyingTo(null); composer.current?.focus() }} />}
             <PendingUploads items={uploads.items} onRemove={uploads.remove} />
+            {uploads.busy && uploadWait === thread.view && <p className="cl-saving" role="status">{t('Wait for the files to finish uploading.')}</p>}
             {draftHl.layer}
             <textarea
               ref={composer}
