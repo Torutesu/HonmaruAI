@@ -159,35 +159,57 @@ export class AgentRunner {
     if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(Date.now());
   }
 
+  // Jobs in one thread run in order; other threads overlap. An agent
+  // connected from outside refuses a request, or drops the one it is on,
+  // when a new one arrives in the same thread before it has answered
+  // (teammates.js). A direct conversation with an agent is one thread.
+  async laneOf(job) {
+    const place = job.kind === "handoff"
+      ? await this.env.DB.prepare("SELECT a.channel, a.thread_id AS thread FROM hx_agent_handoffs h JOIN hx_agent_assignments a ON a.org_id = h.org_id AND a.id = h.assignment_id WHERE h.org_id = ?1 AND h.operation_id = ?2").bind(job.orgId, job.rowId).first()
+      : await this.env.DB.prepare("SELECT channel, COALESCE(parent_id, id) AS thread FROM channel_messages WHERE org_id = ?1 AND id = ?2").bind(job.orgId, job.rowId).first();
+    // Its message is gone, so it ends at once: nothing to keep in order.
+    if (!place) return JSON.stringify([job.orgId, "row", jobKind(job), job.rowId]);
+    return JSON.stringify(place.channel.startsWith("ag:") ? [job.orgId, place.channel] : [job.orgId, place.channel, place.thread]);
+  }
+
   // Up to SLOTS jobs run at once, and a free slot takes the next waiting job
   // straight away: a short question does not wait for someone's long one.
   async alarm() {
     const started = Date.now();
-    const inFlight = new Map(), settled = new Set();
+    const inFlight = new Map(), settled = new Set(), lanes = new Map();
     let retry = false, closed = false;
     const pump = async () => {
       if (closed || inFlight.size >= SLOTS || Date.now() - started > NEW_WORK_MS) return;
       const jobs = await this.state.storage.list({ prefix: "job:", limit: MAX_JOBS + SLOTS });
+      const waiting = [...jobs].filter(([key]) => !inFlight.has(key) && !settled.has(key));
+      await Promise.all(waiting.filter(([key]) => !lanes.has(key)).map(async ([key,job]) => {
+        // Not knowing its thread, it waits for a later look rather than risk overlapping.
+        try { lanes.set(key, await this.laneOf(job)); } catch { retry = true; }
+      }));
       // Checked and claimed with no await in between, so two pumps never
       // start the same job and none starts once the alarm has finished.
       if (closed) return;
-      for (const [key,job] of jobs) {
+      const busy = new Set([...inFlight.values()].map(entry => entry.lane));
+      for (const [key,job] of waiting) {
         if (inFlight.size >= SLOTS) break;
-        if (inFlight.has(key) || settled.has(key)) continue;
-        inFlight.set(key, (async () => {
+        const lane = lanes.get(key);
+        if (inFlight.has(key) || settled.has(key) || lane === undefined || busy.has(lane)) continue;
+        // Jobs are listed oldest first, so a later one in this thread stays behind it.
+        busy.add(lane);
+        inFlight.set(key, { lane, run: (async () => {
           try { await this.runJob(key,job); }
           catch (err) { retry = true; console.error("queued agent failed", err?.message || err); }
           // A job runs at most once per alarm; one that failed waits for the next.
           settled.add(key);
           inFlight.delete(key);
           await pump().catch(() => { retry = true; });
-        })());
+        })() });
       }
     };
     this.pump = pump;
     try {
       await pump();
-      while (inFlight.size) await Promise.race(inFlight.values());
+      while (inFlight.size) await Promise.race([...inFlight.values()].map(entry => entry.run));
     } finally {
       closed = true;
       if (this.pump === pump) this.pump = null;
