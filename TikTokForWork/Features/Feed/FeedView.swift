@@ -97,6 +97,9 @@ private struct CardHomeContent: View {
     @State private var lastDecision: DecisionCard?
     @State private var confirmUndo = false
     @State private var isRecoveringSession = false
+    /// Not connected for long enough to be worth saying. Every return to the
+    /// app rejoins the workspace, which is normally over in a moment.
+    @State private var connectionIsSlow = false
     @State private var deleteCard: DecisionCard?
     @State private var suggestRule: (cardID: String, sender: String, business: String?)?
     private var cards: [DecisionCard] { service.cards(for: appState.currentUser?.id ?? "").filter(\.isPending) }
@@ -171,7 +174,7 @@ private struct CardHomeContent: View {
                     Button("Undo") { if lastDecision.githubIssueNumber != nil { confirmUndo = true } else { undo(lastDecision) } }.font(.footnote.weight(.semibold)).disabled(isWorking)
                 }.padding(.horizontal, 22).padding(.vertical, 8).background(Theme.Colors.background)
             }
-            if appState.restoreStatus == nil && !appState.isGuest && appState.connectionState != .connected {
+            if showsConnectionNotice {
                 Text(connectionMessage).font(.caption).foregroundStyle(Theme.Colors.textSecondary).padding(.bottom, 8)
             }
         }
@@ -188,6 +191,14 @@ private struct CardHomeContent: View {
         }
         .onChange(of: appState.connectionState) { _, state in if state == .connected { markAppsSeen() } }
         .onChange(of: scenePhase) { _, phase in if phase == .active { markAppsSeen() } }
+        // One wait per drop, however often the socket retries within it, and
+        // a new one after the app was away: time spent there does not count.
+        .task(id: isReconnecting && scenePhase != .background) {
+            connectionIsSlow = false
+            guard isReconnecting, scenePhase != .background else { return }
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { connectionIsSlow = true }
+        }
         .onChange(of: push.pendingCard) { _, _ in openTappedCard() }
         .alert("That card is no longer available", isPresented: $tappedCardGone) {
             Button("OK", role: .cancel) {}
@@ -283,7 +294,7 @@ private struct CardHomeContent: View {
             Spacer()
             if appState.restoreStatus == .joiningWorkspace {
                 ProgressView()
-            } else if appState.restoreStatus == nil && !appState.isGuest && appState.connectionState != .connected {
+            } else if showsConnectionNotice {
                 Image(systemName: "wifi.exclamationmark").font(.system(size: 42, weight: .light)).foregroundStyle(Theme.Colors.textSecondary)
                 Text(connectionMessage).font(.title3.weight(.semibold))
                 Button("Try again") {
@@ -294,6 +305,9 @@ private struct CardHomeContent: View {
                     }
                 }.disabled(isRecoveringSession)
                 Button("Profile", action: onProfile)
+            } else if isReconnecting && !service.hasLiveSnapshot(in: appState.currentUser?.teamID ?? "") {
+                // Nothing from this workspace yet: too early to say "all caught up".
+                ProgressView()
             } else if appState.restoreStatus != .workspaceOffline {
                 Image(systemName: "checkmark.circle").font(.system(size: 42, weight: .light)).foregroundStyle(Theme.Colors.textSecondary)
                 Text("You're all caught up").font(.title3.weight(.semibold))
@@ -301,6 +315,15 @@ private struct CardHomeContent: View {
             }
             Spacer()
         }.padding(30)
+    }
+    private var isReconnecting: Bool {
+        appState.restoreStatus == nil && !appState.isGuest && appState.connectionState != .connected
+    }
+    private var showsConnectionNotice: Bool {
+        guard isReconnecting else { return false }
+        // Refused is an answer, not a wait.
+        if case .refused = appState.connectionState { return true }
+        return connectionIsSlow
     }
     private var connectionMessage: String {
         switch appState.connectionState {
