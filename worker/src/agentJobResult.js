@@ -1,4 +1,4 @@
-// Run only under a serialized Durable Object alarm. Settlement must be
+// Run from the runner's alarm, which starts each queued job at most once. Settlement must be
 // idempotent: it may be repeated after either persistence or deletion fails.
 const MAX_RUN_EVENTS = 80;
 const RUN_EVENT_TYPES = new Set(['run_started','agent_started','tool_started','tool_finished','tool_failed','tool_interrupted','agent_finished','agent_failed','agent_cancelled','run_finished','run_failed','run_cancelled','run_interrupted']);

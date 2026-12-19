@@ -136,3 +136,57 @@ test('execution events are serialized, bounded and exclude arbitrary input and o
  expect(JSON.stringify(result)).not.toMatch(/secret input|secret output|arguments|output/);
  expect(result.events.map(event=>event.at)).toEqual([...result.events.map(event=>event.at)].sort((a,b)=>a-b));
 });
+
+// Issue #1247: one long job must not hold back a job that arrives after it.
+function runnerStore(){
+ const data=new Map();let alarm=null;
+ const storage={data,get:async k=>data.get(k),put:async(k,v)=>{data.set(k,v)},delete:async k=>{for(const key of [k].flat())data.delete(key)},
+  list:async({prefix,limit})=>new Map([...data].filter(([k])=>k.startsWith(prefix)).sort(([a],[b])=>a<b?-1:1).slice(0,limit)),
+  transaction:async fn=>fn(storage),getAlarm:async()=>alarm,setAlarm:async at=>{alarm=at}};
+ return storage;
+}
+const enqueue=(runner,rowId)=>runner.fetch(new Request('https://agents/enqueue',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({orgId:'org',rowId,token:'h1:t'})}));
+test('a job enqueued while a long job runs starts at once, not after it',async()=>{
+ const storage=runnerStore(),runner=new AgentRunner({storage},env);
+ const started=[];let finishLong;
+ const long=new Promise(resolve=>{finishLong=resolve});
+ runner.runJob=async(key,job)=>{started.push(job.rowId);if(job.rowId==='long')await long;await storage.delete(key)};
+ expect((await enqueue(runner,'long')).status).toBe(202);
+ const alarm=runner.alarm();
+ await vi.waitFor(()=>expect(started).toEqual(['long']));
+ expect((await enqueue(runner,'short')).status).toBe(202);
+ expect(started).toEqual(['long','short']);
+ finishLong();await alarm;
+ expect([...storage.data.keys()].filter(k=>k.startsWith('job:'))).toEqual([]);
+ expect(started).toEqual(['long','short']);
+});
+test('a failed job is not restarted by the same alarm, and nothing starts once the alarm has ended',async()=>{
+ const storage=runnerStore(),runner=new AgentRunner({storage},env);
+ const runs=[];
+ runner.runJob=async(key,job)=>{runs.push(job.rowId);if(job.rowId==='bad')throw Error('provider down');await storage.delete(key)};
+ await enqueue(runner,'bad');await enqueue(runner,'good');
+ await storage.setAlarm(null);
+ const before=Date.now();
+ await runner.alarm();
+ expect(runs.sort()).toEqual(['bad','good']);
+ expect(await storage.getAlarm()).toBeGreaterThanOrEqual(before+15000);
+ expect(runner.pump).toBe(null);
+ await enqueue(runner,'later');
+ expect(runs.sort()).toEqual(['bad','good']);
+});
+test('at most ten jobs run at once; the eleventh takes the first free slot',async()=>{
+ const storage=runnerStore(),runner=new AgentRunner({storage},env);
+ const gates=new Map(),running=new Set();let peak=0;
+ runner.runJob=async(key,job)=>{running.add(job.rowId);peak=Math.max(peak,running.size);await new Promise(resolve=>gates.set(job.rowId,resolve));running.delete(job.rowId);await storage.delete(key)};
+ for(let i=0;i<11;i++)await enqueue(runner,`r${String(i).padStart(2,'0')}`);
+ const alarm=runner.alarm();
+ await vi.waitFor(()=>expect(running.size).toBe(10));
+ expect(running.has('r10')).toBe(false);
+ gates.get('r03')();
+ await vi.waitFor(()=>expect(running.has('r10')).toBe(true));
+ for(const [id,open] of gates)if(id!=='r03')open();
+ await vi.waitFor(()=>expect(gates.has('r10')).toBe(true));
+ gates.get('r10')();
+ await alarm;
+ expect(peak).toBe(10);
+});
