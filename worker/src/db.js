@@ -1,4 +1,4 @@
-import { requestSessionCache } from "./requestContext.js";
+import { inShareRoute, requestSessionCache } from "./requestContext.js";
 import { openSessionToken, sealSessionToken } from "./secrets.js";
 // Loads the legacy store shape { [recipientUserID]: card[] } for one org,
 // so the copied adapter.js functions can operate on it unchanged.
@@ -268,8 +268,32 @@ export async function getSession(db, token) {
   return row ? { ...row } : row;
 }
 
+/// A share extension's token starts with this (requestContext.js).
+export const SHARE_TOKEN_PREFIX = "shr_";
+
+/// A token for the iPhone share extension, standing in for this session on
+/// the requests it makes and no others. One per session: a new one replaces
+/// the last. It ends with its session, which it is looked up through.
+export async function createShareToken(db, sessionKeyValue) {
+  const token = `${SHARE_TOKEN_PREFIX}${crypto.randomUUID()}`;
+  await db.batch([
+    db.prepare("DELETE FROM share_tokens WHERE session = ?1").bind(sessionKeyValue),
+    db.prepare("INSERT INTO share_tokens (token, session, created_at) VALUES (?1, ?2, ?3)")
+      .bind(await sessionKey(token), sessionKeyValue, new Date().toISOString()),
+  ]);
+  return token;
+}
+
 async function readSession(db, token) {
-  const key = await sessionKey(token);
+  let key = await sessionKey(token);
+  const shared = token.startsWith(SHARE_TOKEN_PREFIX);
+  if (shared) {
+    // Anywhere else it opens nothing, as if it were not a token at all.
+    if (!inShareRoute()) return null;
+    const share = await db.prepare("SELECT session FROM share_tokens WHERE token = ?1").bind(key).first();
+    if (!share) return null;
+    key = share.session;
+  }
   const find = () => db
     .prepare(
       "SELECT token, github_id, github_access_token, created_at, expires_at, last_seen_at, client, reauth_at, auth_method, longest_idle_ms, sso_org_id, sso_connection_id FROM sessions WHERE token = ?1"
@@ -278,7 +302,7 @@ async function readSession(db, token) {
     .first()
     .then(openSessionToken);
   let row = await find();
-  if (!row && await upgradeLegacySession(db, token, key)) row = await find();
+  if (!row && !shared && await upgradeLegacySession(db, token, key)) row = await find();
   if (!row) return null;
   const now = new Date();
   // A NULL expiry is a session minted before expiry existed — still valid, so
