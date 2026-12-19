@@ -38,9 +38,11 @@ jobs:
           SHARE_PROFILE: ${{ secrets.IOS_SHARE_PROVISIONING_PROFILE }}
         run: |
           set -euo pipefail
-          for name in API_KEY API_ISSUER API_P8 CERT CERT_PASSWORD PROFILE SHARE_PROFILE; do
+          for name in API_KEY API_ISSUER API_P8 CERT CERT_PASSWORD PROFILE; do
             [ -n "${!name}" ] || { echo "::error::Missing $name"; exit 1; }
           done
+          # The Share extension's profile can be made here from the API key.
+          [ -n "$SHARE_PROFILE" ] || echo "IOS_SHARE_PROVISIONING_PROFILE is not set; it will be made from the API key"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           xcodebuild -version
       - name: Install tools and generate project
@@ -92,6 +94,7 @@ jobs:
           PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
           SHARE_PROFILE: ${{ secrets.IOS_SHARE_PROVISIONING_PROFILE }}
           API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           API_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
           set -euo pipefail
@@ -105,6 +108,10 @@ jobs:
           security import "$RUNNER_TEMP/dist.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          # No saved Share profile: make it, or reuse it, for this certificate.
+          [ -n "$SHARE_PROFILE" ] || SHARE_PROFILE=$(
+            CERT_DER=$(openssl pkcs12 -in "$RUNNER_TEMP/dist.p12" -nokeys -passin env:CERT_PASSWORD | openssl x509 -outform DER | base64 | tr -d '\n') \
+              node scripts/asc-share-profile.mjs)
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/.private_keys"
           for name in PROFILE SHARE_PROFILE; do
             printf '%s' "${!name}" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
