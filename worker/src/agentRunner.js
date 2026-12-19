@@ -22,6 +22,10 @@ import { useMediaEnv } from "./mediaToken.js";
 import { waitForAgentCancellation } from './agentCancellation.js';
 
 const MAX_JOBS = 50;
+// Jobs that run at once. One may take four minutes.
+const SLOTS = 10;
+// An alarm may run for 15 minutes; a job started later than this could not finish in it.
+const NEW_WORK_MS = 9 * 60000;
 const jobKind = job => job.kind === "proxy" ? "proxy" : job.kind === "room_hook" ? "room_hook" : job.kind === "handoff" ? "handoff" : "agent";
 
 export class AgentRunner {
@@ -76,7 +80,7 @@ export class AgentRunner {
       const active=await this.env.DB.prepare("SELECT 1 FROM ai_teammate_runs WHERE org_id=?1 AND room_hook_source=?2 AND status='running' LIMIT 1").bind(input.orgId,input.rowId).first();
       if(active)return new Response('An external agent is still running',{status:409});
       const result=await queueRoomHookRetry(this.state.storage,input);
-      if(result.status===202&&!(await this.state.storage.getAlarm()))await this.state.storage.setAlarm(Date.now());
+      if(result.status===202)await this.wake();
       return Response.json({queued:result.status===202},{status:result.status});
     }
     if (request.method === 'POST' && url.pathname === '/room-hook-status') {
@@ -112,7 +116,7 @@ export class AgentRunner {
       return true;
     });
     if (!accepted) return new Response("Busy", { status: 503 });
-    if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(Date.now());
+    await this.wake();
     return new Response("Queued", { status: 202 });
   }
 
@@ -137,16 +141,79 @@ export class AgentRunner {
     await this.state.storage.delete(key);
   }
 
+  // One job, by its kind. Legacy proxy jobs keep their dequeue-first
+  // behaviour; normal and hook jobs stay queued until their result is kept.
+  async runJob(key,job) {
+    if (job.kind === "room_hook") return this.runRoomHook(key,job);
+    if (job.kind === "proxy") { await this.state.storage.delete(key); return runProxy(this.env, job); }
+    const registerAssignment=(identity,controller)=>this.registerAssignment(identity,controller);
+    if (job.kind === 'handoff') return runTrackedAgentJob(this.state.storage,key,job,()=>runQueuedHandoff(this.env,job,{registerAssignment}),{kind:'handoff',onSettled:(result,job)=>settleHandoff(this.env,job,result)});
+    return runTrackedAgentJob(this.state.storage,key,job,onEvent=>runQueuedAgents(this.env,job,{details:true,onEvent,registerAssignment}),{onSettled:(result,job)=>settleInitialAssignments(this.env,job,result)});
+  }
+
+  // Start a job that arrives while the alarm runs, instead of leaving it
+  // until every running job has finished (Cloudflare runs one alarm at a time).
+  async wake() {
+    // The job is already kept: if it cannot start now, the next alarm runs it.
+    if (this.pump) await this.pump().catch(() => {});
+    if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(Date.now());
+  }
+
+  // Jobs in one thread run in order; other threads overlap. An agent
+  // connected from outside refuses a request, or drops the one it is on,
+  // when a new one arrives in the same thread before it has answered
+  // (teammates.js). A direct conversation with an agent is one thread.
+  async laneOf(job) {
+    const place = job.kind === "handoff"
+      ? await this.env.DB.prepare("SELECT a.channel, a.thread_id AS thread FROM hx_agent_handoffs h JOIN hx_agent_assignments a ON a.org_id = h.org_id AND a.id = h.assignment_id WHERE h.org_id = ?1 AND h.operation_id = ?2").bind(job.orgId, job.rowId).first()
+      : await this.env.DB.prepare("SELECT channel, COALESCE(parent_id, id) AS thread FROM channel_messages WHERE org_id = ?1 AND id = ?2").bind(job.orgId, job.rowId).first();
+    // Its message is gone, so it ends at once: nothing to keep in order.
+    if (!place) return JSON.stringify([job.orgId, "row", jobKind(job), job.rowId]);
+    return JSON.stringify(place.channel.startsWith("ag:") ? [job.orgId, place.channel] : [job.orgId, place.channel, place.thread]);
+  }
+
+  // Up to SLOTS jobs run at once, and a free slot takes the next waiting job
+  // straight away: a short question does not wait for someone's long one.
   async alarm() {
-    const jobs = await this.state.storage.list({ prefix: "job:", limit: 10 });
-    // Legacy proxy jobs retain their dequeue-first behavior. Normal and hook
-    // jobs remain queued until their result has been persisted.
-    await this.state.storage.delete([...jobs].filter(([,job])=>job.kind === "proxy").map(([key])=>key));
-    let retry=false;
-    await Promise.allSettled([...jobs].map(([key,job]) => (job.kind === "room_hook" ? this.runRoomHook(key,job) : job.kind === "proxy" ? runProxy(this.env, job) : job.kind === 'handoff' ? runTrackedAgentJob(this.state.storage,key,job,()=>runQueuedHandoff(this.env,job,{registerAssignment:(identity,controller)=>this.registerAssignment(identity,controller)}),{kind:'handoff',onSettled:(result,job)=>settleHandoff(this.env,job,result)}) : runTrackedAgentJob(this.state.storage,key,job,onEvent=>runQueuedAgents(this.env,job,{details:true,onEvent,registerAssignment:(identity,controller)=>this.registerAssignment(identity,controller)}),{onSettled:(result,job)=>settleInitialAssignments(this.env,job,result)})).catch((err) => {
-      retry=true;
-      console.error("queued agent failed", err?.message || err);
-    })));
+    const started = Date.now();
+    const inFlight = new Map(), settled = new Set(), lanes = new Map();
+    let retry = false, closed = false;
+    const pump = async () => {
+      if (closed || inFlight.size >= SLOTS || Date.now() - started > NEW_WORK_MS) return;
+      const jobs = await this.state.storage.list({ prefix: "job:", limit: MAX_JOBS + SLOTS });
+      const waiting = [...jobs].filter(([key]) => !inFlight.has(key) && !settled.has(key));
+      await Promise.all(waiting.filter(([key]) => !lanes.has(key)).map(async ([key,job]) => {
+        // Not knowing its thread, it waits for a later look rather than risk overlapping.
+        try { lanes.set(key, await this.laneOf(job)); } catch { retry = true; }
+      }));
+      // Checked and claimed with no await in between, so two pumps never
+      // start the same job and none starts once the alarm has finished.
+      if (closed) return;
+      const busy = new Set([...inFlight.values()].map(entry => entry.lane));
+      for (const [key,job] of waiting) {
+        if (inFlight.size >= SLOTS) break;
+        const lane = lanes.get(key);
+        if (inFlight.has(key) || settled.has(key) || lane === undefined || busy.has(lane)) continue;
+        // Jobs are listed oldest first, so a later one in this thread stays behind it.
+        busy.add(lane);
+        inFlight.set(key, { lane, run: (async () => {
+          try { await this.runJob(key,job); }
+          catch (err) { retry = true; console.error("queued agent failed", err?.message || err); }
+          // A job runs at most once per alarm; one that failed waits for the next.
+          settled.add(key);
+          inFlight.delete(key);
+          await pump().catch(() => { retry = true; });
+        })() });
+      }
+    };
+    this.pump = pump;
+    try {
+      await pump();
+      while (inFlight.size) await Promise.race([...inFlight.values()].map(entry => entry.run));
+    } finally {
+      closed = true;
+      if (this.pump === pump) this.pump = null;
+    }
     const more = await this.state.storage.list({ prefix: "job:", limit: 1 });
     if (more.size) await this.state.storage.setAlarm(Date.now()+(retry ? 15000 : 0));
   }
