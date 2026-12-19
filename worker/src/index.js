@@ -68,7 +68,7 @@ import { handleSso, checkSsoGrants } from "./sso.js";
 import { finishRemoteMcpOAuth, remoteMcpOAuthClientMetadata } from "./harness/remoteMcpOAuth.js";
 import { finishAppConnectionOAuth } from "./harness/appConnectionOAuth.js";
 import { handleApps, sweepAppConnections, forgetAppConnections } from "./smitheryApps.js";
-import { requestContext } from "./requestContext.js";
+import { isShareRoute, requestContext } from "./requestContext.js";
 import { settleCors } from "./cors.js";
 import { handleMcp, authenticateMcpRequest } from "./mcp.js";
 import { handleMcpContentUpload } from "./mcpContentTools.js";
@@ -367,7 +367,7 @@ export default {
     if (url.pathname === "/custom-app-runner" && request.method === "GET") return customRunner();
     const route = routeLabel(request.method, url.pathname);
     try {
-      const response = await requestContext.run({ ip: request.headers.get("cf-connecting-ip") || null, origin: url.origin }, () => handle(request, env, url, ctx));
+      const response = await requestContext.run({ ip: request.headers.get("cf-connecting-ip") || null, origin: url.origin, shareRoute: isShareRoute(request.method, url.pathname) }, () => handle(request, env, url, ctx));
       logJSON({ requestId, route, status: response.status, ms: Date.now() - startedAt });
       // A 101 carries the client end of the socket pair on a property, not in
       // the body. Rebuilding it to add a header would hand back a response with

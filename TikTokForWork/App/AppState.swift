@@ -65,7 +65,7 @@ final class AppState: ObservableObject {
         // this one's new cards from the badge.
         AppReads.shared.reset()
         user.teamID = orgID; currentUser = user; SessionStore.orgId = orgID
-        ShareSession.publish(token: token, org: orgID)
+        ShareSession.publish(token: token, org: orgID, base: base)
         needsWorkspaceSelection = false
         workspaceMembers = members
         workspaceName = nil; canRenameWorkspace = false
@@ -491,7 +491,7 @@ final class AppState: ObservableObject {
         SessionStore.sessionToken = token
         SessionStore.currentUserID = login
         SessionStore.orgId = orgId
-        ShareSession.publish(token: token, org: orgId)
+        ShareSession.publish(token: token, org: orgId, base: backendBaseURL)
         SessionStore.accountID = accountID
         isGuest = false
         organization = OrganizationGraph(nodes: [], edges: [])
@@ -536,7 +536,7 @@ final class AppState: ObservableObject {
         let accountID = SessionStore.githubUserId
         SessionStore.currentUserID = user.id
         SessionStore.orgId = orgId
-        ShareSession.publish(token: sessionToken, org: orgId)
+        ShareSession.publish(token: sessionToken, org: orgId, base: backendBaseURL)
         SessionStore.accountID = accountID
         await openWorkspace(user: user, token: sessionToken, accountID: accountID, restoring: restoringWorkspace != nil)
         guard generation == sessionGeneration else { return }

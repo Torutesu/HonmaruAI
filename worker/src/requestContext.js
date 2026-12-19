@@ -32,6 +32,20 @@ export function requestSessionCache(db) {
   return byToken;
 }
 
+/// The four requests the iPhone share extension makes (#1233). Its token
+/// opens the person's session for these and for nothing else, so a share
+/// extension that leaked its token could not read a conversation, change
+/// settings or sign anyone out.
+const SHARE_ROUTES = new Set(["GET /channels", "GET /businesses", "POST /channels/files", "POST /channels/messages"]);
+
+export function isShareRoute(method, pathname) {
+  return SHARE_ROUTES.has(`${method} ${pathname}`);
+}
+
+export function inShareRoute() {
+  return requestContext.getStore()?.shareRoute === true;
+}
+
 export function forgetRequestSessions() {
   const store = requestContext.getStore();
   if (store) store.sessions = new WeakMap();

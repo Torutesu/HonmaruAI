@@ -7,7 +7,7 @@
 // it would be a way in.
 
 import { forgetRequestSessions } from "./requestContext.js";
-import { getSession, isMember, getUserByGithubId, primaryOrgId, sessionKey } from "./db.js";
+import { createShareToken, getSession, isMember, getUserByGithubId, primaryOrgId, sessionKey } from "./db.js";
 import { ROLE_RANK, sha256Hex } from "./auth.js";
 import { audit, auditEverywhere, clientOf, person } from "./audit.js";
 import { listMembers } from "./team.js";
@@ -221,7 +221,7 @@ const rank = (role) => ROLE_RANK.get(role) ?? 0;
 /// GET /members/sessions · DELETE /members/sessions (an admin, for a member)
 export async function handleSessions(request, env, url) {
   const path = url.pathname;
-  if (!["/sessions", "/auth/logout", "/members/sessions"].includes(path)) return null;
+  if (!["/sessions", "/sessions/share-token", "/auth/logout", "/members/sessions"].includes(path)) return null;
   const session = await getSession(env.DB, request.headers.get("x-session-token"));
   if (!session) return json({ message: "Please sign in." }, 401);
   // This session as the table knows it (its hash), for "this device".
@@ -232,6 +232,12 @@ export async function handleSessions(request, env, url) {
     await endSessions(env, session.github_id, { refs: [await sessionRef(token)] });
     await auditEverywhere(env, request, session.github_id, { action: "auth.logout", actor: person(user) });
     return json({ ok: true });
+  }
+
+  // For the iPhone share extension, in place of this session's own token.
+  // A share token cannot reach this route, so it cannot make another.
+  if (path === "/sessions/share-token" && request.method === "POST") {
+    return json({ token: await createShareToken(env.DB, token) });
   }
 
   if (path === "/sessions" && request.method === "GET") {
@@ -302,6 +308,7 @@ export async function pruneSessionTraces(db, { now = Date.now() } = {}) {
   const month = new Date(now - 30 * 86400000).toISOString();
   await db.batch([
     db.prepare("DELETE FROM session_workspaces WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.token = session_workspaces.token)"),
+    db.prepare("DELETE FROM share_tokens WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.token = share_tokens.session)"),
     db.prepare("DELETE FROM workspace_activity WHERE last_active_at < ?1").bind(month),
   ]);
 }
