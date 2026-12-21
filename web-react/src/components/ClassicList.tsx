@@ -624,6 +624,14 @@ export const ClassicList: React.FC<Props> = ({
     const starring = !isStarred(view)
     saveLayout((base) => ({ ...base, starred: starring ? [...base.starred.filter((v) => v !== view), view] : base.starred.filter((v) => v !== view) }))
   }
+  /// Dragged into Starred: starred, landing where it was dropped (or last).
+  const starAt = (view: string, to?: { view: string; after: boolean }) => saveLayout((base) => {
+    const rest = base.starred.filter((v) => v !== view)
+    const i = to ? rest.indexOf(to.view) : -1
+    if (i < 0) rest.push(view); else rest.splice(to!.after ? i + 1 : i, 0, view)
+    return { ...base, starred: rest }
+  })
+  const [starDrop, setStarDrop] = useState(false)
   const sectionOf = (view: string) => layout.sections.find((x) => x.views.includes(view)) || null
   /// Into one of your sections (or back where it came from, with null).
   const moveTo = (view: string, sectionId: string | null) => saveLayout((layout) => ({
@@ -1564,31 +1572,35 @@ export const ClassicList: React.FC<Props> = ({
     )
   }
 
-  const row = (thread: Thread, reorder?: (to: { view: string; after: boolean }, from: string) => void, onOpen?:()=>void) => {
+  const row = (thread: Thread, reorder?: { takes: (from: string) => boolean; place: (to: { view: string; after: boolean }, from: string) => void }, onOpen?:()=>void) => {
     const on = !special && current?.key === thread.key
     const hasDraft = Boolean(thread.view && draftsFor(thread.view).length)
     const view = thread.view
     const drop = reorder && view && dropAt?.view === view && dragging && dragging !== view ? (dropAt.after ? ' drop-after' : ' drop-before') : ''
-    const drag = reorder && view && wide ? {
+    // Any conversation can be picked up, to star it by dropping it on
+    // Starred; a list it is in also takes it back in a new order.
+    const drag = view && wide && !harness ? {
       draggable: true,
       onDragStart: (e: React.DragEvent) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/x-honmaru-view', view); setDragging(view) },
+      onDragEnd: () => { setDragging(null); setDropAt(null); setStarDrop(false) },
+    } : {}
+    const dropOn = reorder && view && wide ? {
       onDragOver: (e: React.DragEvent) => {
-        if (!dragging || !e.dataTransfer.types.includes('text/x-honmaru-view')) return
-        e.preventDefault(); e.dataTransfer.dropEffect = 'move'
+        if (!dragging || !reorder.takes(dragging) || !e.dataTransfer.types.includes('text/x-honmaru-view')) return
+        e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'move'
         const box = (e.currentTarget as HTMLElement).getBoundingClientRect()
         const after = e.clientY > box.top + box.height / 2
         if (dropAt?.view !== view || dropAt.after !== after) setDropAt({ view, after })
       },
       onDrop: (e: React.DragEvent) => {
-        e.preventDefault()
+        e.preventDefault(); e.stopPropagation()
         const from = e.dataTransfer.getData('text/x-honmaru-view') || dragging
-        if (from && dropAt) reorder(dropAt, from)
-        setDragging(null); setDropAt(null)
+        if (from && dropAt) reorder.place(dropAt, from)
+        setDragging(null); setDropAt(null); setStarDrop(false)
       },
-      onDragEnd: () => { setDragging(null); setDropAt(null) },
     } : {}
     return (
-      <li key={thread.key} data-view={thread.view} {...drag} onContextMenu={wide && view ? (e) => { e.preventDefault(); setRowMenu({ thread, x: e.clientX, y: e.clientY, anchor: e.currentTarget }) } : undefined} className={`cl-row cl-thread${thread.unread || (thread.fresh && !on) ? ' unread' : ''}${on ? ' on' : ''}${thread.view && prefs[thread.view] === 'mute' ? ' muted' : ''}${dragging === view ? ' dragging' : ''}${drop}`}>
+      <li key={thread.key} data-view={thread.view} {...drag} {...dropOn} onContextMenu={wide && view ? (e) => { e.preventDefault(); setRowMenu({ thread, x: e.clientX, y: e.clientY, anchor: e.currentTarget }) } : undefined} className={`cl-row cl-thread${thread.unread || (thread.fresh && !on) ? ' unread' : ''}${on ? ' on' : ''}${thread.view && prefs[thread.view] === 'mute' ? ' muted' : ''}${dragging === view ? ' dragging' : ''}${drop}`}>
         <button className="cl-open" onClick={() => onOpen ? onOpen() : choose(thread.key)} onPointerEnter={() => prefetchConversation(thread.view)} onFocus={() => prefetchConversation(thread.view)} aria-current={on ? 'true' : undefined}>
           {lead(thread, 'row')}
           <span className="cl-title">{thread.name}</span>
@@ -1618,7 +1630,25 @@ export const ClassicList: React.FC<Props> = ({
 
   const section = (id: string, label: string, threads: readonly Thread[], empty: string, action?: React.ReactNode, below?: React.ReactNode, reorder?: (views: string[]) => void) => {
     const views = threads.map((th) => th.view).filter((v): v is string => Boolean(v))
-    const place = reorder ? (to: { view: string; after: boolean }, from: string) => { if (views.includes(from)) reorder(moved(views, from, to)) } : undefined
+    const starred = id === 'starred'
+    const place = reorder ? {
+      takes: (from: string) => starred || views.includes(from),
+      place: (to: { view: string; after: boolean }, from: string) => { if (views.includes(from)) reorder(moved(views, from, to)); else if (starred) starAt(from, to) },
+    } : undefined
+    const intoStarred = starred && wide ? {
+      onDragOver: (e: React.DragEvent) => {
+        if (!dragging || !e.dataTransfer.types.includes('text/x-honmaru-view')) return
+        e.preventDefault(); e.dataTransfer.dropEffect = 'move'
+        if (!starDrop) setStarDrop(true)
+      },
+      onDragLeave: (e: React.DragEvent) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setStarDrop(false) },
+      onDrop: (e: React.DragEvent) => {
+        e.preventDefault()
+        const from = e.dataTransfer.getData('text/x-honmaru-view') || dragging
+        if (from && !isStarred(from)) starAt(from)
+        setDragging(null); setDropAt(null); setStarDrop(false)
+      },
+    } : undefined
     const shut = Boolean(folded[id])
     // Folded, it still shows the one open and what calls for you, as a chat
     // client's collapsed category does; the header counts what that is.
@@ -1627,7 +1657,7 @@ export const ClassicList: React.FC<Props> = ({
     const badge = sectionBadge(shown, mentionsIn, context.currentKey)
     return (
       <SidebarSection key={id} id={id} label={label} shut={shut} onFold={() => toggleFold(id)} badge={badge}
-        rows={shown.map((th) => row(th, place))} empty={empty} action={action} below={below} />
+        rows={shown.map((th) => row(th, place))} empty={empty} action={action} below={below} drop={intoStarred} dropping={starred && starDrop} />
     )
   }
 
@@ -1689,7 +1719,7 @@ export const ClassicList: React.FC<Props> = ({
   const starredThreads = layout.starred.map(byView).filter((x): x is Thread => Boolean(x))
   const sidebarGroups: SidebarSection[] = [
     // Starred first, then your sections; what they hold leaves the defaults.
-    ...(starredThreads.length > 0 ? [{ id: 'starred', label: t('Starred'), items: starredThreads, empty: '', reorder: (views: string[]) => saveLayout((layout) => ({ ...layout, starred: reorderExisting(layout.starred, views) })) }] : []),
+    ...(starredThreads.length > 0 || (dragging && wide) ? [{ id: 'starred', label: t('Starred'), items: starredThreads, empty: t('Drop here to star'), reorder: (views: string[]) => saveLayout((layout) => ({ ...layout, starred: reorderExisting(layout.starred, views) })) }] : []),
     ...layout.sections.map((x) => ({
       id: `sec:${x.id}`,
       label: x.name,
