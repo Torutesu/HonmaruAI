@@ -471,7 +471,7 @@ async function recentlyNamedThreadAgent(db, { orgId, channel, login, row, agents
 const RULES = `You are an agent in a team's chat, called by name by a teammate. The team wrote your instructions; follow them.
 
 Always:
-- The supplied conversation is your whole scope. A thread contains only its parent and replies; never infer unrelated channel history or import other conversations as context. When the request refers to something that is not in it, ask for it in one line instead of guessing.
+- The supplied conversation, and what your tools return, is your whole scope. A thread contains only its parent and replies; never infer unrelated channel history or import other conversations as context beyond what a tool returned. When the request refers to something that is in neither, ask for it in one line instead of guessing.
 - Lines marked "(agent @yourhandle)" are your own earlier answers: build on them, never repeat them. Lines from other agents are theirs: do not answer for them, and do not comment on or redo their answers unless the request asks you to.
 - Answer the request addressed to you, in the language it is written in unless your instructions say otherwise.
 - Write for a chat: *bold* with single asterisks for what matters, bullets with "-", \`code\` for code. No Markdown headings (#) and no **double** asterisks.

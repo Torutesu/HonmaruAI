@@ -4,7 +4,7 @@ import schemaSql from '../schema.sql?raw';
 import {upsertUser,upsertMembership,upsertBusiness} from '../src/db.js';
 import {setMode} from '../src/harness/mode.js';
 import {agentRoomHistoryTools} from '../src/harness/agentRoomHistory.js';
-import {agentTools} from '../src/agentTools.js';
+import {agentInstructionsForTools,agentTools} from '../src/agentTools.js';
 
 const orgId='personal:agent-room-history';
 const session={github_id:'history-human'};
@@ -88,12 +88,69 @@ test('pagination is bounded and continues without repeating same-timestamp messa
  expect(await run('x'.repeat(121))).toContain('1 to 120');
 });
 
-test('the tool is omitted in Simple mode and execution rechecks the workspace mode',async()=>{
- const raw=tool();
+test('Simple mode offers the same search in the agent conversation',async()=>{
  await setMode(env.DB,orgId,'simple','history-maker');
- expect(await raw.run({query:'violet',limit:5,before:null})).toContain('No currently accessible');
- const tools=await agentTools(env,{orgId,session,personal:true,agentId});
- expect(tools.search_room_history).toBeUndefined();
+ const tools=await agentTools(env,{orgId,session,personal:true,agentId,fileScope:'ag:'+agentId+'|history-human'});
+ const found=JSON.parse(await tools.search_room_history.run({query:'violet',limit:10,before:null}));
+ expect([...new Set(found.messages.map(row=>row.room))].sort()).toEqual(['b:cafe','b:other-room','b:private-room']);
+});
+
+const shared=async(fileScope,historyAgentId=agentId)=>(await agentTools(env,{orgId,session,personal:false,fileScope,historyAgentId})).search_room_history;
+const roomsFound=async(search,query='violet')=>{
+ const result=await search.run({query,limit:10,before:null});
+ return result.startsWith('{')?[...new Set(JSON.parse(result).messages.map(row=>row.room))].sort():result;
+};
+
+test('an answer in a public Room quotes only Rooms its whole audience can read',async()=>{
+ const search=await shared('b:cafe');
+ expect(search).toBeDefined();
+ // #private-room invited the Agent and the asker is in it, but all of #cafe reads the answer.
+ expect(await roomsFound(search)).toEqual(['b:cafe','b:other-room']);
+ const found=JSON.parse(await search.run({query:'before Agent installation',limit:5,before:null}));
+ expect(found.messages[0].href).toBe('#/m/hist-before-install/'+encodeURIComponent(orgId));
+});
+
+test('an answer in a private Room may quote it and invited private Rooms its members all share',async()=>{
+ expect(await roomsFound(await shared('b:private-room'))).toEqual(['b:cafe','b:other-room','b:private-room']);
+ // A second member outside the other invited Room keeps that Room out.
+ await env.DB.prepare("INSERT INTO channel_agents(org_id,channel,agent_id,added_by,added_at) VALUES(?1,'b:other-private-room',?2,'history-maker',?3)").bind(orgId,agentId,stamp).run();
+ await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_by,added_at) VALUES(?1,'b:other-private-room','history-human','history-maker',?2)").bind(orgId,stamp).run();
+ expect(await roomsFound(await shared('b:private-room'))).toEqual(['b:cafe','b:other-private-room','b:other-room','b:private-room']);
+ // Without one answering Agent, no private invite counts.
+ expect(await roomsFound(await shared('b:private-room',null))).toEqual(['b:cafe','b:other-room','b:private-room']);
+ await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_by,added_at) VALUES(?1,'b:private-room','history-maker','history-maker',?2)").bind(orgId,stamp).run();
+ expect(await roomsFound(await shared('b:private-room'))).toEqual(['b:cafe','b:other-room','b:private-room']);
+ expect(await roomsFound(await shared('b:cafe',null))).toEqual(['b:cafe','b:other-room']);
+});
+
+test('a guest reading the answer narrows the sources to the Rooms they were let into',async()=>{
+ await upsertUser(env.DB,{githubId:'history-guest',login:'history-guest',name:'Guest'});
+ await upsertMembership(env.DB,orgId,'history-guest','guest');
+ await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_by,added_at) VALUES(?1,'b:cafe','history-guest','history-maker',?2)").bind(orgId,stamp).run();
+ expect(await roomsFound(await shared('b:cafe'))).toEqual(['b:cafe']);
+ // A public Room the guest is not in is answered as before.
+ expect(await roomsFound(await shared('b:other-room'))).toEqual(['b:cafe','b:other-room']);
+});
+
+test('direct messages and groups are never sources',async()=>{
+ await env.DB.prepare("INSERT INTO channel_messages(id,org_id,channel,author_login,kind,body,created_at) VALUES('hist-dm',?1,'dm:history-human|history-maker','history-human','message','violet secret in a DM',?2)").bind(orgId,stamp).run();
+ await env.DB.prepare("INSERT INTO channel_messages(id,org_id,channel,author_login,kind,body,created_at) VALUES('hist-group',?1,'g:0123456789abcdef','history-human','message','violet secret in a group',?2)").bind(orgId,stamp).run();
+ for(const login of ['history-human','history-maker']){
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_by,added_at) VALUES(?1,'g:0123456789abcdef',?2,'history-maker',?3)").bind(orgId,login,stamp).run();
+ }
+ for(const where of ['g:0123456789abcdef','dm:history-human|history-maker']){
+  const result=await (await shared(where)).run({query:'violet',limit:10,before:null});
+  expect(result).not.toContain('secret in a');
+  expect([...new Set(JSON.parse(result).messages.map(row=>row.room))].sort()).toEqual(['b:cafe','b:other-room']);
+ }
+});
+
+test('the agent is told to search other Rooms and link what it quotes',async()=>{
+ const tools=await agentTools(env,{orgId,session,personal:false,fileScope:'b:cafe',historyAgentId:agentId});
+ const text=agentInstructionsForTools('Base.',tools);
+ expect(text).toContain('search_room_history');
+ expect(text).toContain('url');
+ expect(agentInstructionsForTools('Base.',{})).toBe('Base.');
 });
 
 test('search covers more than 200 Rooms and paginates one globally ordered result set',async()=>{

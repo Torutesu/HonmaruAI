@@ -212,7 +212,7 @@ test('AI file replies pin the version and recheck live authority',async()=>{
  expect(taint.value).toBe(true);
  const {agentTools}=await import('../src/agentTools.js');
  const integrated=await agentTools(env,{...context,personal:false});
- expect(Object.keys(integrated).sort()).toEqual(['read_thread_file','read_url']);
+ expect(Object.keys(integrated).sort()).toEqual(['read_thread_file','read_url','search_room_history']);
  expect(JSON.parse(await integrated.read_thread_file.run())).toMatchObject({version:2,text:'new'});
  expect(await integrated.read_url.run({url:'https://example.com'})).toContain('Not opened');
  const fresh=await fileThreadTools(env,context);

@@ -731,6 +731,9 @@ export async function runAgents(env, { orgId, session, user, resolved, row, memb
       orgId, session, language: locale, personal: resolved.kind === "agent" && !row.parent_id, fileScope:resolved.key, fileThreadId:row.parent_id,
       fileProposalAgentId: agents.length === 1 ? agents[0].id : null, sourceMessageId: row.id, managedRoom: harness && ['business','group'].includes(resolved.kind) && (resolved.kind==='business' ? (await roomRoleState(env.DB,orgId,resolved.key))?.managed===true : true),
       agentId: sourceGrantAgentId,
+      // Outside the agent's own conversation, which agent's private-Room
+      // invites count: only when exactly one agent answers.
+      historyAgentId: agents.length === 1 ? agents[0].id : null,
       agentName: agents.length === 1 ? agents[0].name : null,
       agentLogin: user.login,
       onNativeSourceUsed: (source, providerId) => nativeSourcesUsed.set(source, String(providerId || session?.github_id || "")),
