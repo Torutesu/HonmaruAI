@@ -1586,6 +1586,7 @@ const table: Record<string, string> = {
   'Groups in this workspace': 'Gruppen in diesem Workspace',
   'Handle': 'Handle',
   'Move a conversation here from its header.': 'Verschiebe eine Unterhaltung über ihre Kopfzeile hierher.',
+  'Drop here to star': 'Hierher ziehen, um zu markieren',
   'Move to a section': 'In einen Abschnitt verschieben',
   'New group': 'Neue Gruppe',
   'New section': 'Neuer Abschnitt',

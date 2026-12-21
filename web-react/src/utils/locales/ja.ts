@@ -2513,6 +2513,7 @@ const table: Record<string, string> = {
   'Groups in this workspace': 'このワークスペースのグループ',
   'Handle': 'ハンドル',
   'Move a conversation here from its header.': '会話のヘッダーからここに移動できます。',
+  'Drop here to star': 'ここにドロップしてスター',
   'Move to a section': 'セクションに移動',
   'New group': '新しいグループ',
   'New section': '新しいセクション',

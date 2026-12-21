@@ -23,12 +23,16 @@ interface Props {
   /// What that button opened — the new-channel box, the agents to pick
   /// from. Null until asked for, and drawn open or folded.
   below?: React.ReactNode
+  /// Drag handlers that take a conversation dropped anywhere on it.
+  drop?: Pick<React.HTMLAttributes<HTMLElement>, 'onDragOver' | 'onDragLeave' | 'onDrop'>
+  /// A conversation is held over it.
+  dropping?: boolean
 }
 
-export const SidebarSection: React.FC<Props> = ({ id, label, shut, onFold, badge, rows, empty, action, below }) => {
+export const SidebarSection: React.FC<Props> = ({ id, label, shut, onFold, badge, rows, empty, action, below, drop, dropping }) => {
   const t = useT()
   return (
-    <section className={`cl-section${shut ? ' folded' : ''}`} data-section={id}>
+    <section className={`cl-section${shut ? ' folded' : ''}${dropping ? ' drop-into' : ''}`} data-section={id} {...drop}>
       <h2>
         <button className="cl-fold" onClick={onFold} aria-expanded={!shut}>
           <span className="cl-caret" aria-hidden="true"><Icon name={shut ? 'chevron-right' : 'chevron-down'} size={12} /></span>
