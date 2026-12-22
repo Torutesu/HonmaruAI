@@ -8,9 +8,15 @@ compatibility_flags = ["nodejs_compat"]
 # against a database in Asia, each paid the whole distance — 2.9 s of a
 # message load's admission went there. Placed near D1, a reader far away
 # pays that distance once per request instead of once per statement.
-# Cloudflare places it only where its measurements say that is faster.
+#
+# Pinned to the database's region, not left to Smart Placement. The
+# database's primary answers from Osaka (KIX). Smart Placement moved only
+# some traffic: in December, message reads from Amsterdam, London,
+# Frankfurt and Madrid still took 2–3.3 s of server time at p50, against
+# 0.2 s from Osaka. Sends from Marseille took 3 s. Only fetch() is placed:
+# cron work and Durable Objects run where they always did.
 [placement]
-mode = "smart"
+region = "aws:ap-northeast-3"
 
 # The database, by id, for the spend brake's analytics query (spendGuard.js).
 # Not a secret. Staging has none, so it is never braked there.
