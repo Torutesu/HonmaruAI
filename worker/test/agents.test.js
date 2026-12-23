@@ -378,7 +378,7 @@ test("an agent researches with a reasoning model, web search and its own tools, 
   expect(first.model).toBe("gpt-5-mini");
   expect(first.reasoning).toEqual({ effort: "medium" });
   expect(first.tools[0]).toMatchObject({ type: "web_search", search_context_size: "high" });
-  expect(first.tools.slice(1).map((t) => t.name)).toEqual(["read_url", "search_team_decisions"]);
+  expect(first.tools.slice(1).map((t) => t.name)).toEqual(["read_url", "search_team_decisions", "search_room_history"]);
   expect(first.tools[1]).toMatchObject({ type: "function", strict: true, parameters: { additionalProperties: false, required: ["url"] } });
   expect(first.instructions).toContain("Deliver findings, never a plan");
   expect(first.instructions).toContain("read them in full");
@@ -512,8 +512,9 @@ test("in a channel an agent reads the web but not the team's decisions; a model 
     return { id: "r", output_text: "Chestnut and amber.", output: [] };
   });
   const sent = await (await send("POST", "/channels/messages", mika, { orgId: ORG, channel: "b:cafe", body: "@hayao autumn colours?" }, { OPENAI_API_KEY: "sk-test" })).json();
-  expect(asked[0].tools.map((t) => t.name || t.type)).toEqual(["web_search", "read_url"]);
-  expect(asked[1]).toMatchObject({ model: "gpt-4o-mini", tools: [{ type: "web_search" }, { type: "function", name: "read_url" }] });
+  // Earlier messages from Rooms everyone here can read, but not the team's decisions.
+  expect(asked[0].tools.map((t) => t.name || t.type)).toEqual(["web_search", "read_url", "search_room_history"]);
+  expect(asked[1]).toMatchObject({ model: "gpt-4o-mini", tools: [{ type: "web_search" }, { type: "function", name: "read_url" }, { type: "function", name: "search_room_history" }] });
   expect(asked[1].reasoning).toBeUndefined();
   const thread = await (await get(`/channels/thread?${q({ orgId: ORG, channel: "b:cafe", messageId: sent.message.id })}`, mika)).json();
   expect(thread.replies[0].body).toBe("Chestnut and amber.");
