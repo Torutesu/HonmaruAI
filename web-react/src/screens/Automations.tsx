@@ -20,6 +20,7 @@ interface Props {
 }
 
 interface Member { ref: string; name: string; mine: boolean }
+interface AgentChoice { id: string; name: string }
 
 // English keys, translated where read.
 const CADENCE_WORD: Record<Cadence, string> = {
@@ -39,6 +40,7 @@ export const Automations: React.FC<Props> = ({ httpBase, orgId, sessionToken, on
   const [routines, setRoutines] = useState<Routine[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [members, setMembers] = useState<Member[]>([])
+  const [agents, setAgents] = useState<AgentChoice[]>([])
   // The sentence, and what the parser made of it. Once the person touches a
   // control, the parser stops overwriting that part: they have said it better.
   const [say, setSay] = useState('')
@@ -78,6 +80,10 @@ export const Automations: React.FC<Props> = ({ httpBase, orgId, sessionToken, on
       .then((r) => (r.ok ? r.json() : { members: [] }))
       .then((data) => { if (!ignore) setMembers(data.members || []) })
       .catch(() => { /* the report goes to you, which needs no list */ })
+    fetch(`${httpBase}/channels/agents?orgId=${encodeURIComponent(orgId)}`, { headers: { 'x-session-token': sessionToken } })
+      .then((r) => (r.ok ? r.json() : { agents: [] }))
+      .then((data) => { if (!ignore) setAgents((data.agents || []).map((a: AgentChoice) => ({ id: a.id, name: a.name }))) })
+      .catch(() => { /* your AI does it, which needs no list */ })
     fetch(`${httpBase}/businesses?orgId=${encodeURIComponent(orgId)}`, { headers: { 'x-session-token': sessionToken } })
       .then((r) => (r.ok ? r.json() : { businesses: [] }))
       .then((data) => { if (!ignore) setBusinesses(data.businesses || []) })
@@ -256,6 +262,7 @@ export const Automations: React.FC<Props> = ({ httpBase, orgId, sessionToken, on
               <DraftFields
                 draft={draft}
                 members={members}
+                agents={agents}
                 onChange={(patch, part) => {
                   if (part === 'schedule') scheduleTouched.current = true
                   if (part === 'instruction') instructionTouched.current = true
@@ -357,8 +364,10 @@ export const Automations: React.FC<Props> = ({ httpBase, orgId, sessionToken, on
                       <DraftFields
                         draft={editing.draft}
                         members={members}
+                        agents={agents}
                         withTitle
                         recipientName={r.recipient.name}
+                        agentName={r.agent?.name || null}
                         onChange={(patch) => setEditing((e) => (e ? { ...e, draft: { ...e.draft, ...patch } } : e))}
                       />
                     )}
@@ -377,6 +386,7 @@ export const Automations: React.FC<Props> = ({ httpBase, orgId, sessionToken, on
                     <span className="routine-title">{r.title}</span>
                     <span className="row-sub">
                       {r.schedule}
+                      {r.agent && ` · ${t('done by {name}', { name: r.agent.name || '—' })}`}
                       {!r.recipient.self && ` · ${t('to {name}', { name: r.recipient.name })}`}
                       {r.channel && ` · ${t('posted to {channel}', { channel: `#${r.channel.replace(/^b:/, '')}` })}`}
                     </span>
@@ -428,17 +438,21 @@ export const Automations: React.FC<Props> = ({ httpBase, orgId, sessionToken, on
 const DraftFields: React.FC<{
   draft: RoutineDraft
   members: Member[]
+  agents?: AgentChoice[]
   withTitle?: boolean
   /// Who it goes to now, for when the member list has not said.
   recipientName?: string
+  /// The agent doing it now, for when the agent list has not said.
+  agentName?: string | null
   onChange: (patch: Partial<RoutineDraft>, part: 'schedule' | 'instruction' | 'other') => void
-}> = ({ draft, members, withTitle, recipientName, onChange }) => {
+}> = ({ draft, members, agents = [], withTitle, recipientName, agentName, onChange }) => {
   const t = useT()
   const days = useMemo(() => weekdayNames(getLocale()), [])
   const teammates = members.filter((m) => !m.mine)
   // A recipient the list does not have (it has not loaded) still shows as
   // chosen, rather than silently becoming "me" on save.
   const known = draft.recipient === 'me' || teammates.some((m) => `member:${m.ref}` === draft.recipient)
+  const agentKnown = !draft.agentId || agents.some((a) => a.id === draft.agentId)
   return (
     <>
       {withTitle && (
@@ -500,6 +514,18 @@ const DraftFields: React.FC<{
           {!known && <option value={draft.recipient}>{recipientName || '—'}</option>}
         </select>
       </div>
+      {/* Only with agents to offer, or one already chosen; it still arrives
+          in the feed of whoever it is to, as a report to read first. */}
+      {(agents.length > 0 || draft.agentId) && (
+        <div className="auto-field">
+          <span className="auto-label">{t('Done by')}</span>
+          <select className="row-select auto-to" value={draft.agentId || ''} onChange={(e) => onChange({ agentId: e.target.value }, 'other')} aria-label={t('Who does it')}>
+            <option value="">{t('Your AI')}</option>
+            {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            {!agentKnown && <option value={draft.agentId}>{agentName || '—'}</option>}
+          </select>
+        </div>
+      )}
     </>
   )
 }
