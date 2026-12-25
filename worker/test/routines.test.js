@@ -217,7 +217,7 @@ test("a tick that dies mid-run leaves the routine to run when its claim runs out
       if (prop === "prepare") {
         return (sql) => {
           const stmt = realPrepare(sql);
-          if (!/^UPDATE routines SET next_run_at = \?3 WHERE/.test(sql)) return stmt;
+          if (!/^UPDATE routines SET next_run_at = \?3, run_occurrence/.test(sql)) return stmt;
           return { bind: (...args) => ({ run: async () => { await stmt.bind(...args).run(); throw new Error("evicted"); } }) };
         };
       }
@@ -357,4 +357,106 @@ test("a routine that throws moves on and does not hold up the rest", async () =>
   const row = await env.DB.prepare("SELECT next_run_at, last_error FROM routines WHERE id = ?1").bind(bad.id).first();
   expect(Date.parse(row.next_run_at)).toBeGreaterThan(Date.now());
   expect(row.last_error).toContain("D1 hiccup");
+});
+
+const addAgent = (id, { scope = "team", owner = "toru", name = "Marketing Scout", instructions = "Write as Marketing Scout: lead with campaigns, end with one next step." } = {}) =>
+  env.DB.prepare(`INSERT INTO custom_agents(org_id,id,handle,name,instructions,scope,owner_login,created_at,updated_at)
+    VALUES(?1,?2,?3,?4,?5,?6,?7,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')`)
+    .bind(ORG, id, id.replace(/[^a-z]/g, ""), name, instructions, scope, owner).run();
+
+test("a routine done by one of the team's agents is written in its voice and delivered privately", async () => {
+  await addAgent("agent-scout");
+  const made = await post("/routines", toru, { orgId: ORG, instruction: "Prepare a marketing update for me", cadence: "weekdays", hour: 7, timezone: "Asia/Tokyo", agentId: "agent-scout" });
+  expect(made.status).toBe(201);
+  const { routine } = await made.json();
+  expect(routine.agent).toEqual({ id: "agent-scout", name: "Marketing Scout" });
+  expect(routine.schedule).toContain("07:00");
+  fetchMock.activate();
+  let prompt;
+  fetchMock.get("https://api.openai.com").intercept({ path: "/v1/chat/completions", method: "POST" }).reply(200, (opts) => {
+    prompt = JSON.parse(opts.body);
+    return { model: "gpt-4o-mini", usage: { prompt_tokens: 100, completion_tokens: 50 }, choices: [{ message: { content: JSON.stringify({ title: "Marketing update", summary: "Two campaigns live.", markdown: "## Campaigns\n- Autumn menu" }) } }] };
+  });
+  const body = await (await post(`/routines/${routine.id}/run`, toru, { orgId: ORG }, { OPENAI_API_KEY: "sk-test" })).json();
+  expect(prompt.messages[0].content).toContain("Marketing Scout");
+  expect(prompt.messages[0].content).toContain("lead with campaigns");
+  const { getCard } = await import("../src/db.js");
+  const card = await getCard(env.DB, ORG, body.cardId);
+  // To its owner's own feed, not said in any channel.
+  expect(card).toMatchObject({ recipientUserID: "toru", sourceDetail: "Marketing Scout · Prepare a marketing update for me" });
+  expect(card.visibility).toBeUndefined();
+  expect(card.report.agent).toEqual({ id: "agent-scout", name: "Marketing Scout" });
+  const posted = await env.DB.prepare("SELECT COUNT(*) AS n FROM channel_messages WHERE org_id = ?1").bind(ORG).first();
+  expect(posted.n).toBe(0);
+  // Handed back to the workspace's AI.
+  const cleared = await call(`/routines/${routine.id}`, { method: "PUT", headers: headers(toru), body: JSON.stringify({ orgId: ORG, agentId: null }) });
+  expect((await cleared.json()).routine.agent).toBeNull();
+});
+
+test("only an agent its owner may run can do a routine, and never a daily report", async () => {
+  await addAgent("agent-mine", { scope: "personal", owner: "mika", name: "Mika's helper" });
+  const theirs = await post("/routines", toru, { orgId: ORG, instruction: "Summarise", cadence: "daily", hour: 9, agentId: "agent-mine" });
+  expect(theirs.status).toBe(404);
+  const missing = await post("/routines", toru, { orgId: ORG, instruction: "Summarise", cadence: "daily", hour: 9, agentId: "agent-none" });
+  expect(missing.status).toBe(404);
+  await addAgent("agent-scout");
+  const daily = await post("/routines", toru, { orgId: ORG, kind: "daily_report", cadence: "weekdays", hour: 18, channel: "b:cafe", agentId: "agent-scout" });
+  expect(daily.status).toBe(400);
+  expect((await daily.json()).message).toContain("not an agent");
+  const { routine } = await (await post("/routines", toru, { orgId: ORG, instruction: "Summarise", cadence: "daily", hour: 9 })).json();
+  const swap = await call(`/routines/${routine.id}`, { method: "PUT", headers: headers(toru), body: JSON.stringify({ orgId: ORG, agentId: "agent-mine" }) });
+  expect(swap.status).toBe(404);
+  expect((await env.DB.prepare("SELECT agent_id FROM routines WHERE id = ?1").bind(routine.id).first()).agent_id).toBeNull();
+});
+
+test("a routine whose agent is gone pauses and says why instead of running as someone else", async () => {
+  await addAgent("agent-scout");
+  const { routine } = await (await post("/routines", toru, { orgId: ORG, instruction: "Prepare a marketing update", cadence: "daily", hour: 9, agentId: "agent-scout" })).json();
+  await env.DB.prepare("UPDATE custom_agents SET deleted_at = '2026-02-01T00:00:00.000Z' WHERE org_id = ?1 AND id = 'agent-scout'").bind(ORG).run();
+  await env.DB.prepare("UPDATE routines SET next_run_at = '2026-01-01T00:00:00.000Z' WHERE id = ?1").bind(routine.id).run();
+  expect(await runDueRoutines(ENV({ OPENAI_API_KEY: undefined }), { now: new Date("2026-01-01T00:05:00.000Z") })).toEqual({ due: 1, delivered: 0 });
+  const row = await env.DB.prepare("SELECT enabled, next_run_at, last_error, runs FROM routines WHERE id = ?1").bind(routine.id).first();
+  expect(row).toMatchObject({ enabled: 0, next_run_at: null, runs: 0 });
+  expect(row.last_error).toContain("agent");
+  const cards = await env.DB.prepare("SELECT COUNT(*) AS n FROM cards WHERE org_id = ?1 AND card_id LIKE 'routine-%'").bind(ORG).first();
+  expect(cards.n).toBe(0);
+});
+
+test("a run that dies after its card went out does not deliver that scheduled time again", async () => {
+  const { routine } = await (await post("/routines", toru, { orgId: ORG, kind: "brief", cadence: "daily", hour: 9 })).json();
+  await env.DB.prepare("UPDATE routines SET next_run_at = '2026-01-01T00:00:00.000Z' WHERE id = ?1").bind(routine.id).run();
+  const quiet = ENV({ OPENAI_API_KEY: undefined });
+  const now = new Date("2026-01-01T00:05:00.000Z");
+  // The card is saved, then the invocation is gone: nothing after it runs.
+  const realPrepare = env.DB.prepare.bind(env.DB);
+  let saved = false;
+  const db = new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (sql) => {
+          if (saved) throw new Error("evicted");
+          const stmt = realPrepare(sql);
+          if (!/^\s*INSERT INTO cards/.test(sql)) return stmt;
+          return { bind: (...args) => ({ run: async () => { const out = await stmt.bind(...args).run(); saved = true; return out; } }) };
+        };
+      }
+      const v = target[prop];
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  await runDueRoutines({ ...quiet, DB: db }, { now }).catch(() => {});
+  expect(saved).toBe(true);
+  const count = async () => (await env.DB.prepare("SELECT COUNT(*) AS n FROM cards WHERE org_id = ?1 AND card_id LIKE 'routine-%'").bind(ORG).first()).n;
+  expect(await count()).toBe(1);
+  // Taken up again once its claim runs out: finished, not sent twice.
+  expect(await runDueRoutines(quiet, { now: new Date(now.getTime() + 45 * 60_000) })).toEqual({ due: 1, delivered: 0 });
+  expect(await count()).toBe(1);
+  const row = await env.DB.prepare("SELECT next_run_at, run_occurrence, runs FROM routines WHERE id = ?1").bind(routine.id).first();
+  expect(row.run_occurrence).toBeNull();
+  expect(row.runs).toBe(1);
+  expect(Date.parse(row.next_run_at)).toBeGreaterThan(now.getTime() + 45 * 60_000);
+  // The next scheduled time is its own delivery.
+  await env.DB.prepare("UPDATE routines SET next_run_at = '2026-01-02T00:00:00.000Z' WHERE id = ?1").bind(routine.id).run();
+  expect(await runDueRoutines(quiet, { now: new Date("2026-01-02T00:05:00.000Z") })).toEqual({ due: 1, delivered: 1 });
+  expect(await count()).toBe(2);
 });

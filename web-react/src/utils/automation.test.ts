@@ -25,6 +25,20 @@ describe('automation', () => {
     expect(draftFromRoutine({ ...base, recipient: { name: 'Yuki', ref: 'member:yuki', self: false } }).recipient).toBe('member:yuki')
   })
 
+  it('carries the agent that does a report, and clears it back to your AI', () => {
+    const base = {
+      id: 'r', kind: 'report', title: 'T', instruction: 'Marketing update', cadence: 'weekdays', weekday: null, monthday: null, hour: 7, minute: 0,
+      timezone: 'Asia/Tokyo', schedule: '', enabled: true, nextRunAt: null, lastRunAt: null, lastCardId: null, lastError: null, lastUsd: null,
+      runs: 0, origin: 'manual', createdAt: '', recipient: { name: 'Me', ref: null, self: true }, agent: { id: 'agent-scout', name: 'Scout' },
+    } as Routine
+    expect(draftFromRoutine(base).agentId).toBe('agent-scout')
+    expect(routineBody({ ...draftFromRoutine(base) }, 'UTC')).toMatchObject({ agentId: 'agent-scout' })
+    expect(routineBody({ ...draftFromRoutine(base), agentId: '' }, 'UTC')).toMatchObject({ agentId: null })
+    expect(routineBody(emptyDraft(), 'UTC')).not.toHaveProperty('agentId')
+    // A daily report has no agent to carry.
+    expect(draftFromRoutine({ ...base, kind: 'daily_report', agent: null })).not.toHaveProperty('agentId')
+  })
+
   it('says a fraction of a cent as one', () => {
     expect(money(0.0004)).toBe('$0.0004')
     expect(money(0.001)).toBe('$0.001')

@@ -29,6 +29,9 @@ export interface Routine {
   recipient: { name: string; ref: string | null; self: boolean }
   /// A daily report's channel, `b:<slug>`; null for every other kind.
   channel?: string | null
+  /// The team's agent that does it; null when the workspace's AI does. Its
+  /// name is null once its owner can no longer run it.
+  agent?: { id: string; name: string | null } | null
   createdAt: string
 }
 
@@ -45,6 +48,8 @@ export interface RoutineDraft {
   recipient: string
   /// A daily report's channel, `b:<slug>`.
   channel?: string
+  /// Which of the team's agents does it: an agent id, or '' for your AI.
+  agentId?: string
 }
 
 export const CADENCES: Cadence[] = ['daily', 'weekdays', 'weekly', 'monthly']
@@ -65,6 +70,7 @@ export function draftFromRoutine(r: Routine): RoutineDraft {
     minute: r.minute,
     recipient: r.recipient.self || !r.recipient.ref ? 'me' : r.recipient.ref,
     ...(r.channel ? { channel: r.channel } : {}),
+    ...(r.kind === 'report' || r.kind === 'brief' ? { agentId: r.agent?.id || '' } : {}),
   }
 }
 
@@ -89,6 +95,7 @@ export function routineBody(draft: RoutineDraft, timezone = localTimeZone()): Re
   if (draft.cadence === 'weekly') body.weekday = draft.weekday
   if (draft.cadence === 'monthly') body.monthday = draft.monthday
   if (draft.channel) body.channel = draft.channel
+  if (draft.agentId !== undefined) body.agentId = draft.agentId || null
   return body
 }
 

@@ -714,3 +714,6 @@ ALTER TABLE channel_messages ADD COLUMN keep_replies INTEGER NOT NULL DEFAULT 0;
 -- #1233: a narrower token for the iPhone share extension.
 CREATE TABLE IF NOT EXISTS share_tokens (token TEXT PRIMARY KEY, session TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_share_tokens_session ON share_tokens(session);
+-- #660: a routine done by one of the team's agents, delivered once per scheduled time.
+ALTER TABLE routines ADD COLUMN agent_id TEXT;
+ALTER TABLE routines ADD COLUMN run_occurrence TEXT;
