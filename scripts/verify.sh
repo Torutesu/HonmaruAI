@@ -38,7 +38,8 @@ current="reference relay"; step "$current"
 (cd server && npm ci && npm test)
 
 current="web client"; step "$current"
-(cd web-react && npm ci && npm run build && npx tsc --noEmit -p . && npx vitest run)
+# The web build already runs TypeScript with noEmit before bundling.
+(cd web-react && npm ci && npm run build && npx vitest run)
 
 current="desktop"; step "$current"
 (cd apps/desktop && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && npm test && node --check src/main.js && node --check src/preload.cjs)
