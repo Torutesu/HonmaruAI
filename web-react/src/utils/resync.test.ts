@@ -38,6 +38,32 @@ describe('Room history refresh', () => {
     stop()
   })
 
+  it.each([undefined, 120])('drops a queued Room read when its socket closes (join wait %s)', (joinWaitMs) => {
+    vi.useFakeTimers()
+    const target = new EventTarget()
+    const read = vi.fn()
+    const stop = listenForRoomResync(target, read)
+    const socketIsCurrent = vi.fn(() => true)
+    target.dispatchEvent(new CustomEvent('honmaru:resync', { detail: { joinWaitMs, socketIsCurrent } }))
+    vi.advanceTimersByTime(100)
+    socketIsCurrent.mockReturnValue(false)
+    vi.advanceTimersByTime(300)
+    expect(read).not.toHaveBeenCalled()
+    stop()
+  })
+
+  it('keeps a pending wake refresh when the reconnect it joined closes', () => {
+    vi.useFakeTimers()
+    const target = new EventTarget()
+    const read = vi.fn()
+    const stop = listenForRoomResync(target, read)
+    target.dispatchEvent(new Event('honmaru:resync'))
+    target.dispatchEvent(new CustomEvent('honmaru:resync', { detail: { socketIsCurrent: () => false } }))
+    vi.advanceTimersByTime(300)
+    expect(read).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
   it('keeps ordinary refreshes debounced and cancels pending work on cleanup', () => {
     vi.useFakeTimers()
     const target = new EventTarget()

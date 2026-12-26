@@ -94,7 +94,7 @@ describe('reconnect resync', () => {
     expect(resync).not.toHaveBeenCalled()
     next.emit(snapshot)
     expect(resync).toHaveBeenCalledTimes(1)
-    expect(resync).toHaveBeenCalledWith(750)
+    expect(resync).toHaveBeenCalledWith(750, expect.any(Function))
     next.emit(snapshot)
     await vi.advanceTimersByTimeAsync(2000)
     expect(resync).toHaveBeenCalledTimes(1)
@@ -106,8 +106,8 @@ describe('reconnect resync', () => {
     const target = new EventTarget()
     vi.stubGlobal('window', target)
     const { client, socket } = await connectedClient()
-    const resync = vi.fn((joinWaitMs?: number) => {
-      target.dispatchEvent(new CustomEvent('honmaru:resync', { detail: { joinWaitMs } }))
+    const resync = vi.fn((joinWaitMs: number | undefined, socketIsCurrent: () => boolean) => {
+      target.dispatchEvent(new CustomEvent('honmaru:resync', { detail: { joinWaitMs, socketIsCurrent } }))
     })
     const synced = vi.fn()
     client.onReconnectResync = resync
@@ -122,6 +122,8 @@ describe('reconnect resync', () => {
     client.sendNudge('card-1')
     next.emit(joinStarted)
     expect(resync).toHaveBeenCalledTimes(1)
+    const [, socketIsCurrent] = resync.mock.calls[0]
+    expect(socketIsCurrent()).toBe(true)
     expect(synced).not.toHaveBeenCalled()
     expect(next.sent.map(message => message.type)).toEqual(['join'])
 
@@ -135,6 +137,7 @@ describe('reconnect resync', () => {
     expect(synced).toHaveBeenCalledTimes(1)
     expect(next.sent.filter(message => message !== 'ping').map(message => message.type)).toEqual(['join', 'nudge'])
     client.disconnect()
+    expect(socketIsCurrent()).toBe(false)
   })
 
   it('falls back once without a snapshot, then fills any remaining gap after a late join', async () => {
@@ -147,13 +150,13 @@ describe('reconnect resync', () => {
 
     await vi.advanceTimersByTimeAsync(2000)
     expect(resync).toHaveBeenCalledTimes(1)
-    expect(resync).toHaveBeenNthCalledWith(1)
+    expect(resync).toHaveBeenNthCalledWith(1, undefined, expect.any(Function))
     await vi.advanceTimersByTimeAsync(4000)
     expect(resync).toHaveBeenCalledTimes(1)
     next.emit(joinStarted)
     next.emit(snapshot)
     expect(resync).toHaveBeenCalledTimes(2)
-    expect(resync).toHaveBeenNthCalledWith(2, 6000)
+    expect(resync).toHaveBeenNthCalledWith(2, 6000, expect.any(Function))
     client.disconnect()
   })
 

@@ -3,11 +3,20 @@
 export function listenForRoomResync(target: EventTarget, refresh: () => void): () => void {
   const debounceMs = 300
   let timer: ReturnType<typeof setTimeout> | undefined
+  let pendingIndependentRefresh = false
   const on = (event: Event) => {
     clearTimeout(timer)
-    const waited = event.type === 'honmaru:resync' && event instanceof CustomEvent ? event.detail?.joinWaitMs : undefined
+    const detail = event.type === 'honmaru:resync' && event instanceof CustomEvent ? event.detail : undefined
+    const waited = detail?.joinWaitMs
+    const socketIsCurrent = typeof detail?.socketIsCurrent === 'function' ? detail.socketIsCurrent : undefined
+    pendingIndependentRefresh ||= !socketIsCurrent
     const delay = Number.isFinite(waited) && waited >= 0 ? Math.max(0, debounceMs - waited) : debounceMs
-    timer = setTimeout(refresh, delay)
+    timer = setTimeout(() => {
+      // A wake or membership change still needs its refresh if a retry drops.
+      const shouldRefresh = pendingIndependentRefresh || socketIsCurrent?.()
+      pendingIndependentRefresh = false
+      if (shouldRefresh) refresh()
+    }, delay)
   }
   target.addEventListener('honmaru:resync', on)
   target.addEventListener('honmaru:members-changed', on)

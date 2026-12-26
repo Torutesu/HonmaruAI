@@ -91,7 +91,7 @@ export class WebSocketClient {
   onConnectionChange?: (isConnected: boolean) => void
   /// Room history needs a read after the relay accepts a reconnect. A relay
   /// that sends neither join frame still gets one bounded fallback read.
-  onReconnectResync?: (joinWaitMs?: number) => void
+  onReconnectResync?: (joinWaitMs: number | undefined, socketIsCurrent: () => boolean) => void
   /// The relay has accepted this socket and sent everything it knows. Until
   /// this fires the feed has nothing to show — not "nothing", nothing yet.
   onSynced?: () => void
@@ -128,6 +128,7 @@ export class WebSocketClient {
         wsUrl.searchParams.set('orgId', orgId)
         const ws = new WebSocket(wsUrl.toString())
         this.ws = ws
+        const socketIsCurrent = () => this.ws === ws && ws.readyState === WebSocket.OPEN
         let reconnectOpenedAt: number | undefined
 
         ws.onopen = () => {
@@ -151,7 +152,7 @@ export class WebSocketClient {
                 this.joinResyncTimer = null
                 if (ws.readyState !== WebSocket.OPEN) return
                 if (reconnectOpenedAt === undefined) this.probe(ws)
-                else this.onReconnectResync?.()
+                else this.onReconnectResync?.(undefined, socketIsCurrent)
               }, RECONNECT_RESYNC_WAIT_MS)
             }
             this.onConnectionChange?.(true)
@@ -182,7 +183,7 @@ export class WebSocketClient {
             const joinWaitMs = performance.now() - reconnectOpenedAt
             reconnectOpenedAt = undefined
             // A fallback read may have missed messages sent before acceptance.
-            this.onReconnectResync?.(joinWaitMs)
+            this.onReconnectResync?.(joinWaitMs, socketIsCurrent)
           } catch (error) {
             console.error('Failed to parse message:', error)
           }
