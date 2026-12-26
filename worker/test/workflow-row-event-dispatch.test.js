@@ -65,6 +65,37 @@ test('a transient trigger-read failure releases its lease and is retried with ba
  expect(calls).toBe(2);
 });
 
+test('outbox expiry uses a completion-time range search',async()=>{
+ const {results}=await env.DB.prepare(`EXPLAIN QUERY PLAN DELETE FROM hx_workflow_row_event_outbox
+  WHERE status='done' AND completed_at<=?1`).bind(1000).all();
+ expect(results.map(row=>row.detail).join(' ')).toMatch(/USING INDEX idx_hx_workflow_row_event_outbox_done_expiry .*completed_at</);
+});
+
+test('a targeted drain expires only completed events at or before the retention cutoff',async()=>{
+ const now=Date.UTC(2026,0,15);
+ const cutoff=now-7*24*60*60_000;
+ const insert=env.DB.prepare(`INSERT INTO hx_workflow_row_event_outbox
+  (id,org_id,table_id,event_hash,payload,status,created_at,completed_at)
+  VALUES(?1,'outbox-org','table-1','test-hash','{}',?2,?3,?4)`);
+ await env.DB.batch([
+  insert.bind('expired','done',cutoff-1,cutoff-1),
+  insert.bind('at-cutoff','done',cutoff,cutoff),
+  insert.bind('retained','done',cutoff+1,cutoff+1),
+  insert.bind('without-completion','done',cutoff-1,null),
+  insert.bind('old-pending','pending',cutoff-1,cutoff-1),
+ ]);
+ const id=await enqueue(event(),now);
+ expect(await drainWorkflowRowEvents(env,{eventId:id,now,deliver:async()=>{}}))
+  .toEqual({claimed:1,delivered:1,retried:0});
+ const {results}=await env.DB.prepare(`SELECT id,status,completed_at FROM hx_workflow_row_event_outbox
+  WHERE org_id=?1 AND id!=?2 ORDER BY id`).bind('outbox-org',id).all();
+ expect(results).toEqual([
+  {id:'old-pending',status:'pending',completed_at:cutoff-1},
+  {id:'retained',status:'done',completed_at:cutoff+1},
+  {id:'without-completion',status:'done',completed_at:null},
+ ]);
+});
+
 test('outbox payloads are bounded before they enter the row-write batch',async()=>{
  await expect(prepareWorkflowRowEvent(env.DB,event({row:{id:'row-1',values:{blob:'x'.repeat(200_001)},updatedAt:'2026-11-10T00:00:00.000Z'}})))
   .rejects.toThrow(/exceeds 200000 bytes/);

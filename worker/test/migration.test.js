@@ -121,6 +121,21 @@ test("a deploy creates row-trigger idempotency receipts", async () => {
   expect(index).toBeTruthy();
 });
 
+test("the outbox expiry migration adds the index on an existing database and can be replayed", async () => {
+  await env.DB.exec(schemaSql.replace(/\n/g, " "));
+  await env.DB.exec("DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_done_expiry");
+  const statements = deployStatements(migrationsSql)
+    .filter(sql => sql.includes("idx_hx_workflow_row_event_outbox_done_expiry"));
+  expect(statements).toHaveLength(1);
+  await env.DB.exec(statements[0]);
+  await env.DB.exec(statements[0]);
+  const { results } = await env.DB.prepare("PRAGMA index_list(hx_workflow_row_event_outbox)").all();
+  expect(results).toContainEqual(expect.objectContaining({
+    name: "idx_hx_workflow_row_event_outbox_done_expiry",
+    partial: 1,
+  }));
+});
+
 test("a deploy normalizes the default General Room and keeps it assigned to workspace members", async () => {
   await env.DB.exec("INSERT INTO users(github_id,login,created_at) VALUES ('default-room-member','default-room-member','now')");
   await env.DB.exec("INSERT INTO memberships(org_id,user_github_id,role,created_at) VALUES ('default-room-org','default-room-member','member','now')");
