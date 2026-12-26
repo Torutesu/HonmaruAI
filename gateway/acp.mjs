@@ -248,7 +248,8 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
   let loadedSession = false;
   let promptRequestId = null;
   let workspaceMcp = null;
-  let progressTail = Promise.resolve();
+  let progressUpload = null;
+  let pendingProgress = [];
   let lastProgress = '';
   let promptSent = false;
   let sessionActivity = false;
@@ -259,8 +260,30 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
   let cancelKillTimer = null;
   const remaining = () => Math.max(1, timeoutMs - (Date.now() - startedAt));
   const startedAt = Date.now();
+  const reportProgress = progress => {
+    if (progressUpload) {
+      pendingProgress.push(progress);
+      if (pendingProgress.length > 3) {
+        // The Worker stores one snapshot. When uploads fall behind, keep the
+        // latest state and the newest tool and plan summaries in event order.
+        const latestTool = pendingProgress.findLast(item => item.kind === 'tool');
+        const latestPlan = pendingProgress.findLast(item => item.kind === 'plan');
+        pendingProgress = pendingProgress.filter(item => item === progress || item === latestTool || item === latestPlan);
+      }
+      return;
+    }
+    progressUpload = Promise.resolve().then(async () => {
+      let next = progress;
+      while (next && !signal?.aborted) {
+        try { await onProgress(next); } catch {}
+        next = pendingProgress.shift();
+      }
+    }).finally(() => { progressUpload = null; });
+  };
   rpc.onNotification = message => {
-    if (message.method !== 'session/update') return;
+    if (message.method !== 'session/update' || signal?.aborted) return;
+    // A response and trailing notifications can arrive in the same read.
+    if (promptRequestId !== null && !rpc.pending.has(promptRequestId)) return;
     sessionActivity = true;
     const update = message.params?.update;
     let progress = null;
@@ -284,7 +307,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
       // changed summary; never send tool arguments, thought text or file data.
       if (key !== lastProgress) {
         lastProgress = key;
-        progressTail = progressTail.then(() => onProgress(progress)).catch(() => {});
+        reportProgress(progress);
       }
     }
     if (update?.sessionUpdate !== 'agent_message_chunk') return;
@@ -295,6 +318,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     }
   };
   abort = () => {
+    pendingProgress.length = 0;
     if (sessionId) rpc.notify('session/cancel', { sessionId });
     if (promptRequestId !== null) rpc.notify('$/cancel_request', { id: promptRequestId });
     // Give the agent time to settle the ACP turn itself. Kylon's ACP contract
@@ -365,7 +389,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     promptBlocks.push({ type: 'text', text: prompt });
     promptSent = true;
     const result = await rpc.request('session/prompt', { sessionId, prompt: promptBlocks }, remaining());
-    await progressTail;
+    if (result.stopReason !== 'cancelled') await progressUpload;
     if (signal?.aborted) throw new Error('ACP run cancelled.');
     const answer = text.join('').trim();
     return { status: result.stopReason === 'cancelled' ? 'failed' : 'succeeded', stdout: JSON.stringify({ text: answer, sessionId, stopReason: result.stopReason || null }), stderr: '', exitCode: 0 };
@@ -379,6 +403,8 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
       exitCode: 1, fallbackReason,
     };
   } finally {
+    rpc.onNotification = () => {};
+    pendingProgress.length = 0;
     clearTimeout(cancelTermTimer);
     clearTimeout(cancelKillTimer);
     if (workspaceMcp) {
@@ -388,7 +414,11 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     signal?.removeEventListener('abort', abort);
     promptRequestId = null;
     signalAgent(child, 'SIGTERM');
-    await new Promise(resolve => setTimeout(() => { signalAgent(child, 'SIGKILL'); resolve(); }, 300));
+    // Finish an already-started upload before handing back the terminal result.
+    await Promise.all([
+      progressUpload,
+      new Promise(resolve => setTimeout(() => { signalAgent(child, 'SIGKILL'); resolve(); }, 300)),
+    ]);
   }
 }
 
