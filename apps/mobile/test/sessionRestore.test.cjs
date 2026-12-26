@@ -31,7 +31,7 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active', beforeStoreWrite, unregisterDevice = async () => Response.json({ ok: true }) }) {
+function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
   const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, 'old-device']])
   const calls = []
   const removals = []
@@ -40,6 +40,7 @@ function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active',
   const effects = []
   let listener
   let hook = 0
+  let draftClears = 0
   let value
   let confirmed
   const confirmation = new Promise(resolve => { confirmed = resolve })
@@ -64,7 +65,10 @@ function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active',
       if (beforeStoreWrite) await beforeStoreWrite(key, entry)
       store.set(key, entry)
     },
-    deleteItemAsync: async (key) => { store.delete(key) },
+    deleteItemAsync: async (key) => {
+      if (beforeStoreDelete) await beforeStoreDelete(key)
+      store.delete(key)
+    },
   }
   const { unregisterPush } = compile('apps/mobile/src/lib/push.ts', {
     '@honmaru/core': core,
@@ -107,7 +111,7 @@ function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active',
       unregisterPush,
       watchPushToken: () => {},
     },
-    './drafts': { clearDrafts: async () => {} },
+    './drafts': { clearDrafts: async () => { draftClears += 1 } },
   }, revision)
   function render() {
     hook = 0
@@ -119,6 +123,7 @@ function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active',
   return {
     calls, removals, store, push, confirmation,
     get value() { return value },
+    get draftClears() { return draftClears },
     emit: (...states) => states.forEach(next => listener?.(next)),
   }
 }
@@ -282,6 +287,60 @@ test('a confirmed user stays in the signed-in shell until push removal settles',
   assert.equal(app.value.orgId, null)
   assert.equal(app.store.has(tokenKey), false)
   assert.equal(app.store.has(pushKey), false)
+})
+
+test('a failed sign-out credential deletion resumes confirmation and honors a current denial', async (t) => {
+  let finishRecovery, finishRemoval
+  const recovery = new Promise(resolve => { finishRecovery = resolve })
+  const removal = new Promise(resolve => { finishRemoval = resolve })
+  let tokenDeletes = 0
+  const app = mount(t, {
+    fetchPlan: n => {
+      if (n === 1) return new Promise(() => {})
+      return n === 2 ? recovery : denied(401)
+    },
+    unregisterDevice: () => removal,
+    beforeStoreDelete: (key) => {
+      if (key === tokenKey && ++tokenDeletes === 1) throw new Error('credential deletion failed')
+    },
+  })
+  await flush()
+  app.emit('background', 'active')
+  await flush()
+  const leaving = assert.rejects(app.value.signOut(), /credential deletion failed/)
+  app.emit('background', 'active')
+  finishRecovery(denied(401))
+  await flush()
+  assert.deepEqual(app.calls.map(call => call.token), ['A', 'A'])
+  assert.equal(app.calls[1].signal?.aborted, true)
+  assert.equal(app.value.token, 'A')
+  assert.equal(app.value.me, null)
+  assert.equal(app.removals[0].token, 'A')
+
+  finishRemoval(denied(401))
+  await leaving
+  await flush()
+  assert.deepEqual(app.calls.map(call => call.token), ['A', 'A', 'A'])
+  assert.equal(app.value.token, null)
+  assert.equal(app.value.me, null)
+  assert.equal(app.store.has(tokenKey), false)
+  assert.equal(app.draftClears, 1)
+})
+
+test('a failed sign-out workspace deletion still clears drafts and the removed session', async (t) => {
+  const app = mount(t, {
+    fetchPlan: () => ok('A'),
+    beforeStoreDelete: (key) => {
+      if (key === orgKey) throw new Error('workspace deletion failed')
+    },
+  })
+  await app.confirmation
+  await assert.rejects(app.value.signOut(), /workspace deletion failed/)
+  assert.equal(app.store.has(tokenKey), false)
+  assert.equal(app.value.token, null)
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  assert.equal(app.draftClears, 1)
 })
 
 test('reusing a saved token still fences off the previous confirmation', async (t) => {

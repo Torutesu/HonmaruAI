@@ -182,6 +182,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => (token ? watchPushToken(api) : undefined), [api, token])
 
+  const resumeConfirmation = (version: number) => {
+    const saved = client.getToken()
+    if (saved && sessionVersion.current === version && !confirmed.current) void confirm(saved)
+  }
+
   const value: SessionValue = {
     ready, api, token, me, orgId,
     signIn: async (next, landIn) => {
@@ -208,8 +213,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       } catch (err) {
         // A failed save leaves the old credential in use. Resume its paused
         // confirmation if this is still the latest session operation.
-        const saved = client.getToken()
-        if (saved && sessionVersion.current === version && !confirmed.current) void confirm(saved)
+        resumeConfirmation(version)
         throw err
       }
       if (sessionVersion.current !== version) return
@@ -217,15 +221,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       await confirm(next)
     },
     signOut: async () => {
-      sessionVersion.current += 1
+      const version = ++sessionVersion.current
       stopConfirming()
       await persist(async () => {
-        // Keep the departing credential until push removal and local cleanup finish.
+        // Keep the departing credential until push removal finishes.
         await unregisterPush(api)
-        await SecureStore.deleteItemAsync(TOKEN_KEY)
-        await SecureStore.deleteItemAsync(ORG_KEY)
-        await clearDrafts()
-        replaceSession(null)
+        try {
+          await SecureStore.deleteItemAsync(TOKEN_KEY)
+        } catch (err) {
+          resumeConfirmation(version)
+          throw err
+        }
+        try {
+          await SecureStore.deleteItemAsync(ORG_KEY)
+        } finally {
+          // Clear drafts before releasing the session even when workspace cleanup fails.
+          await clearDrafts()
+          replaceSession(null)
+        }
       })
     },
     chooseOrg: async (next) => {
