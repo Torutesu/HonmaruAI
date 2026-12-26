@@ -90,7 +90,7 @@ export class WebSocketClient {
   onToolCallResult?: (toolCallId: string, result: any) => void
   onConnectionChange?: (isConnected: boolean) => void
   /// Room history needs a read after the relay accepts a reconnect. A relay
-  /// that never sends a snapshot still gets one bounded fallback read.
+  /// that sends neither join frame still gets one bounded fallback read.
   onReconnectResync?: (joinWaitMs?: number) => void
   /// The relay has accepted this socket and sent everything it knows. Until
   /// this fires the feed has nothing to show — not "nothing", nothing yet.
@@ -149,7 +149,9 @@ export class WebSocketClient {
               this.joinResyncTimer = setTimeout(() => {
                 if (this.ws !== ws) return
                 this.joinResyncTimer = null
-                if (ws.readyState === WebSocket.OPEN) this.onReconnectResync?.()
+                if (ws.readyState !== WebSocket.OPEN) return
+                if (reconnectOpenedAt === undefined) this.probe(ws)
+                else this.onReconnectResync?.()
               }, RECONNECT_RESYNC_WAIT_MS)
             }
             this.onConnectionChange?.(true)
@@ -168,12 +170,19 @@ export class WebSocketClient {
             const json = JSON.parse(event.data)
             const wasJoined = this.joined
             this.handleEvent(json)
-            if (reconnectOpenedAt !== undefined && !wasJoined && this.joined && this.ws === ws) {
-              // If the fallback ran first, its snapshot could still miss words
-              // sent before the relay accepted us. Read again after the join.
-              this.clearJoinResyncTimer()
-              this.onReconnectResync?.(performance.now() - reconnectOpenedAt)
-            }
+            if (this.ws !== ws) return
+            const joinedWithSnapshot = !wasJoined && this.joined
+            if (joinedWithSnapshot) this.clearJoinResyncTimer()
+            if (reconnectOpenedAt === undefined) return
+            // The relay's join reply starts with RUN_STARTED for this login.
+            // Room history can begin before the card snapshot finishes downloading.
+            const joinStarted = json.type === 'RUN_STARTED' && json.threadId === userId &&
+              typeof json.runId === 'string' && json.runId.length > 0
+            if (!joinStarted && !joinedWithSnapshot) return
+            const joinWaitMs = performance.now() - reconnectOpenedAt
+            reconnectOpenedAt = undefined
+            // A fallback read may have missed messages sent before acceptance.
+            this.onReconnectResync?.(joinWaitMs)
           } catch (error) {
             console.error('Failed to parse message:', error)
           }
@@ -273,7 +282,12 @@ export class WebSocketClient {
     const check = () => this.checkConnection()
     window.addEventListener('online', check)
     // Dashboard.tsx: back after a while away (a closed lid, a locked screen).
-    window.addEventListener('honmaru:resync', check)
+    window.addEventListener('honmaru:resync', event => {
+      // A join start can refresh Rooms before the snapshot finishes. Keep
+      // the liveness probe at the usual deadline while that frame is in flight.
+      if (!this.joined && event instanceof CustomEvent && Number.isFinite(event.detail?.joinWaitMs)) return
+      check()
+    })
   }
 
   private scheduleReconnect(): void {

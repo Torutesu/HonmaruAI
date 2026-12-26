@@ -66,6 +66,7 @@ async function connectedClient(userId = 'user-alice', { snapshot = true } = {}) 
 }
 
 describe('reconnect resync', () => {
+  const joinStarted = { type: 'RUN_STARTED', threadId: 'user-alice', runId: 'join-run' }
   const snapshot = { type: 'STATE_SNAPSHOT', snapshot: { cardsById: {} } }
 
   async function openRetry() {
@@ -100,6 +101,42 @@ describe('reconnect resync', () => {
     client.disconnect()
   })
 
+  it('reads on the join start while a large card snapshot is still in flight', async () => {
+    vi.useFakeTimers()
+    const target = new EventTarget()
+    vi.stubGlobal('window', target)
+    const { client, socket } = await connectedClient()
+    const resync = vi.fn((joinWaitMs?: number) => {
+      target.dispatchEvent(new CustomEvent('honmaru:resync', { detail: { joinWaitMs } }))
+    })
+    const synced = vi.fn()
+    client.onReconnectResync = resync
+    client.onSynced = synced
+    socket.close()
+    const next = await openRetry()
+
+    next.emit({ ...joinStarted, threadId: 'another-user' })
+    next.emit({ ...joinStarted, runId: '' })
+    expect(resync).not.toHaveBeenCalled()
+
+    client.sendNudge('card-1')
+    next.emit(joinStarted)
+    expect(resync).toHaveBeenCalledTimes(1)
+    expect(synced).not.toHaveBeenCalled()
+    expect(next.sent.map(message => message.type)).toEqual(['join'])
+
+    next.emit(joinStarted)
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(next.sent).not.toContain('ping')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(next.sent.filter(message => message === 'ping')).toHaveLength(1)
+    next.emit(snapshot)
+    expect(resync).toHaveBeenCalledTimes(1)
+    expect(synced).toHaveBeenCalledTimes(1)
+    expect(next.sent.filter(message => message !== 'ping').map(message => message.type)).toEqual(['join', 'nudge'])
+    client.disconnect()
+  })
+
   it('falls back once without a snapshot, then fills any remaining gap after a late join', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] })
     const { client, socket } = await connectedClient()
@@ -113,7 +150,7 @@ describe('reconnect resync', () => {
     expect(resync).toHaveBeenNthCalledWith(1)
     await vi.advanceTimersByTimeAsync(4000)
     expect(resync).toHaveBeenCalledTimes(1)
-    next.emit(snapshot)
+    next.emit(joinStarted)
     next.emit(snapshot)
     expect(resync).toHaveBeenCalledTimes(2)
     expect(resync).toHaveBeenNthCalledWith(2, 6000)
@@ -130,6 +167,7 @@ describe('reconnect resync', () => {
     dropped.close()
     const next = await openRetry()
 
+    dropped.emit(joinStarted)
     dropped.emit(snapshot)
     dropped.onclose?.()
     expect(resync).not.toHaveBeenCalled()
@@ -141,7 +179,7 @@ describe('reconnect resync', () => {
     client.disconnect()
   })
 
-  it.each(['workspace switch', 'refusal'])('cancels a pending reconnect resync on %s', async (reason) => {
+  it.each(['workspace switch', 'account switch', 'refusal'])('cancels a pending reconnect resync on %s', async (reason) => {
     vi.useFakeTimers()
     const { client, socket } = await connectedClient()
     const resync = vi.fn()
@@ -149,26 +187,33 @@ describe('reconnect resync', () => {
     socket.close()
     const old = await openRetry()
     const synced = vi.fn()
+    const refused = vi.fn()
     client.onSynced = synced
+    client.onRefused = refused
 
-    if (reason === 'workspace switch') {
-      client.disconnect()
-      const connecting = client.connect('ws://test', 'user-alice', 'other-team')
+    if (reason !== 'refusal') {
+      const nextUser = reason === 'account switch' ? 'user-bob' : 'user-alice'
+      const nextWorkspace = reason === 'workspace switch' ? 'other-team' : 'core-team'
+      const connecting = client.connect('ws://test', nextUser, nextWorkspace, 'replacement-token')
       const current = FakeWebSocket.instances[2]
       current.onopen?.()
       await connecting
+      old.emit(joinStarted)
       old.emit(snapshot)
-      old.onclose?.()
+      old.onclose?.({ code: 1008 })
+      current.emit({ ...joinStarted, threadId: nextUser })
       current.emit(snapshot)
     } else {
       old.onclose?.({ code: 1008 })
+      old.emit(joinStarted)
       old.emit(snapshot)
     }
 
     await vi.advanceTimersByTimeAsync(4000)
     expect(resync).not.toHaveBeenCalled()
-    expect(synced).toHaveBeenCalledTimes(reason === 'workspace switch' ? 1 : 0)
-    expect(FakeWebSocket.instances).toHaveLength(reason === 'workspace switch' ? 3 : 2)
+    expect(synced).toHaveBeenCalledTimes(reason === 'refusal' ? 0 : 1)
+    expect(refused).toHaveBeenCalledTimes(reason === 'refusal' ? 1 : 0)
+    expect(FakeWebSocket.instances).toHaveLength(reason === 'refusal' ? 2 : 3)
     client.disconnect()
   })
 })
