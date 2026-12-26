@@ -1,6 +1,6 @@
 import {normalizeWorkflowCondition,checkpointWorkflowCondition} from './workflowConditions.js';
 import {enqueueWorkflowProgram,settleWorkflowProgram} from './workflowCodeJobs.js';
-import {recordWorkflowUsage,workflowRunUsage} from './workflowUsage.js';
+import {recordWorkflowUsage,workflowRunUsage,workflowRunsUsage} from './workflowUsage.js';
 import {workflowSourceMayRun} from './workflowSourceAuthority.js';
 import {clearScheduledBudgetSkip,recordScheduledBudgetSkip,tryWorkflowNotice} from './workflowNoticeDelivery.js';
 import {ensureWorkflowSafety,readWorkflowSafety,workflowBudgetStatus,workflowBudgetWindows,workflowAiBudgetWindows,workflowBudgetReason,recoverWorkflowBudgetPause,pauseWorkflowForBudget,workflowSettlementStatements} from './workflowSafety.js';
@@ -897,17 +897,12 @@ async function workflowRevisionRows(db, orgId, workflowId) {
 }
 
 export async function listRuns(db, orgId, workflowId, limit = 50, viewerId) {
-  const { results } = await db
-    .prepare("SELECT r.*,d.definition AS definition_snapshot FROM hx_workflow_runs r LEFT JOIN hx_workflow_run_definitions d ON d.run_id=r.id AND d.org_id=r.org_id WHERE r.org_id = ?1 AND r.workflow_id = ?2 ORDER BY r.started_at DESC LIMIT ?3")
-    .bind(orgId, workflowId, Math.min(Number(limit) || 50, 200))
-    .all();
-  const revisions = await workflowRevisionRows(db, orgId, workflowId);
-  const visible = [];
-  for (const row of results || []) {
-    const run = viewerId ? await getRun(db, orgId, row.id, { viewerId, revisions }) : publicRun(row, revisions);
-    if (run) visible.push(run);
-  }
-  return visible;
+  const [{ results }, revisions] = await Promise.all([
+    db.prepare("SELECT r.*,d.definition AS definition_snapshot FROM hx_workflow_runs r LEFT JOIN hx_workflow_run_definitions d ON d.run_id=r.id AND d.org_id=r.org_id WHERE r.org_id = ?1 AND r.workflow_id = ?2 ORDER BY r.started_at DESC LIMIT ?3")
+      .bind(orgId, workflowId, Math.min(Number(limit) || 50, 200)).all(),
+    workflowRevisionRows(db, orgId, workflowId),
+  ]);
+  return (await listedRunBatch(db, orgId, results || [], revisions, viewerId)).runs;
 }
 
 const RUN_HISTORY_PAGE_SIZE = 200;
@@ -964,12 +959,10 @@ export async function listRunHistoryPage(db, orgId, workflowId, { limit = 50, cu
       FROM hx_workflow_runs r LEFT JOIN hx_workflow_run_definitions d ON d.run_id=r.id AND d.org_id=r.org_id
       WHERE ${clauses.join(' AND ')} ORDER BY r.started_at DESC,r.id DESC LIMIT ?${bindings.length}`).bind(...bindings).all();
     if (!results.length) { exhausted = true; break; }
-    for (const row of results) {
-      scanAfter = { startedAt: row.started_at, id: row.id };
-      const run = viewerId ? await getRun(db, orgId, row.id, { viewerId, revisions }) : publicRun(row, revisions);
-      if (run) visible.push(run);
-      if (visible.length > pageSize) break;
-    }
+    const { runs, scanned } = await listedRunBatch(db, orgId, results, revisions, viewerId, pageSize + 1 - visible.length);
+    const last = results[scanned - 1];
+    scanAfter = { startedAt: last.started_at, id: last.id };
+    visible.push(...runs);
     if (visible.length > pageSize) break;
     if (results.length < RUN_HISTORY_PAGE_SIZE) exhausted = true;
   }
@@ -1013,6 +1006,45 @@ async function mayViewRunRecord(db, orgId, run, viewerId, cache = createRunAcces
     if (!cache.apps.get(key)) return false;
   }
   return true;
+}
+
+async function visibleListedRunRows(db, orgId, rows, viewerId, limit) {
+  const visible = [];
+  let scanned = 0;
+  let snapshot = null;
+  let accessCache;
+  for (const row of rows) {
+    scanned++;
+    // Only adjacent identical snapshots can share a decision. Legacy runs
+    // resolve today's definition, and inputs can require their own live checks.
+    const input = parse(row.input, null);
+    const share = typeof row.definition_snapshot === 'string' && !input?.tableId && input?.records == null;
+    if (!share || row.definition_snapshot !== snapshot) accessCache = createRunAccessCache();
+    snapshot = share ? row.definition_snapshot : null;
+    if (await mayViewRunRecord(db, orgId, row, viewerId, accessCache)) visible.push(row);
+    if (visible.length === limit) break;
+  }
+  return { visible, scanned };
+}
+
+async function listedRunBatch(db, orgId, rows, revisions, viewerId, limit = rows.length) {
+  if (!viewerId) {
+    const runs = rows.slice(0, limit).map(row => publicRun(row, revisions));
+    return { runs, scanned: runs.length };
+  }
+
+  const runs = [];
+  let scanned = 0;
+  while (scanned < rows.length && runs.length < limit) {
+    const selected = await visibleListedRunRows(db, orgId, rows.slice(scanned), viewerId, limit - runs.length);
+    scanned += selected.scanned;
+    const usage = await workflowRunsUsage(db, orgId, selected.visible.map(row => row.id));
+    // A permission can be revoked while usage is read. Use a fresh cache and
+    // keep scanning if the recheck removed a row needed to fill the page.
+    const current = await visibleListedRunRows(db, orgId, selected.visible.filter(row => usage.has(row.id)), viewerId, limit - runs.length);
+    for (const row of current.visible) runs.push({ ...publicRun(row, revisions), usage: usage.get(row.id) });
+  }
+  return { runs, scanned };
 }
 
 /**
