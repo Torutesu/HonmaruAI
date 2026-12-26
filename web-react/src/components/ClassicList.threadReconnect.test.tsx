@@ -5,12 +5,15 @@ import { ClassicList } from './ClassicList'
 import { channelMessageCache, clearMessageCaches } from '../utils/channelMessageCache'
 
 const api = { httpBase: 'https://example.test', orgId: 'org', sessionToken: 'session' }
+const nextAccount = { ...api, sessionToken: 'next-session' }
+const nextWorkspace = { ...nextAccount, orgId: 'other-org' }
 const channel = 'b:general'
 const row = (n: number, body = `Reply ${n}`) => ({ id: `r${n}`, parentId: 'root', body, channel, kind: 'message', createdAt: new Date(Date.UTC(2026, 9, 1, 0, 0, n)).toISOString() })
 const parent = { ...row(0, 'Starter'), id: 'root', parentId: null, replyCount: 4 }
-const page = (replies: ReturnType<typeof row>[], nextCursor: string | null = null) => Response.json({ parent, replies, more: Boolean(nextCursor), nextCursor })
+const otherParent = { ...parent, id: 'other-root', body: 'Another starter' }
+const page = (replies: ReturnType<typeof row>[], nextCursor: string | null = null, starter = parent) => Response.json({ parent: starter, replies, more: Boolean(nextCursor), nextCursor })
 
-it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete'] as const)('shows the new reply while reconciling history, then handles %s', async (outcome) => {
+it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'account-write', 'workspace-switch', 'reopen'] as const)('handles thread refresh and read state during %s', async (outcome) => {
   vi.useFakeTimers()
   vi.setSystemTime(new Date(row(4).createdAt))
   const saved = new Map<string, string>()
@@ -34,13 +37,19 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete'] as con
   vi.stubGlobal('requestAnimationFrame', vi.fn())
 
   let finishHistory!: (res: Response) => void
+  let finishReceipt!: (res: Response) => void
   let latestReads = 0
   let olderReads = 0
   const markRead = vi.fn()
+  const receipts: Array<{ token: string | null; thread: string }> = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     const host = new URL(url)
-    if (host.pathname === '/channels/messages') return Response.json({ messages: [parent], more: false })
+    const token = new Headers(init?.headers).get('x-session-token')
+    const otherWorkspace = host.searchParams.get('orgId') === nextWorkspace.orgId
+    if (host.pathname === '/channels/messages') return Response.json({ messages: [otherWorkspace ? otherParent : parent], more: false })
     if (host.pathname === '/channels/thread') {
+      if (otherWorkspace) return page([{ ...row(8), parentId: otherParent.id }], null, otherParent)
+      if (token === nextAccount.sessionToken) return page([row(7)])
       if (host.searchParams.has('before')) {
         olderReads++
         return new Promise<Response>(resolve => { finishHistory = resolve })
@@ -51,7 +60,11 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete'] as con
     }
     if (host.pathname === '/channels/read' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body))
-      if (body.thread) markRead(body.at)
+      if (body.thread) {
+        markRead(body.at)
+        receipts.push({ token, thread: body.thread })
+        if (outcome === 'account-write' && token === api.sessionToken) return new Promise<Response>(resolve => { finishReceipt = resolve })
+      }
       return Response.json({ lastReadAt: body.at })
     }
     return new Response(null, { status: 404 })
@@ -61,20 +74,33 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete'] as con
   try {
     const noOp = () => {}
     const changeChannel = async () => null
-    await act(async () => {
-      tree = create(<ClassicList
-        jamStates={{}} userId="reader" orgName="Test" pending={[]} sent={[]} decided={[]}
-        businesses={[{ slug: 'general', name: 'General' }]} presence={{}} api={api}
+    const list = (connection = api) => <ClassicList
+        jamStates={{}} userId={connection.sessionToken === api.sessionToken ? 'reader' : 'next-reader'} orgName="Test" pending={[]} sent={[]} decided={[]}
+        businesses={[{ slug: 'general', name: 'General' }]} presence={{}} api={connection}
         onOpen={noOp} onNudge={noOp} onDecide={noOp} onSearch={noOp} onCompose={noOp}
         onTellAI={noOp} onImmersive={noOp} renderCard={() => null} onWorkspace={noOp}
         onCreateChannel={changeChannel} onRenameChannel={changeChannel} onDeleteChannel={changeChannel}
-      />)
-    })
+      />
+    await act(async () => { tree = create(list()) })
     const root = tree!.root
     const threadBox = () => root.findAllByType('textarea').find(box => box.props['aria-label'] === 'Reply in thread')
     const drawn = (n: number) => root.findAllByProps({ id: `msg-r${n}` }).length > 0
-    await act(async () => root.findByProps({ className: 'slk-thread-link' }).props.onClick())
+    const open = () => root.findByProps({ className: 'slk-thread-link' }).props.onClick()
+    const close = () => root.findByProps({ className: 'slk-pane-close' }).props.onClick()
+    await act(async () => open())
     await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    if (outcome === 'account-write') {
+      expect(receipts.map(receipt => receipt.token)).toEqual([api.sessionToken])
+      await act(async () => tree!.update(list(nextAccount)))
+      expect(threadBox()).toBeUndefined()
+      await act(async () => open())
+      expect(drawn(4)).toBe(false)
+      expect(drawn(7)).toBe(true)
+      expect(receipts.map(receipt => receipt.token)).toEqual([api.sessionToken, nextAccount.sessionToken])
+      await act(async () => finishReceipt(Response.json({ lastReadAt: row(4).createdAt })))
+      expect(receipts).toHaveLength(2)
+      return
+    }
     markRead.mockClear()
     act(() => threadBox()!.props.onChange({ target: { value: 'Draft survives reconnect' }, nativeEvent: { inputType: 'insertText' } }))
     await act(async () => { window.dispatchEvent(new Event('honmaru:resync')); await vi.advanceTimersByTimeAsync(1000) })
@@ -86,6 +112,28 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete'] as con
     expect(cache.get(channel, 'root')?.replies.at(-1)?.id).toBe('r4')
     expect(cache.fresh(channel, 'root')).toBe(false)
 
+    if (outcome === 'workspace-switch') {
+      await act(async () => { close(); tree!.update(list(nextWorkspace)) })
+      expect(drawn(5)).toBe(false)
+      await act(async () => open())
+      await act(async () => finishHistory(new Response(null, { status: 403 })))
+      expect(drawn(8)).toBe(true)
+      expect(drawn(5)).toBe(false)
+      expect(markRead).toHaveBeenCalledTimes(1)
+      expect(receipts.at(-1)).toEqual({ token: nextWorkspace.sessionToken, thread: otherParent.id })
+      return
+    }
+    if (outcome === 'reopen') {
+      await act(async () => close())
+      await act(async () => open())
+      expect(drawn(5)).toBe(false)
+      await act(async () => finishHistory(new Response(null, { status: 403 })))
+      expect(threadBox()).toBeUndefined()
+      expect(markRead).not.toHaveBeenCalled()
+      expect(olderReads).toBe(1)
+      expect(latestReads).toBe(2)
+      return
+    }
     if (outcome === 'resync') {
       await act(async () => { window.dispatchEvent(new Event('honmaru:resync')); await vi.advanceTimersByTimeAsync(300) })
       expect(drawn(5)).toBe(false)

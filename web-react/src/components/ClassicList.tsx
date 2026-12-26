@@ -2018,6 +2018,8 @@ export const ClassicList: React.FC<Props> = ({
   // unless you just marked it unread and are still looking at it.
   const heldUnread = useRef<string | null>(null)
   const readWrites = useRef(new ReadWrites()).current
+  // Two accounts can read the same thread without sharing a write queue.
+  const threadReadKey = (parentId: string) => `thread:${messageCache.identity}:${parentId}`
   useEffect(() => { if (heldUnread.current && heldUnread.current !== view) heldUnread.current = null }, [view])
   /// Read up to now, here and on the server for your other devices: the
   /// conversation's count goes, its notifications close, and what was said
@@ -3254,11 +3256,16 @@ export const ClassicList: React.FC<Props> = ({
       heldUnread.current = channel
       if (serverRead.current?.view === channel) dropServerRead()
     }
-    const res = await readWrites.run(`${api.orgId}:${m.parentId?`t:${m.parentId}`:channel}`, () => fetch(`${api.httpBase}/channels/unread`, {
-      method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' },
-      body: JSON.stringify({ orgId: api.orgId, channel, messageId: m.id }),
-    })).catch(() => null)
+    const key = m.parentId ? threadReadKey(m.parentId) : `${api.orgId}:${channel}`
+    const res = await readWrites.run(key, async () => {
+      if (m.parentId && cacheScope.current !== messageCache) return null
+      return fetch(`${api.httpBase}/channels/unread`, {
+        method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ orgId: api.orgId, channel, messageId: m.id }),
+      })
+    }).catch(() => null)
     const data = res?.ok ? await res.json().catch(() => null) as { lastReadAt: string; readVersion?:number; thread: string | null } | null : null
+    if (m.parentId && cacheScope.current !== messageCache) return
     if (!data) {
       if (!m.parentId && heldUnread.current === channel) heldUnread.current = previousHold
       setProblem(t('That did not save.')); return
@@ -3626,7 +3633,7 @@ export const ClassicList: React.FC<Props> = ({
     // Its replies, and its first message where it named you, in Activity too.
     setActivityItems((prev) => prev && prev.map((i) => (i.unread && (i.message.parentId === parentId || (i.message.id === parentId && i.type !== 'reaction')) ? { ...i, unread: false } : i)))
     const readable = () => cacheScope.current === messageCache && messageCache.threads.get(channel, parentId)
-    void readWrites.run(`${api.orgId}:t:${parentId}`, async latest => {
+    void readWrites.run(threadReadKey(parentId), async latest => {
       if (!readable()) { retry(); return }
       const response = await fetch(`${api.httpBase}/channels/read`, {
         method: 'POST', headers: { ...authHeaders, 'content-type': 'application/json' },
