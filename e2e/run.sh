@@ -133,7 +133,7 @@ grep -q "127.0.0.1:$WORKER_PORT" dist/assets/*.js || { echo "the backend host di
 # Worker's APP_WEB_URL and the mail sink all speak 127.0.0.1. That is exactly
 # what happened the first time this ran on a CI runner, and nothing in this
 # container reproduces it, because IPv6 is switched off here.
-npx vite preview --host 127.0.0.1 --port "$WEB_PORT" --strictPort >/tmp/e2e-preview.log 2>&1 & pids+=($!)
+E2E_FIXTURES=1 npx vite preview --host 127.0.0.1 --port "$WEB_PORT" --strictPort >/tmp/e2e-preview.log 2>&1 & pids+=($!)
 cd ..
 printf 'waiting for the web client'
 wait_for "web client" "http://127.0.0.1:$WEB_PORT/" 30 /tmp/e2e-preview.log
