@@ -31,7 +31,7 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active', unregisterDevice = async () => Response.json({ ok: true }) }) {
+function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active', beforeStoreWrite, unregisterDevice = async () => Response.json({ ok: true }) }) {
   const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, 'old-device']])
   const calls = []
   const removals = []
@@ -60,7 +60,10 @@ function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active',
       if (readDelay) await wait(readDelay)
       return store.get(key) ?? null
     },
-    setItemAsync: async (key, entry) => { store.set(key, entry) },
+    setItemAsync: async (key, entry) => {
+      if (beforeStoreWrite) await beforeStoreWrite(key, entry)
+      store.set(key, entry)
+    },
     deleteItemAsync: async (key) => { store.delete(key) },
   }
   const { unregisterPush } = compile('apps/mobile/src/lib/push.ts', {
@@ -312,6 +315,71 @@ test('a canceled response body cannot return a user or a session denial through 
     await assert.rejects(response, { name: 'AbortError' })
   }
   assert.equal(app.value.token, 'A')
+})
+
+test('a pending account switch fences a late network failure until the new profile confirms', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let breakOld, releaseStorage, confirmNew
+  const old = new Promise((_, reject) => { breakOld = reject })
+  const storage = new Promise(resolve => { releaseStorage = resolve })
+  const next = new Promise(resolve => { confirmNew = resolve })
+  const app = mount(t, {
+    fetchPlan: n => n === 1 ? old : next,
+    beforeStoreWrite: (key, entry) => key === tokenKey && entry === 'B' ? storage : undefined,
+  })
+  await flush()
+  const switching = app.value.signIn('B', 'B')
+  await flush()
+  breakOld(new TypeError('offline'))
+  app.emit('background', 'active')
+  t.mock.timers.tick(60_000)
+  await flush()
+  assert.deepEqual(app.calls.map(x => x.token), ['A'])
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.deepEqual(app.push, [])
+
+  releaseStorage()
+  await flush()
+  assert.deepEqual(app.calls.map(x => x.token), ['A', 'B'])
+  assert.equal(app.value.token, 'B')
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  confirmNew(ok('B'))
+  await switching
+  assert.equal(app.value.me.userId, 'B')
+  assert.equal(app.value.orgId, 'B')
+  assert.deepEqual(app.push, ['B'])
+})
+
+test('a failed pending account switch resumes confirmation of the saved session', async (t) => {
+  for (const failedKey of [tokenKey, orgKey]) {
+    await t.test(failedKey, async (t) => {
+      let breakOld, breakStorage
+      const old = new Promise((_, reject) => { breakOld = reject })
+      const storage = new Promise((_, reject) => { breakStorage = reject })
+      const app = mount(t, {
+        fetchPlan: n => n === 1 ? old : ok('A'),
+        beforeStoreWrite: (key, entry) => key === failedKey && entry === 'B' ? storage : undefined,
+      })
+      await flush()
+      const switching = assert.rejects(app.value.signIn('B', 'B'), /storage unavailable/)
+      await flush()
+      breakOld(new TypeError('offline'))
+      await flush()
+      breakStorage(new Error('storage unavailable'))
+      await switching
+      await flush()
+      app.emit('background', 'active')
+      await flush()
+      assert.deepEqual(app.calls.map(x => x.token), ['A', 'A'])
+      assert.equal(app.value.me.userId, 'A')
+      assert.equal(app.value.orgId, 'A')
+      assert.equal(app.store.get(tokenKey), 'A')
+      assert.equal(app.store.get(orgKey), 'A')
+    })
+  }
 })
 
 test('simulated stalled restore with production timers', { skip: !process.env.HONMARU_SESSION_BENCH_BASE }, async (t) => {

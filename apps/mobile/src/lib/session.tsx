@@ -79,6 +79,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const retries = useRef(0)
   const usedForegroundRetry = useRef(false)
   const attempt = useRef<AbortController | null>(null)
+  const confirmed = useRef(false)
   const sessionVersion = useRef(0)
   const storage = useRef(Promise.resolve())
   const persist = useCallback((write: () => Promise<void>) => {
@@ -99,6 +100,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     stopConfirming()
     retries.current = 0
     usedForegroundRetry.current = false
+    confirmed.current = false
     setMe(null); setOrgId(null)
     client.setToken(next)
     setToken(next)
@@ -114,6 +116,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const who = await confirmWithTimeout(api, current)
       if (attempt.current !== current) return
       const orgs = who.orgs || []
+      confirmed.current = true
       setOrgId(orgs.some((o) => o.id === stored) ? stored : (who.orgId || orgs[0]?.id || null))
       setMe(who)
       // The channels need not wait on a push permission prompt.
@@ -184,10 +187,31 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     signIn: async (next, landIn) => {
       const version = ++sessionVersion.current
       stopConfirming()
-      await persist(async () => {
-        await SecureStore.setItemAsync(TOKEN_KEY, next)
-        if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
-      })
+      try {
+        await persist(async () => {
+          if (sessionVersion.current !== version) return
+          const previousOrg = landIn ? await SecureStore.getItemAsync(ORG_KEY) : null
+          if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
+          // Commit the credential last so a failed preference write leaves the old session.
+          try {
+            await SecureStore.setItemAsync(TOKEN_KEY, next)
+          } catch (err) {
+            if (landIn) {
+              const restore = previousOrg === null
+                ? SecureStore.deleteItemAsync(ORG_KEY)
+                : SecureStore.setItemAsync(ORG_KEY, previousOrg)
+              await restore.catch(() => {})
+            }
+            throw err
+          }
+        })
+      } catch (err) {
+        // A failed save leaves the old credential in use. Resume its paused
+        // confirmation if this is still the latest session operation.
+        const saved = client.getToken()
+        if (saved && sessionVersion.current === version && !confirmed.current) void confirm(saved)
+        throw err
+      }
       if (sessionVersion.current !== version) return
       replaceSession(next)
       await confirm(next)
