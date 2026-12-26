@@ -1277,15 +1277,16 @@ async function publishTeammateResult(env, payload) {
 // conversation bounds the lookup to its indexed thread. If the run is still
 // being registered, the watcher will pick up the same durable result.
 export async function publishFinishedAcpReply(env, orgId, gatewayId, jobId, conversation) {
-  const { channel, threadId, sourceMessageId, requesterLogin } = conversation;
+  const { channel, threadId, sourceMessageId } = conversation;
   const runThread = channel?.startsWith('ag:') && threadId === sourceMessageId ? '-' : threadId;
+  // The run retains its first starter, while the job identifies this turn's requester.
   const run = await env.DB.prepare(`SELECT r.*, j.created_by AS requester_id FROM ai_teammate_runs r
     JOIN hx_gateway_jobs j ON j.org_id=r.org_id AND j.id=r.remote_id
     JOIN hx_gateways g ON g.org_id=j.org_id AND g.id=j.gateway_id AND g.revoked_at IS NULL
     WHERE r.org_id=?1 AND r.channel=?2 AND r.thread_id=?3 AND r.remote_id=?4 AND j.gateway_id=?5
-      AND j.status='succeeded' AND r.source_message_id=?6 AND r.started_by=?7 AND r.status='running'
+      AND j.status='succeeded' AND r.source_message_id=?6 AND r.status='running'
       AND r.assignment_id IS NULL AND r.room_hook_source IS NULL AND r.on_behalf_of IS NULL
-    LIMIT 1`).bind(orgId, channel, runThread, jobId, gatewayId, sourceMessageId, requesterLogin).first();
+    LIMIT 1`).bind(orgId, channel, runThread, jobId, gatewayId, sourceMessageId).first();
   if (!run || !TEAMMATE_PROVIDERS[run.provider]?.localGateway) return;
   const teammate = await loadTeammate(env.DB, orgId, run.provider, env);
   if (!teammate?.enabled || !teammate.agentId || !canSignIn(teammate) || teammate.remote.gatewayId !== gatewayId) return;

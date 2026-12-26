@@ -121,6 +121,17 @@ test('a workspace ACP teammate queues prompts for a node without sending host la
  expect(await env.DB.prepare('SELECT status,remote_turn FROM ai_teammate_runs WHERE id=?').bind(run.id).first()).toEqual({status:'idle',remote_turn:'acp-session-1'});
  expect(message.body).toContain(teammate.handle);
 
+ const followup=await send('POST','/channels/messages',mika,{orgId:ORG,channel:'b:cafe',parentId:message.id,body:`@${teammate.handle} check the follow-up`},{TEAMMATE_WATCH_MS:'0'});
+ expect(followup.status).toBe(201);
+ const nextMessage=(await followup.json()).message;
+ const claimAgain=await worker.fetch(new Request('https://example.com/gateways/claim',{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({capabilities:['acp-v1'],acpAgents:['codex-local']})}),env,ctx);
+ const {job:nextJob}=await claimAgain.json();
+ expect(nextJob.payload).toMatchObject({sessionId:'acp-session-1',conversationContext:{threadId:message.id,sourceMessageId:nextMessage.id,requesterLogin:'mika'}});
+ const nextFinish=await worker.fetch(new Request(`https://example.com/gateways/jobs/${nextJob.id}/finish`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({lease:nextJob.lease,status:'succeeded',stdout:JSON.stringify({text:'Checked the follow-up.',sessionId:'acp-session-1',stopReason:'end_turn'}),exitCode:0})}),env,ctx);
+ expect(nextFinish.status).toBe(200);
+ await settle();
+ expect((await thread(mika,message.id)).filter(reply=>reply.kind==='agent').map(reply=>reply.body)).toEqual(['Reviewed the local repository.','Checked the follow-up.']);
+
  // Workspace access stays off until an administrator deliberately enables it.
  await send('PUT','/orgs/mode',toru,{orgId:ORG,mode:'harness'});
  const enabled=await send('PUT','/teammates',toru,{orgId:ORG,provider:'acp',enabled:true,gatewayId:gateway.id,agentKey:'codex-local',workspaceTools:true});
@@ -133,7 +144,7 @@ test('a workspace ACP teammate queues prompts for a node without sending host la
 test.each([
  'scoped success', 'direct chat', 'racing poll', 'missed callback', 'finish before run registration', 'cancelled job',
  'revoked node', 'revoked requester', 'deleted source', 'runtime fallback', 'other provider', 'assignment',
- 'superseded turn', 'requester revoked at write', 'write and acknowledgement failures',
+ 'superseded turn', 'requester revoked at write', 'write and acknowledgement failures', 'failed authorization read', 'disabled agent',
 ])('ACP finish keeps scoped delivery with %s',async scenario=>{
  const {handleHarness}=await import('../src/harness/routes.js');
  const {gateway,token}=await (await send('POST','/gateways',toru,{orgId:ORG,name:'Local test node'})).json();
@@ -177,10 +188,14 @@ test.each([
       orgId:unrelated,channel:'b:other',runId:'foreign-run'};
  const finish=nodeRequest(`/jobs/${job.id}/finish`,input);
  const callbacks=[];
+ let failedAuthReads=0;
  const db=new Proxy(env.DB,{get(target,property){
    if(property!=='prepare')return typeof target[property]==='function'?target[property].bind(target):target[property];
    return sql=>{
      const query=target.prepare(sql);
+     if(scenario==='failed authorization read'&&sql==='SELECT login FROM users WHERE github_id=?1') {
+       return {bind:()=>({first:async()=>{failedAuthReads++;throw new Error('test authorization read failure');}})};
+     }
      if(scenario==='superseded turn'&&sql.startsWith('SELECT status, result, acp_progress, acp_progress_at FROM hx_gateway_jobs')) {
        return {bind:(...args)=>({first:async()=>{
          const read=await query.bind(...args).first();
@@ -208,6 +223,9 @@ test.each([
  }
  if(scenario==='revoked requester') {
    await env.DB.prepare("DELETE FROM memberships WHERE org_id=?1 AND user_github_id='9701'").bind(ORG).run();
+ }
+ if(scenario==='disabled agent') {
+   expect((await send('PUT','/teammates',toru,{orgId:ORG,provider:'acp',enabled:false,gatewayId:gateway.id,agentKey:'fixture'})).status).toBe(200);
  }
  const readReplies=async()=>(await env.DB.prepare("SELECT body FROM channel_messages WHERE org_id=?1 AND channel=?2 AND parent_id IS ?3 AND kind='agent'")
    .bind(ORG,run.channel,direct?null:message.id).all()).results;
@@ -252,6 +270,14 @@ test.each([
      await poll();
      expect(await readReplies()).toEqual([]);
      expect(await readDelivery()).toEqual({status:'cancelled',attempts:1});
+   }
+   if(scenario==='failed authorization read'||scenario==='disabled agent') {
+     expect(await readDelivery()).toBeNull();
+     if(scenario==='disabled agent') {
+       expect((await send('PUT','/teammates',toru,{orgId:ORG,provider:'acp',enabled:true,gatewayId:gateway.id,agentKey:'fixture'})).status).toBe(200);
+     } else expect(failedAuthReads).toBe(1);
+     await poll();
+     expect(await readReplies()).toEqual([{body:reply}]);
    }
    if(scenario==='finish before run registration') {
      await env.DB.prepare("UPDATE ai_teammate_runs SET status='running', remote_id=?3 WHERE org_id=?1 AND id=?2").bind(ORG,run.id,job.id).run();
