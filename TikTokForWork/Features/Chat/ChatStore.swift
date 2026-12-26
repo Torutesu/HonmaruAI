@@ -1937,9 +1937,23 @@ final class ChatStore: ObservableObject {
     private func refreshQuotes(from original: ChatMessage) {
         quoteUpdates["\(original.channel)|\(original.id)"] = ChatQuote(of: original)
         let refresh: (ChatMessage) -> ChatMessage = { $0.refreshingQuotes(from: original) }
-        for channel in Array(messages.keys) { messages[channel] = messages[channel]?.map(refresh) }
+        // History is keyed by the requested view. The Worker can return the
+        // canonical DM channel even when the request used the member: alias.
+        let channel = original.channel
+        let dmAliasPrefix = "dm:member:"
+        let alias: String?
+        if channel.hasPrefix(dmAliasPrefix) {
+            alias = "dm:" + channel.dropFirst(dmAliasPrefix.count)
+        } else if channel.hasPrefix("dm:") {
+            alias = dmAliasPrefix + channel.dropFirst("dm:".count)
+        } else {
+            alias = nil
+        }
+        if let list = messages[channel] { messages[channel] = list.map(refresh) }
+        if let alias, let list = messages[alias] { messages[alias] = list.map(refresh) }
         for key in Array(threadCache.keys) {
-            guard var cached = threadCache[key] else { continue }
+            guard var cached = threadCache[key],
+                  cached.parent.channel == channel || cached.parent.channel == alias else { continue }
             cached.parent = refresh(cached.parent); cached.replies = cached.replies.map(refresh)
             threadCache[key] = cached
         }
