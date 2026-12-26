@@ -1,5 +1,4 @@
-import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { expect, test } from 'vitest'
 import { destinations, type Directory } from '../../../apps/mobile/src/lib/chat'
 
 test('destination labels use the first member match and reflect directory name changes', () => {
@@ -19,7 +18,7 @@ test('destination labels use the first member match and reflect directory name c
     reads: {},
   }
   const rooms = [{ slug: 'general', name: 'General' }]
-  assert.deepEqual(destinations(rooms, directory), [
+  expect(destinations(rooms, directory)).toEqual([
     { channel: 'b:general', name: '# General' },
     { channel: 'dm:duplicate', name: 'First' },
     { channel: 'dm:duplicate', name: 'Later' },
@@ -30,7 +29,7 @@ test('destination labels use the first member match and reflect directory name c
   ])
 
   directory.members[1].name = 'Renamed'
-  assert.deepEqual(destinations(rooms, directory).slice(-2), [
+  expect(destinations(rooms, directory).slice(-2)).toEqual([
     { channel: 'dm:group', name: 'Renamed, Me' },
     { channel: 'dm:unknown', name: 'Group' },
   ])
@@ -55,9 +54,9 @@ test('forward group labels avoid rescanning the member directory for each partic
   }
 
   const groups = destinations([], directory).slice(-groupCount)
-  assert.deepEqual(groups, directory.groups.map(({ view }) => ({
+  expect(groups).toEqual(directory.groups.map(({ view }) => ({
     channel: view,
     name: 'Person 4999, Person 0',
   })))
-  assert.ok(refReads <= 2 * memberCount, `Read ${refReads} member references for ${memberCount} members`)
+  expect(refReads).toBeLessThanOrEqual(2 * memberCount)
 })
