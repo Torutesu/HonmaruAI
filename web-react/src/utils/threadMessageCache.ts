@@ -5,7 +5,7 @@ import { reconcileMessage } from './messageState'
 import { refreshQuotes } from './replies'
 
 export type ThreadSnapshot = { parent: ChannelMessage; replies: ChannelMessage[]; more?: boolean; nextCursor?: string | null }
-type ReadPage = (before?: string) => Promise<{ status: number; data: ThreadSnapshot | null }>
+type ReadPage = (before?: string) => Promise<{ status: number; data: ThreadSnapshot | null; onCommit?: () => void }>
 export type ShowLatestReplies = (replies: ChannelMessage[], current: () => boolean) => void
 export type ThreadResult = ThreadSnapshot | 'denied' | 'obsolete' | null
 const FRESH_MS = 60_000
@@ -92,12 +92,12 @@ export class ThreadMessageCache {
         const oldest = !older && baseline?.more !== undefined ? baseline.replies[0] : undefined
         const tail = oldest && baseline?.replies.at(-1)
         let cursor = older ? baseline?.nextCursor || undefined : undefined
-        let snapshot: ThreadSnapshot | undefined
+        let lastPage: ThreadSnapshot | undefined
+        const pages: ChannelMessage[][] = []
+        const onCommit: Array<() => void> = []
         const visited = new Set<string>()
-        let pages = 0
         do {
           let response
-          pages += 1
           try { response = await fetchThread(cursor) } catch {
             if (!current()) break
             return failed()
@@ -111,14 +111,16 @@ export class ThreadMessageCache {
           if (data.more && (typeof data.nextCursor !== 'string' || !data.nextCursor || visited.has(data.nextCursor))) return failed()
           const replies = data.replies || []
           if (replies.some(row => !row || typeof row.id !== 'string' || typeof row.createdAt !== 'string' || row.parentId !== parentId || row.channel !== channel)) return failed()
-          snapshot = { ...data, replies: [...replies, ...(snapshot?.replies || [])] }
+          lastPage = data
+          pages.push(replies)
+          if (response.onCommit) onCommit.push(response.onCommit)
           if (older || !oldest || !data.more || replies.some(row => row.id === oldest.id) || (replies.length && replies[0].createdAt < oldest.createdAt)) break
           // Offer the contiguous new tail to the open pane once we reach its
           // previous last reply. Keep the cache and its paging cursor atomic.
-          if (tail && request.showLatest && !request.changes.get(parentId)?.deleted) {
+          if (tail && request.showLatest && !data.parent.deleted && !request.changes.get(parentId)?.deleted) {
             const boundary = replies.findIndex(row => row.id === tail.id)
             if (boundary !== -1) {
-              const latest = snapshot.replies.slice(boundary + 1).filter(row => !row.deleted && !request.changes.has(row.id))
+              const latest = pages.slice().reverse().flat().slice(boundary + 1).filter(row => !row.deleted && !request.changes.has(row.id))
               if (latest.length) request.showLatest(latest, () => current() && this.pending.get(key) === request)
             }
           }
@@ -126,9 +128,10 @@ export class ThreadMessageCache {
           visited.add(cursor)
         } while (cursor)
         if (!current()) { older = false; continue }
-        if (!snapshot) return failed()
+        if (!lastPage) return failed()
         // A refresh through what was on screen (a reconnect): how many pages it took (#845).
-        if (oldest) perfSample('thread.pages', pages)
+        if (oldest) perfSample('thread.pages', pages.length)
+        let snapshot: ThreadSnapshot | undefined = { ...lastPage, replies: pages.reverse().flat() }
         if (older && baseline) {
           const known = new Set(baseline.replies.map(row => row.id))
           snapshot.replies = [...snapshot.replies.filter(row => !known.has(row.id)), ...baseline.replies]
@@ -141,6 +144,7 @@ export class ThreadMessageCache {
         }
         this.remember(channel, snapshot.parent, snapshot.replies, !older)
         this.entries.get(key)!.snapshot = snapshot
+        for (const commit of onCommit) commit()
         return snapshot
       }
       return 'obsolete'

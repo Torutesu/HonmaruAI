@@ -10,7 +10,7 @@ const row = (n: number, body = `Reply ${n}`) => ({ id: `r${n}`, parentId: 'root'
 const parent = { ...row(0, 'Starter'), id: 'root', parentId: null, replyCount: 4 }
 const page = (replies: ReturnType<typeof row>[], nextCursor: string | null = null) => Response.json({ parent, replies, more: Boolean(nextCursor), nextCursor })
 
-it.each(['complete', 'retry', 'denied', 'clear'] as const)('shows the new reply while reconciling history, then handles %s', async (outcome) => {
+it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete'] as const)('shows the new reply while reconciling history, then handles %s', async (outcome) => {
   vi.useFakeTimers()
   vi.setSystemTime(new Date(row(4).createdAt))
   const saved = new Map<string, string>()
@@ -35,12 +35,16 @@ it.each(['complete', 'retry', 'denied', 'clear'] as const)('shows the new reply 
 
   let finishHistory!: (res: Response) => void
   let latestReads = 0
+  let olderReads = 0
   const markRead = vi.fn()
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     const host = new URL(url)
     if (host.pathname === '/channels/messages') return Response.json({ messages: [parent], more: false })
     if (host.pathname === '/channels/thread') {
-      if (host.searchParams.has('before')) return new Promise<Response>(resolve => { finishHistory = resolve })
+      if (host.searchParams.has('before')) {
+        olderReads++
+        return new Promise<Response>(resolve => { finishHistory = resolve })
+      }
       if (++latestReads === 1) return page([row(1), row(2), row(3), row(4)], 'older')
       if (latestReads === 2) return page([row(3), row(4), row(5)], 'history')
       return page([row(2, 'Missed edit'), row(3), row(4), row(5)])
@@ -82,8 +86,22 @@ it.each(['complete', 'retry', 'denied', 'clear'] as const)('shows the new reply 
     expect(cache.get(channel, 'root')?.replies.at(-1)?.id).toBe('r4')
     expect(cache.fresh(channel, 'root')).toBe(false)
 
+    if (outcome === 'resync') {
+      await act(async () => { window.dispatchEvent(new Event('honmaru:resync')); await vi.advanceTimersByTimeAsync(300) })
+      expect(drawn(5)).toBe(false)
+      expect(latestReads).toBe(2)
+      expect(olderReads).toBe(1)
+    }
+    if (outcome === 'live-delete') {
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: { ...row(5), deleted: true } }))
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: row(6) }))
+      })
+      expect(drawn(5)).toBe(false)
+      expect(drawn(6)).toBe(true)
+    }
     if (outcome === 'clear') cache.clear()
-    await act(async () => finishHistory(outcome === 'denied' ? new Response(null, { status: 403 }) : outcome === 'retry'
+    await act(async () => finishHistory(outcome === 'denied' || outcome === 'resync' ? new Response(null, { status: 403 }) : outcome === 'retry'
       ? new Response(null, { status: 500 }) : page([row(2, 'Missed edit')])))
     if (outcome === 'denied' || outcome === 'clear') {
       expect(drawn(5)).toBe(false)
@@ -97,12 +115,20 @@ it.each(['complete', 'retry', 'denied', 'clear'] as const)('shows the new reply 
         await act(async () => root.findAllByType('button').find(button => button.children.includes('Try again'))!.props.onClick())
       }
       await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
-      expect(drawn(5)).toBe(true)
+      expect(drawn(outcome === 'live-delete' ? 6 : 5)).toBe(true)
+      if (outcome === 'live-delete') expect(drawn(5)).toBe(false)
       expect(drawn(1)).toBe(false)
       expect(JSON.stringify(tree!.toJSON())).toContain('Missed edit')
       expect(threadBox()?.props.value).toBe('Draft survives reconnect')
       expect(markRead).toHaveBeenCalledTimes(1)
-      expect(markRead).toHaveBeenCalledWith(row(5).createdAt)
+      expect(markRead).toHaveBeenCalledWith(row(outcome === 'live-delete' ? 6 : 5).createdAt)
+      expect(latestReads).toBe(outcome === 'retry' || outcome === 'resync' ? 3 : 2)
+      expect(olderReads).toBe(1)
+      if (outcome === 'complete') {
+        await act(async () => root.findByProps({ className: 'slk-thread-link' }).props.onClick())
+        expect(markRead).toHaveBeenCalledTimes(1)
+        expect(latestReads).toBe(2)
+      }
     }
   } finally {
     act(() => tree?.unmount())

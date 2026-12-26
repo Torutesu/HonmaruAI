@@ -237,6 +237,27 @@ it('discards preview callbacks and denials from an invalidated page read', async
   expect(await retry).toEqual(page(1, 52))
   expect(cache.fresh('b:a', 'root')).toBe(true)
 })
+
+it('commits page side effects only after the whole authorized range succeeds', async () => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const firstPage = vi.fn(), lastPage = vi.fn()
+  const latest = { ...ok(page(2, 51, 'older')), onCommit: firstPage }
+  const denied = vi.fn().mockResolvedValueOnce(latest).mockResolvedValueOnce({ status: 403, data: null })
+  expect(await cache.load('b:a', 'root', denied, true)).toBe('denied')
+  expect(firstPage).not.toHaveBeenCalled()
+
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const history = deferred<ReturnType<typeof ok> & { onCommit: () => void }>()
+  const read = vi.fn().mockResolvedValueOnce(latest).mockReturnValueOnce(history.promise)
+  const refresh = cache.load('b:a', 'root', read, true)
+  await Promise.resolve(); await Promise.resolve()
+  expect(firstPage).not.toHaveBeenCalled()
+  history.resolve({ ...ok(page(1, 1)), onCommit: lastPage })
+  expect(await refresh).toEqual(page(1, 51))
+  expect(firstPage).toHaveBeenCalledOnce()
+  expect(lastPage).toHaveBeenCalledOnce()
+})
 it('upgrades an invalidated older-page request to a latest range refresh', async () => {
   const cache = new ThreadMessageCache()
   await cache.load('b:a', 'root', async () => ok(page(51, 100, 'older')))
