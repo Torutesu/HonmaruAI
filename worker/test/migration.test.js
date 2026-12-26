@@ -431,3 +431,20 @@ test('a deploy creates Workflow-scoped Remote MCP tool grants with generation fe
   expect(statements[0]).toMatch(/^CREATE TABLE IF NOT EXISTS hx_workflow_remote_mcp_tool_grants /);
   expect(statements[1]).toMatch(/^CREATE INDEX IF NOT EXISTS hx_workflow_remote_mcp_tool_grants_lookup /);
 });
+
+test('a deploy builds the recent inbox index on legacy messages', async () => {
+  await env.DB.exec("DROP TABLE channel_messages");
+  await env.DB.exec(`CREATE TABLE channel_messages (
+    id TEXT PRIMARY KEY, org_id TEXT NOT NULL, channel TEXT NOT NULL,
+    author_login TEXT, kind TEXT NOT NULL DEFAULT 'message', body TEXT NOT NULL,
+    card_id TEXT, created_at TEXT NOT NULL
+  )`.replace(/\n/g, " "));
+  await env.DB.exec("INSERT INTO channel_messages(id,org_id,channel,body,created_at) VALUES('old','legacy-org','b:general','Keep this message','2026-01-01')");
+  await applyDeploy(env.DB);
+  await applyDeploy(env.DB);
+  const recent = "SELECT id FROM channel_messages WHERE org_id=?1 AND deleted_at IS NULL AND created_at>=?2 ORDER BY created_at DESC,rowid DESC LIMIT 500";
+  const args = ['legacy-org', '2026-01-01'];
+  expect(await env.DB.prepare(recent).bind(...args).first()).toEqual({ id: 'old' });
+  const { results } = await env.DB.prepare('EXPLAIN QUERY PLAN ' + recent).bind(...args).all();
+  expect(results.map(row => row.detail).join(' ')).toContain('idx_channel_messages_live_recent');
+});

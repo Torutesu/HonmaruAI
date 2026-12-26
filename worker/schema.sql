@@ -625,7 +625,8 @@ CREATE TABLE IF NOT EXISTS org_icons (
 /* What people say in a channel: a business's (`b:<slug>`, the whole
    workspace) or a direct one (`dm:<login>|<login>`, sorted; the two of
    them). The AI reads it as context, and a message can become a decision:
-   `card_id` is the card made from it. */
+   `card_id` is the card made from it. The live recent-message index is in
+   migrations.sql, after older databases get deleted_at. */
 CREATE TABLE IF NOT EXISTS channel_messages (
   id            TEXT PRIMARY KEY,
   org_id        TEXT NOT NULL,

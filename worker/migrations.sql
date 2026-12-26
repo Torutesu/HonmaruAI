@@ -44,6 +44,8 @@ ALTER TABLE channel_messages ADD COLUMN pinned_at TEXT;
 ALTER TABLE channel_messages ADD COLUMN pinned_by TEXT;
 CREATE INDEX IF NOT EXISTS idx_channel_messages_parent ON channel_messages(org_id, parent_id);
 CREATE INDEX IF NOT EXISTS idx_channel_thread_page ON channel_messages(org_id, parent_id, created_at) WHERE deleted_at IS NULL;
+/* A backward scan orders both created_at and its implicit rowid newest first. */
+CREATE INDEX IF NOT EXISTS idx_channel_messages_live_recent ON channel_messages(org_id, created_at) WHERE deleted_at IS NULL;
 ALTER TABLE memberships ADD COLUMN status_emoji TEXT;
 ALTER TABLE memberships ADD COLUMN status_text TEXT;
 ALTER TABLE memberships ADD COLUMN status_until TEXT;
