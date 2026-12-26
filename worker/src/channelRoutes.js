@@ -75,7 +75,7 @@ import {
   resolveChannel, listMessages, postMessage, getMessage, linkCard, transcriptUpTo, channelActivity,
   viewOf, asksTheAI, asksForDecision, withoutAI, MAX_MESSAGE_CHARS,
   present, referenceMessages, listThread, threadReadable, threadPageRequest, listPins, editMessage, deleteMessage, toggleReaction, setPinned, setPreviewsHidden,
-  markRead, markUnreadFrom, markActivitySeen, readThreadsSeenInActivity, readsFor, activityFeed, searchMessages, threadsFor, roomThreads, replyInboxDeliveries,
+  markRead, markThreadsRead, markUnreadFrom, markActivitySeen, readThreadsSeenInActivity, readsFor, activityFeed, searchMessages, threadsFor, roomThreads, replyInboxDeliveries,
 } from "./channels.js";
 import { safe } from "./log.js";
 import { emitMessage, emitCard } from "./webhooks.js";
@@ -1747,21 +1747,18 @@ export async function handleChannels(request, env, url, { route, after }) {
       if (who.denied) return who.denied;
       const members = await listMembers(env.DB, body.orgId, who.session.github_id);
       const open = (await threadsFor(env.DB, body.orgId, who.user.login, members)).filter((x) => x.unread);
-      const threads = [];
-      for (const x of open) {
-        const {lastReadAt,readVersion} = await markRead(env.DB, body.orgId, who.user.login, `t:${x.parent.id}`, x.lastReplyAt, true);
-        threads.push({ thread: x.parent.id, lastReadAt, readVersion, view: x.parent.channel });
-      }
+      const threads = await markThreadsRead(env.DB, body.orgId, who.user.login, open.map((x) => ({ thread: x.parent.id, at: x.lastReplyAt })));
       if (threads.length) {
+        const views = open.map(({ parent }) => parent.channel);
         after(async () => {
-          await announceTo(env, body.orgId, [{ to: who.user.login, event: customEvent("reads_changed", { items: [], threads: threads.map(({ thread, lastReadAt, readVersion }) => ({ thread, lastReadAt, readVersion })) }) }]);
-          for (const t of threads) {
+          await announceTo(env, body.orgId, [{ to: who.user.login, event: customEvent("reads_changed", { items: [], threads }) }]);
+          for (const [index, t] of threads.entries()) {
             const row = await getMessage(env.DB, body.orgId, t.thread);
-            if (row) await clearDelivered(env, body.orgId, who.user.login, { key: row.channel, view: t.view, thread: t.thread, lastReadAt: t.lastReadAt }).catch(() => {});
+            if (row) await clearDelivered(env, body.orgId, who.user.login, { key: row.channel, view: views[index], thread: t.thread, lastReadAt: t.lastReadAt }).catch(() => {});
           }
         });
       }
-      return json({ threads: threads.map(({ thread, lastReadAt, readVersion }) => ({ thread, lastReadAt, readVersion })) });
+      return json({ threads });
     }
     const ctx = await inChannel(env, request, body);
     if (ctx.denied) return ctx.denied;

@@ -9,10 +9,10 @@ const ORG = "personal:threads";
 let toru; let mika; let kenji;
 const pending = [];
 const ctx = { waitUntil: (promise) => pending.push(promise) };
-const call = async (path, token, { method = "GET", body } = {}) => {
+const call = async (path, token, { method = "GET", body, db = env.DB } = {}) => {
   const response = await worker.fetch(new Request(`https://example.com${path}`, {
     method, headers: { "content-type": "application/json", "x-session-token": token }, body: body ? JSON.stringify(body) : undefined,
-  }), env, ctx);
+  }), { ...env, DB: db }, ctx);
   while (pending.length) await pending.shift();
   return response;
 };
@@ -435,6 +435,104 @@ test("Mark all as read, in Activity or in Threads, clears both; a thread read cl
   expect((await activity(toru)).find((i) => i.message.id === ask.id).unread).toBe(true);
   await read(toru, { channel: "b:cafe", thread: ask.id });
   expect((await activity(toru)).find((i) => i.message.id === ask.id).unread).toBe(false);
+});
+
+async function seedBulkThreads(count) {
+  const now = Date.now();
+  const rootAt = new Date(now - 120_000).toISOString();
+  const insert = env.DB.prepare(`INSERT INTO channel_messages
+    (org_id, id, channel, author_login, kind, body, created_at, parent_id)
+    VALUES (?1, ?2, 'b:cafe', ?3, 'message', 'bulk read fixture', ?4, ?5)`);
+  const rows = Array.from({ length: count }, (_, i) => {
+    const suffix = String(i).padStart(2, "0");
+    return { thread: `bulk-root-${suffix}`, reply: `bulk-reply-${suffix}`, at: new Date(now - 60_000 + i * 1000).toISOString() };
+  });
+  await env.DB.batch(rows.flatMap(({ thread, reply, at }) => [
+    insert.bind(ORG, thread, "toru", rootAt, null),
+    insert.bind(ORG, reply, "mika", at, thread),
+  ]));
+  return rows;
+}
+
+function trackThreadReadBatches(writeBatch = statements => env.DB.batch(statements)) {
+  const threadReads = new WeakSet();
+  const sizes = [];
+  const db = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes("INSERT INTO channel_reads")) return statement;
+      return { bind(...values) {
+        const bound = statement.bind(...values);
+        if (values[2].startsWith("t:")) threadReads.add(bound);
+        return bound;
+      } };
+    },
+    batch(statements) {
+      const count = statements.filter(statement => threadReads.has(statement)).length;
+      if (!count) return env.DB.batch(statements);
+      sizes.push(count);
+      return writeBatch(statements);
+    },
+  };
+  return { db, sizes };
+}
+
+const bulkRead = (body, db) => call("/channels/read", toru, { method: "POST", body: { orgId: ORG, ...body }, db });
+
+test.each([["activity", 60], ["threads", 30]])("bulk %s returns %i ordered thread receipts from one batch", async (channel, count) => {
+  const rows = await seedBulkThreads(count);
+  const { db, sizes } = trackThreadReadBatches();
+  const ordered = channel === "threads" ? [...rows].reverse() : rows;
+  const response = await bulkRead({ channel }, db);
+  expect(response.status).toBe(200);
+  expect((await response.json()).threads).toEqual(ordered.map(({ thread, at }) => ({ thread, lastReadAt: at, readVersion: 1 })));
+  expect(sizes).toEqual([count]);
+
+  const { thread, reply, at } = rows[0];
+  const empty = await bulkRead({ channel: "threads" }, db);
+  expect((await empty.json()).threads).toEqual([]);
+  const single = await bulkRead({ channel: "activity", items: [`m:${reply}`] }, db);
+  expect((await single.json()).threads).toEqual([{ thread, lastReadAt: at, readVersion: 2 }]);
+  expect(sizes).toEqual([count]);
+});
+
+test("a failed thread receipt rolls back the Threads batch", async () => {
+  const rows = await seedBulkThreads(3);
+  const { sizes, db } = trackThreadReadBatches(statements => env.DB.batch([
+    statements[0],
+    env.DB.prepare("INSERT INTO channel_reads (org_id, login, channel, last_read_at) VALUES (?1, 'toru', 't:failure', NULL)").bind(ORG),
+    ...statements.slice(1),
+  ]));
+  expect((await bulkRead({ channel: "threads" }, db)).status).toBe(500);
+  expect(sizes).toEqual([3]);
+  const { results } = await env.DB.prepare("SELECT channel FROM channel_reads WHERE org_id = ?1 AND login = 'toru'").bind(ORG).all();
+  expect(results).toEqual([]);
+  expect((await threads(toru)).filter(row => row.unread)).toHaveLength(rows.length);
+});
+
+test("retry after a dropped Activity batch response reports the committed versions", async () => {
+  const rows = await seedBulkThreads(2);
+  const [older, future] = rows;
+  const ahead = new Date(Date.now() + 60_000).toISOString();
+  const laterRead = new Date(Date.parse(older.at) + 1000).toISOString();
+  await env.DB.prepare("UPDATE channel_messages SET created_at = ?1 WHERE org_id = ?2 AND id = ?3").bind(ahead, ORG, future.reply).run();
+  await env.DB.prepare("INSERT INTO channel_reads (org_id, login, channel, last_read_at) VALUES (?1, 'toru', ?2, ?3)")
+    .bind(ORG, `t:${older.thread}`, laterRead).run();
+  const { sizes, db } = trackThreadReadBatches(async statements => {
+    await env.DB.batch(statements);
+    throw new Error("Lost thread receipt batch response");
+  });
+  const body = { channel: "activity", items: rows.map(row => `m:${row.reply}`).reverse() };
+  expect((await bulkRead(body, db)).status).toBe(500);
+  expect(sizes).toEqual([2]);
+  const retry = await bulkRead(body);
+  expect(retry.status).toBe(200);
+  const { threads: receipts } = await retry.json();
+  expect(receipts).toEqual([
+    { thread: older.thread, lastReadAt: laterRead, readVersion: 2 },
+    { thread: future.thread, lastReadAt: expect.any(String), readVersion: 2 },
+  ]);
+  expect(Date.parse(receipts[1].lastReadAt)).toBeLessThanOrEqual(Date.now());
 });
 
 // Named in somebody else's thread is being in it, in Activity as in Threads:
