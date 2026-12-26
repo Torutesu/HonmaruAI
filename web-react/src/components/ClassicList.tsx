@@ -31,7 +31,7 @@ import { resolveDraftSuggestion } from '../utils/draftSuggestion'
 import { AppView } from '../screens/Harness'
 import { harnessApi, type AppConversation } from '../utils/harness'
 import { HarnessRoomResources } from './HarnessRoomResources'
-import { closedThreadView, type ThreadSnapshot } from '../utils/threadMessageCache'
+import { closedThreadView, type ShowLatestReplies, type ThreadSnapshot } from '../utils/threadMessageCache'
 import { channelMessageCache, mergeLatestMessages } from '../utils/channelMessageCache'
 import { reconcileMessage } from '../utils/messageState'
 import { ReadGuard } from '../utils/readGuard'
@@ -283,6 +283,14 @@ const AHEAD_GAP_MS = 400
 /// to what you wrote.
 /// A thread you are in: its first message, the last replies, how many.
 interface ThreadItem { parent: ChannelMessage; replies: ChannelMessage[]; replyCount: number; lastReplyAt: string; unread: boolean }
+type ThreadPane = ThreadSnapshot & {
+  channel: string
+  loading?: boolean
+  failed?: boolean
+  loadingOlder?: boolean
+  olderFailed?: boolean
+  previewReplies?: ChannelMessage[]
+}
 /// Your sidebar's own arrangement.
 interface SidebarLayout { starred: string[]; sections: Array<{ id: string; name: string; views: string[]; collapsed?: boolean }>; order?: string[] }
 /// A group of the sidebar as it is drawn: its conversations, and what goes
@@ -1785,7 +1793,9 @@ export const ClassicList: React.FC<Props> = ({
   // The same inside a thread: the reply in it the next one answers, quoted.
   const [threadReplying, setThreadReplying] = useState<{ parentId: string; quote: ReplyQuote } | null>(null)
   // Files going up with the next message: the conversation's, and a thread's.
-  const [thread, setThreadPane] = useState<(ThreadSnapshot & { channel: string; loading?: boolean; failed?: boolean; loadingOlder?: boolean; olderFailed?: boolean }) | null>(null)
+  const [storedThread, setThreadPane] = useState<ThreadPane | null>(null)
+  const threadOwner = useRef(messageCache)
+  const thread = threadOwner.current === messageCache ? storedThread : null
   const draftPrefix = `draft:${api.orgId}:user:${encodeURIComponent(userId)}:`
   const draftKey = (v: string) => draftPrefix + v
   const uploads = useUploads(api, setProblem, draftKey(current?.view || ''))
@@ -1921,7 +1931,7 @@ export const ClassicList: React.FC<Props> = ({
     if (data?.parent) readReferences([data.parent, ...(data.replies || [])])
     return { status: response.status, data }
   }, [api.httpBase, api.orgId, authHeaders, messageCache])
-  const loadThread = useCallback((channel: string, parentId: string, force = false) => messageCache.threads.load(channel, parentId, before => readThreadPage(channel, parentId, before), force), [messageCache, readThreadPage])
+  const loadThread = useCallback((channel: string, parentId: string, force = false, showLatest?: ShowLatestReplies) => messageCache.threads.load(channel, parentId, before => readThreadPage(channel, parentId, before), force, showLatest), [messageCache, readThreadPage])
   const prefetchThread = useCallback((channel: string, parentId: string | null | undefined) => {
     if (channel && parentId && !isTemp({ id: parentId })) void loadThread(channel, parentId)
   }, [loadThread])
@@ -2833,15 +2843,14 @@ export const ClassicList: React.FC<Props> = ({
     return () => window.removeEventListener('honmaru:channel-message', changed)
   }, [thread?.parent.id, threadReference?.id])
   const threadAsk = useRef(0)
-  const threadOwner = useRef(messageCache)
-  const setThread = useCallback((next: React.SetStateAction<typeof thread>) => {
+  const setThread = useCallback((next: React.SetStateAction<ThreadPane | null>) => {
     if (next === null) threadAsk.current += 1
     setThreadPane(next)
   }, [])
   // The thread as it stands — replies sent, edited, arrived live — kept for
-  // the next time it is opened.
+  // the next time it is opened. The reconnect preview belongs only to this pane.
   useEffect(() => {
-    if (thread && threadOwner.current === messageCache) messageCache.threads.remember(thread.channel, thread.parent, thread.replies)
+    if (thread && !thread.previewReplies && threadOwner.current === messageCache) messageCache.threads.remember(thread.channel, thread.parent, thread.replies)
   }, [thread, messageCache])
   useEffect(() => { if (threadOwner.current !== messageCache) setThread(null) }, [messageCache, setThread])
 
@@ -3470,18 +3479,42 @@ export const ClassicList: React.FC<Props> = ({
     }
   })
   const togglePin = (channel: string, m: ChannelMessage) => void act('POST', '/channels/pins', channel, { messageId: m.id, pinned: !m.pinned })
-  const refreshThread = async (channel: string, parentId: string, ask: number, before: ChannelMessage[], force = false) => {
-    const result = await loadThread(channel, parentId, force)
-    if (ask !== threadAsk.current || cacheScope.current !== messageCache || result === 'obsolete') return false
+  const refreshThread = async (channel: string, parentId: string, ask: number, before: ChannelMessage[], force = false, reconnect = false) => {
+    const active = () => ask === threadAsk.current && cacheScope.current === messageCache && threadOwner.current === messageCache
+    const result = await loadThread(channel, parentId, force, reconnect ? (latest, current) => {
+      if (!active()) return
+      setThread(prev => {
+        if (!active() || !current() || !prev || prev.channel !== channel || prev.parent.id !== parentId) return prev
+        const drawn = new Set(prev.replies.map(row => row.id))
+        const sending = prev.replies.filter(isTemp)
+        const added = latest.filter(row => !drawn.has(row.id) && !echoOf(sending, row))
+        if (!added.length) return prev
+        return {
+          ...prev,
+          previewReplies: [...(prev.previewReplies || []), ...added],
+          replies: [...prev.replies, ...added].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+        }
+      })
+    } : undefined)
+    if (!active()) return false
     if (result === 'denied') { setThread(null); setProblem(t('That did not work. Try again.')); return false }
+    if (result === 'obsolete') { setThread(null); return false }
     if (!result) {
-      setThread(prev => prev && prev.channel === channel && prev.parent.id === parentId ? { ...prev, loading: false, failed: true } : prev)
+      setThread(prev => {
+        if (!active() || !prev || prev.channel !== channel || prev.parent.id !== parentId) return prev
+        if (!prev.previewReplies) return { ...prev, loading: false, failed: true }
+        const preview = new Set(prev.previewReplies.map(row => row.id))
+        const confirmed = new Set(messageCache.threads.get(channel, parentId)?.replies.map(row => row.id))
+        const replies = prev.replies.filter(row => !preview.has(row.id) || confirmed.has(row.id))
+        return { ...prev, loading: false, failed: true, previewReplies: undefined, replies }
+      })
       return false
     }
-    const snapshot = messageCache.threads.get(channel, parentId) || result
+    const snapshot = messageCache.threads.get(channel, parentId)
+    if (!snapshot) { setThread(null); return false }
     const back = heldFor(channel, parentId, snapshot.replies)
-    setThread(prev => prev && prev.channel === channel && prev.parent.id === parentId
-      ? { channel, more: snapshot.more, nextCursor: snapshot.nextCursor, parent: reconcileMessage(prev.parent, snapshot.parent), replies: withHeld(mergeLatestMessages(prev.replies, snapshot.replies, before, false, true), back) }
+    setThread(prev => active() && prev && prev.channel === channel && prev.parent.id === parentId
+      ? { channel, more: snapshot.more, nextCursor: snapshot.nextCursor, parent: reconcileMessage(prev.parent, snapshot.parent), replies: withHeld(mergeLatestMessages(prev.replies, snapshot.replies, [...before, ...(prev.previewReplies || [])], false, true), back) }
       : prev)
     return true
   }
@@ -3537,10 +3570,10 @@ export const ClassicList: React.FC<Props> = ({
       history.replaceState(history.state,'',hash)
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     }
-    await refreshThread(channel, m.id, ask, before, force)
+    if (!await refreshThread(channel, m.id, ask, before, force)) return
     if (ask !== threadAsk.current || cacheScope.current !== messageCache) return
     requestAnimationFrame(() => threadComposer.current?.focus())
-    markThreadRead(channel, m.id)
+    markVerifiedThreadRead(channel, m.id)
   }
   /// A thread shown in Activity: loaded whole, read, and the message you
   /// picked picked out in it.
@@ -3563,7 +3596,8 @@ export const ClassicList: React.FC<Props> = ({
     threadInActivity.current = true
     setThread({ channel, more: cached?.more, nextCursor: cached?.nextCursor, parent: head, replies: withHeld(keepTemps(kept, same ? thread.replies : undefined), heldFor(channel, parentId, kept)), loading: !messageCache.threads.fresh(channel, parentId) })
     if (!await refreshThread(channel, parentId, ask, before)) return
-    markThreadRead(channel, parentId)
+    if (ask !== threadAsk.current || cacheScope.current !== messageCache) return
+    markVerifiedThreadRead(channel, parentId)
     requestAnimationFrame(() => {
       if (ask !== threadAsk.current || cacheScope.current !== messageCache) return
       const id = focusId === parentId ? `thread-${focusId}` : focusId
@@ -3578,7 +3612,7 @@ export const ClassicList: React.FC<Props> = ({
     // Read up to the newest reply on screen, not the server's now: one that
     // lands while this is on its way stays new.
     const seenUpTo = upTo || threadItems?.find((x) => x.parent.id === parentId)?.lastReplyAt || new Date().toISOString()
-    threadReadTo.current = { parentId, at: seenUpTo }
+    threadReadTo.current = { scope: messageCache, channel, parentId, at: seenUpTo }
     // Its notifications on this computer come down with it.
     closeThreadNotifications(parentId, thread?.parent.id === parentId ? thread.replies.map((r) => r.id) : [])
     setThreadItems((prev) => prev && prev.map((x) => (x.parent.id === parentId ? { ...x, unread: false } : x)))
@@ -3592,24 +3626,35 @@ export const ClassicList: React.FC<Props> = ({
     if(response.ok){const state=await response.json();if(latest()&&readPositions.accept(`t:${parentId}`,state.lastReadAt,state.readVersion))readGuard.readThread(parentId,state.lastReadAt)}
     }).catch(() => {})
   }
+  const markVerifiedThreadRead = (channel: string, parentId: string) => {
+    const snapshot = messageCache.threads.get(channel, parentId)
+    if (!snapshot) return
+    const latest = snapshot.replies.reduce((max, row) => row.createdAt > max ? row.createdAt : max, snapshot.parent.createdAt)
+    markThreadRead(channel, parentId, latest)
+  }
   /// How far the open thread was last read, so a reply arriving while it
   /// is in front of you is read once, not on every redraw.
-  const threadReadTo = useRef<{ parentId: string; at: string } | null>(null)
+  const threadReadTo = useRef<{ scope: typeof messageCache; channel: string; parentId: string; at: string } | null>(null)
   // A thread open in front of you is read as things arrive in it, and again
   // the moment you come back to it — as a conversation is. Opening it was
   // the only read before: a reply that came while you watched stayed new,
   // its notification stayed up, and the phone was told a minute later.
+  const verifiedReplies = thread?.loading || thread?.failed ? undefined : thread?.replies
+  const newestVerifiedReply = useMemo(() => verifiedReplies?.reduce((max, r) => (!r.mine && r.createdAt > max ? r.createdAt : max), '') || '', [verifiedReplies])
   useEffect(() => {
-    if (!thread || !looking) return
+    if (!thread || !looking || !newestVerifiedReply) return
     const parentId = thread.parent.id
-    const newest = thread.replies.reduce((max, r) => (!r.mine && r.createdAt > max ? r.createdAt : max), '')
-    if (!newest) return
-    const done = threadReadTo.current
-    if (done && done.parentId === parentId && done.at >= newest) return
-    const timer = setTimeout(() => markThreadRead(thread.channel, parentId, newest), 600)
+    const channel = thread.channel
+    const ask = threadAsk.current
+    const timer = setTimeout(() => {
+      if (ask !== threadAsk.current || cacheScope.current !== messageCache || !messageCache.threads.get(channel, parentId)) return
+      const done = threadReadTo.current
+      if (done?.scope === messageCache && done.channel === channel && done.parentId === parentId && done.at >= newestVerifiedReply) return
+      markThreadRead(channel, parentId, newestVerifiedReply)
+    }, 600)
     return () => clearTimeout(timer)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [thread?.parent.id, thread?.replies.length, looking])
+  }, [thread?.parent.id, thread?.channel, newestVerifiedReply, looking, messageCache])
   // Read on another device (or another tab): the same here, at once —
   // the conversation, the thread, the Activity items — and this browser's
   // notifications for it come down.
@@ -3675,7 +3720,7 @@ export const ClassicList: React.FC<Props> = ({
     if (thread && threadOwner.current === messageCache) {
       const ask = ++threadAsk.current
       setThread(prev => prev ? { ...prev, loading: true, failed: false } : prev)
-      void refreshThread(thread.channel, thread.parent.id, ask, thread.replies, true)
+      void refreshThread(thread.channel, thread.parent.id, ask, thread.replies, true, true)
     }
     if (activityItems) void loadActivity()
     if (threadItems) void loadThreads()
@@ -5256,7 +5301,7 @@ export const ClassicList: React.FC<Props> = ({
   /// is drawn — or, while the replies are still being read, the count the
   /// conversation already showed, with "Loading…" (#216). An empty thread
   /// says so only once it is known to be empty.
-  const threadCount = (thread: ThreadSnapshot & { channel: string; loading?: boolean; failed?: boolean; loadingOlder?: boolean; olderFailed?: boolean }) => {
+  const threadCount = (thread: ThreadPane) => {
     const drawn = thread.replies.length
     const known = Math.max(drawn, thread.parent.replyCount || 0)
     const words = known === 1 ? t('1 reply') : t('{n} replies', { n: known })
@@ -5270,11 +5315,12 @@ export const ClassicList: React.FC<Props> = ({
     }
     return <span>{words}</span>
   }
-  const threadBody = (thread: ThreadSnapshot & { channel: string; loading?: boolean; failed?: boolean; loadingOlder?: boolean; olderFailed?: boolean }) => (
+  const threadBody = (thread: ThreadPane) => (
     <>
           {harness&&workspaceFileForThread(thread.parent.id)&&<button type="button" className="slk-link-button hx-thread-file-open" onClick={()=>{setDetailId(null);setProfile(null);setSide({kind:'files',fileId:workspaceFileForThread(thread.parent.id)!})}}><Icon name="file" size={16}/>{t('Open source file')}</button>}
           <FollowingLog className="slk-thread-log" tabIndex={0} role="region" aria-label={t('Messages')}
             openKey={thread.parent.id} said={thread.replies} onHandOn={() => threadComposer.current?.focus({ preventScroll: true })}
+            followOwn={!thread.previewReplies?.some(row => row === thread.replies.at(-1))}
             onKeyDown={logKeys(thread.channel, [thread.parent, ...thread.replies], threadComposer, true)} onMouseDown={unpick} onFocus={pickLog}>
             {[thread.parent, ...thread.replies].map((m, i) => (
               <React.Fragment key={keyOf(m)}>

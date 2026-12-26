@@ -28,3 +28,23 @@ test('a log that grows to fit everything drops "Jump to present" without a scrol
   expect(tree.root.findAllByType(JumpToPresent)).toHaveLength(0)
   act(() => tree.unmount())
 })
+
+test('an own reply fetched after reconnect leaves a reader in history', () => {
+  const el = { scrollHeight: 1000, clientHeight: 300, scrollTop: 0, addEventListener() {}, removeEventListener() {} }
+  const first = { id: 'r1', createdAt: '2026-12-17T10:00:01.000Z', mine: false }
+  const fetched = { id: 'r2', createdAt: '2026-12-17T10:00:02.000Z', mine: true }
+  const local = { id: 'r3', createdAt: '2026-12-17T10:00:03.000Z', mine: true }
+  const log = (said: Said[], followOwn = true) => <FollowingLog openKey="root" said={said} followOwn={followOwn}>{null}</FollowingLog>
+  let tree!: ReactTestRenderer
+  act(() => { tree = create(log([first]), { createNodeMock: () => el }) })
+
+  el.scrollTop = 50
+  act(() => tree.root.findByType('div').props.onScroll({ currentTarget: el }))
+  act(() => tree.update(log([first, fetched], false)))
+  expect(el.scrollTop).toBe(50)
+  act(() => tree.update(log([first, fetched])))
+  expect(el.scrollTop).toBe(50)
+  act(() => tree.update(log([first, fetched, local])))
+  expect(el.scrollTop).toBe(el.scrollHeight)
+  act(() => tree.unmount())
+})
