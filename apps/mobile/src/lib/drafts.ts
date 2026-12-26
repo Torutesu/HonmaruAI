@@ -83,9 +83,13 @@ async function write(key: string, text: string): Promise<void> {
         .catch(() => SecureStore.deleteItemAsync(key))
     }
   } else {
-    await SecureStore.deleteItemAsync(key)
-    const kept = await index()
-    if (kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key)))
+    // A sent draft should stay hidden if its item deletion stalls or fails.
+    try {
+      const kept = await index()
+      if (kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key)))
+    } finally {
+      await SecureStore.deleteItemAsync(key)
+    }
   }
 }
 

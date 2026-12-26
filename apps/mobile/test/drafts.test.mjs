@@ -73,6 +73,47 @@ test('keeps clear after send ahead of a later edit that fails to persist', async
   assert.equal(await fresh().loadDraft('org', 'room'), 'retry')
 })
 
+test('a sent draft stays hidden on restart while deletion is suspended or rejected', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'sent')
+  await draft.saveDraft('another-org', 'room', 'other workspace')
+  const [key] = JSON.parse(disk.get(indexKey))
+  const deleting = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  intercept(async (operation, id) => {
+    if (operation === 'delete' && id === key) {
+      deleting.resolve()
+      await resume.promise
+      throw new Error('delete unavailable')
+    }
+  })
+
+  const clear = draft.saveDraft('org', 'room', '')
+  await deleting.promise
+  const duringClear = await fresh().loadDraft('org', 'room')
+  resume.resolve()
+  await clear
+
+  assert.equal(duringClear, '')
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+  assert.equal(await fresh().loadDraft('another-org', 'room'), 'other workspace')
+  await draft.saveDraft('org', 'room', 'next draft')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'next draft')
+})
+
+test('clear after send still deletes the item when its index update fails', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'sent')
+  const [key] = JSON.parse(disk.get(indexKey))
+  intercept((operation, id) => {
+    if (operation === 'set' && id === indexKey) throw new Error('index unavailable')
+  })
+
+  await draft.saveDraft('org', 'room', '')
+  assert.equal(disk.has(key), false)
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+})
+
 test('sign-out orders old saves, cleanup and new saves even for a reused room key', async () => {
   const { draft, fresh, disk } = setup()
   await draft.saveDraft('org', 'room', 'old')
