@@ -38,10 +38,29 @@ export async function getOrgIcon(db, orgId) {
 
 /// The icons of several workspaces at once, for a list.
 export async function iconsFor(db, orgIds) {
-  const out = {};
-  for (const id of orgIds) {
-    const icon = await getOrgIcon(db, id);
-    if (icon) out[id] = icon.mediaId;
+  const out = Object.create(null);
+  const ids = [...new Set(orgIds)];
+  // D1 limits each statement to 100 bound parameters.
+  const batchSize = 100;
+  for (let start = 0; start < ids.length; start += batchSize) {
+    const batch = ids.slice(start, start + batchSize);
+    const placeholders = batch.map(() => "?").join(", ");
+    let rows;
+    try {
+      ({ results: rows } = await db.prepare(
+        `SELECT org_id, media_id FROM org_icons WHERE org_id IN (${placeholders})`
+      ).bind(...batch).all());
+    } catch {
+      // Retry this batch individually so a failed read can only hide its own icon.
+      for (const id of batch) {
+        const icon = await getOrgIcon(db, id);
+        if (icon) out[id] = icon.mediaId;
+      }
+      continue;
+    }
+    for (const row of rows) {
+      if (row.media_id) out[row.org_id] = row.media_id;
+    }
   }
   return out;
 }
