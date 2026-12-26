@@ -26,7 +26,7 @@ async function messages(channels) {
   ).bind(`message-${index}`, orgId, channel)));
 }
 
-async function progress({ afterScan, failRoomRead = false } = {}) {
+async function progress({ afterScan, beforeRoomRead } = {}) {
   let scanned = false;
   let rechecking = false;
   let roomReads = 0;
@@ -39,10 +39,14 @@ async function progress({ afterScan, failRoomRead = false } = {}) {
         const statement = env.DB.prepare(sql);
         if (scanned && sql.startsWith("SELECT github_id, login, name, avatar_url, locale, email")) rechecking = true;
         if (!rechecking || !/\b(?:businesses|hx_room_access)\b/.test(sql)) return statement;
-        roomReads++;
-        if (!failRoomRead) return statement;
-        const reject = async () => { throw new Error('Room authority read failed'); };
-        return { bind: () => ({ all: reject, first: reject }) };
+        const attempt = ++roomReads;
+        if (!beforeRoomRead) return statement;
+        return { bind: (...args) => ({
+          async all() {
+            await beforeRoomRead(attempt);
+            return statement.bind(...args).all();
+          },
+        }) };
       },
     },
     MEDIA: {
@@ -137,17 +141,63 @@ test.each([
   ['session', "DELETE FROM sessions WHERE github_id = '801'"],
 ])('final search emits the access-changed error after losing %s', async (_, sql) => {
   await messages(['b:legacy']);
-  const { events } = await progress({ afterScan: () => env.DB.prepare(sql).bind(...(sql.includes('?1') ? [orgId] : [])).run() });
+  const { events, roomReads } = await progress({ afterScan: () => env.DB.prepare(sql).bind(...(sql.includes('?1') ? [orgId] : [])).run() });
   expect(events[1].data.stats.messages).toBe(1);
   expect(events[2]).toEqual({ name: 'error', data: { message: 'Search access changed. Run the search again.' } });
+  expect(roomReads).toBe(0);
 });
 
 test('final search fails closed if the Room authority read throws', async () => {
   await room('private', 1);
   await join('b:private');
   await messages(['b:private', 'b:legacy']);
-  const { events } = await progress({ failRoomRead: true });
+  const { events, roomReads } = await progress({ beforeRoomRead() { throw new Error('Room authority read failed'); } });
+  expect(roomReads).toBe(1);
   expect(events[1].data.stats.messages).toBe(2);
   expect(events[2]).toEqual({ name: 'error', data: { message: 'Could not finish the workspace search. Try again.' } });
   expect(events).toHaveLength(3);
+});
+
+test.each([
+  ['one dropped read', attempt => attempt === 1],
+  ['persistent dropped reads', () => true],
+])('final search withholds all hits after %s at the D1 binding', async (_, dropped) => {
+  await room('private', 1);
+  await join('b:private');
+  await messages(['b:private', 'b:legacy', 'dm:alice|bob']);
+  const { events, roomReads } = await progress({ beforeRoomRead(attempt) {
+    if (dropped(attempt)) throw new Error('D1_ERROR', { cause: new Error('Network connection lost') });
+  } });
+
+  expect(events.map(event => event.name)).toEqual(['progress', 'progress', 'error']);
+  expect(roomReads).toBe(1);
+});
+
+test.each([
+  ['the login', "DELETE FROM users WHERE github_id = '801'"],
+  ['workspace membership', "DELETE FROM memberships WHERE org_id = ?1 AND user_github_id = '801'"],
+  ['the session', "DELETE FROM sessions WHERE github_id = '801'"],
+  ['the session by expiry', "UPDATE sessions SET expires_at = '2026-12-01T00:00:00.000Z' WHERE github_id = '801'"],
+  ['the workspace session', "UPDATE session_workspaces SET ended_at = '2026-12-01' WHERE org_id = ?1"],
+])('final search denies when %s is lost between the caller check and the Room read', async (_, sql) => {
+  await messages(['b:legacy', 'dm:alice|bob']);
+  const { events, roomReads } = await progress({ beforeRoomRead: () =>
+    env.DB.prepare(sql).bind(...(sql.includes('?1') ? [orgId] : [])).run(),
+  });
+
+  expect(events[1].data.stats.messages).toBe(2);
+  expect(events[2]).toEqual({ name: 'error', data: { message: 'Search access changed. Run the search again.' } });
+  expect(roomReads).toBe(1);
+});
+
+test('a live viewer still receives the safe hits when every candidate Room is deleted', async () => {
+  await messages(['b:legacy', 'dm:alice|bob']);
+  const { events, roomReads } = await progress({ beforeRoomRead: () => env.DB.prepare(
+    "INSERT INTO hx_room_access (org_id, channel, version, deleted_at) VALUES (?1, 'b:legacy', 1, '2026-12-01')",
+  ).bind(orgId).run() });
+
+  expect(events[2].name).toBe('complete');
+  expect(events[2].data.messages.map(message => message.channel)).toEqual([`dm:${await memberRef(orgId, '802')}`]);
+  expect(events[2].data.files.map(file => file.id)).toEqual(['progress-doc']);
+  expect(roomReads).toBe(1);
 });
