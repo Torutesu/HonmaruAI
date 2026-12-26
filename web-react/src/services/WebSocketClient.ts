@@ -91,7 +91,7 @@ export class WebSocketClient {
   onConnectionChange?: (isConnected: boolean) => void
   /// Room history needs a read after the relay accepts a reconnect. A relay
   /// that never sends a snapshot still gets one bounded fallback read.
-  onReconnectResync?: () => void
+  onReconnectResync?: (joinWaitMs?: number) => void
   /// The relay has accepted this socket and sent everything it knows. Until
   /// this fires the feed has nothing to show — not "nothing", nothing yet.
   onSynced?: () => void
@@ -128,6 +128,7 @@ export class WebSocketClient {
         wsUrl.searchParams.set('orgId', orgId)
         const ws = new WebSocket(wsUrl.toString())
         this.ws = ws
+        let reconnectOpenedAt: number | undefined
 
         ws.onopen = () => {
           if (this.ws !== ws) return
@@ -144,9 +145,11 @@ export class WebSocketClient {
             }
             ws.send(JSON.stringify(joinPayload))
             if (reconnecting) {
+              reconnectOpenedAt = performance.now()
               this.joinResyncTimer = setTimeout(() => {
+                if (this.ws !== ws) return
                 this.joinResyncTimer = null
-                if (this.ws === ws && ws.readyState === WebSocket.OPEN) this.onReconnectResync?.()
+                if (ws.readyState === WebSocket.OPEN) this.onReconnectResync?.()
               }, RECONNECT_RESYNC_WAIT_MS)
             }
             this.onConnectionChange?.(true)
@@ -165,11 +168,11 @@ export class WebSocketClient {
             const json = JSON.parse(event.data)
             const wasJoined = this.joined
             this.handleEvent(json)
-            if (reconnecting && !wasJoined && this.joined && this.ws === ws) {
+            if (reconnectOpenedAt !== undefined && !wasJoined && this.joined && this.ws === ws) {
               // If the fallback ran first, its snapshot could still miss words
               // sent before the relay accepted us. Read again after the join.
               this.clearJoinResyncTimer()
-              this.onReconnectResync?.()
+              this.onReconnectResync?.(performance.now() - reconnectOpenedAt)
             }
           } catch (error) {
             console.error('Failed to parse message:', error)

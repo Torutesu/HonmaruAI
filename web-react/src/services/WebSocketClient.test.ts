@@ -78,7 +78,7 @@ describe('reconnect resync', () => {
   }
 
   it('asks for room history once after the relay accepts a slow reconnect', async () => {
-    vi.useFakeTimers()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] })
     const { client, socket } = await connectedClient(undefined, { snapshot: false })
     const resync = vi.fn()
     client.onReconnectResync = resync
@@ -93,6 +93,7 @@ describe('reconnect resync', () => {
     expect(resync).not.toHaveBeenCalled()
     next.emit(snapshot)
     expect(resync).toHaveBeenCalledTimes(1)
+    expect(resync).toHaveBeenCalledWith(750)
     next.emit(snapshot)
     await vi.advanceTimersByTimeAsync(2000)
     expect(resync).toHaveBeenCalledTimes(1)
@@ -100,7 +101,7 @@ describe('reconnect resync', () => {
   })
 
   it('falls back once without a snapshot, then fills any remaining gap after a late join', async () => {
-    vi.useFakeTimers()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] })
     const { client, socket } = await connectedClient()
     const resync = vi.fn()
     client.onReconnectResync = resync
@@ -109,11 +110,13 @@ describe('reconnect resync', () => {
 
     await vi.advanceTimersByTimeAsync(2000)
     expect(resync).toHaveBeenCalledTimes(1)
+    expect(resync).toHaveBeenNthCalledWith(1)
     await vi.advanceTimersByTimeAsync(4000)
     expect(resync).toHaveBeenCalledTimes(1)
     next.emit(snapshot)
     next.emit(snapshot)
     expect(resync).toHaveBeenCalledTimes(2)
+    expect(resync).toHaveBeenNthCalledWith(2, 6000)
     client.disconnect()
   })
 

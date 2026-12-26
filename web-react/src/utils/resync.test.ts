@@ -1,5 +1,59 @@
-import { describe, it, expect } from 'vitest'
-import { wakeWatch } from './resync'
+import { afterEach, describe, it, expect, vi } from 'vitest'
+import { listenForRoomResync, wakeWatch } from './resync'
+
+describe('Room history refresh', () => {
+  const accepted = (joinWaitMs: number) => new CustomEvent('honmaru:resync', { detail: { joinWaitMs } })
+
+  afterEach(() => vi.useRealTimers())
+
+  it('counts the join towards the debounce and combines a pending wake refresh', () => {
+    vi.useFakeTimers()
+    const target = new EventTarget()
+    const read = vi.fn()
+    const stop = listenForRoomResync(target, read)
+    target.dispatchEvent(new Event('honmaru:resync'))
+    vi.advanceTimersByTime(120)
+    target.dispatchEvent(accepted(120))
+    vi.advanceTimersByTime(179)
+    expect(read).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(300)
+    expect(read).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it('reads immediately after a slow join and replaces any queued fallback', () => {
+    vi.useFakeTimers()
+    const target = new EventTarget()
+    const read = vi.fn()
+    const stop = listenForRoomResync(target, read)
+    target.dispatchEvent(new Event('honmaru:resync'))
+    vi.advanceTimersByTime(100)
+    target.dispatchEvent(accepted(2100))
+    vi.advanceTimersByTime(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(300)
+    expect(read).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it('keeps ordinary refreshes debounced and cancels pending work on cleanup', () => {
+    vi.useFakeTimers()
+    const target = new EventTarget()
+    const read = vi.fn()
+    const stop = listenForRoomResync(target, read)
+    target.dispatchEvent(new Event('honmaru:members-changed'))
+    vi.advanceTimersByTime(299)
+    expect(read).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    target.dispatchEvent(accepted(120))
+    stop()
+    vi.advanceTimersByTime(300)
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe('back after a while away', () => {
   it('is a tab visible again after more than a minute hidden', () => {

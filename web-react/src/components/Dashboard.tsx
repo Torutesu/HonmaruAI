@@ -512,8 +512,8 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       }
     }
     wsClient.onToolCallResult = (toolCallId) => { if (!ignore) addDebugLog(`Tool result: ${toolCallId}`) }
-    wsClient.onReconnectResync = () => {
-      if (!ignore) window.dispatchEvent(new Event('honmaru:resync'))
+    wsClient.onReconnectResync = (joinWaitMs) => {
+      if (!ignore) window.dispatchEvent(new CustomEvent('honmaru:resync', { detail: { joinWaitMs } }))
     }
     wsClient.onConnectionChange = (connected) => {
       if (ignore) return
