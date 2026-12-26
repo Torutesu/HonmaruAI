@@ -15,11 +15,26 @@ async function alreadyIngestedIds(db, connectorId, messages, githubId) {
 
   // Like isIngested, this checks the account's marker across workspaces.
   // Pulling into a different workspace must not re-ingest the same item.
-  const lookup = db.prepare(
-    "SELECT 1 AS ok FROM ingested_items WHERE connector = ?1 AND external_id = ?2 AND user_github_id = ?3"
-  );
-  const results = await db.batch(ids.map((id) => lookup.bind(connectorId, id, String(githubId))));
-  return new Set(ids.filter((_, i) => results[i].results.length > 0));
+  let results;
+  try {
+    const lookup = db.prepare(
+      "SELECT 1 AS ok FROM ingested_items WHERE connector = ?1 AND external_id = ?2 AND user_github_id = ?3"
+    );
+    results = await db.batch(ids.map((id) => lookup.bind(connectorId, id, String(githubId))));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(results) || results.length !== ids.length) return null;
+
+  const seen = new Set();
+  for (const [index, id] of ids.entries()) {
+    const result = results[index];
+    if (result?.success !== true || !Array.isArray(result.results)) return null;
+    if (result.results.length === 0) continue;
+    if (result.results.length !== 1 || result.results[0]?.ok !== 1) return null;
+    seen.add(id);
+  }
+  return seen;
 }
 
 // The loop is deliberately ignorant of which connector it is running: fetch,
@@ -69,7 +84,11 @@ export async function syncConnector(connector, { env, session, orgId, userId, re
     const chunk = messages.slice(start, start + SEEN_BATCH_SIZE);
     const seen = await alreadyIngestedIds(env.DB, connector.id, chunk, session.github_id);
     for (const message of chunk) {
-      if (!message.id || seen.has(message.id)) continue;
+      if (!message.id) continue;
+      // Retry a failed batch in source order so an unreadable item stops the
+      // sync at that item, after valid earlier items have been processed.
+      const ingested = seen ? seen.has(message.id) : await isIngested(env.DB, connector.id, message.id, session.github_id);
+      if (ingested) continue;
       // Manual sync and cron can find the same new item. Only the run that
       // claims it judges it. Check again after claiming in case the other run
       // finished since the batch read.
@@ -79,7 +98,7 @@ export async function syncConnector(connector, { env, session, orgId, userId, re
         if (!(await isIngested(env.DB, connector.id, message.id, session.github_id))) {
           created += await ingestOne(connector, message, { env, session, orgId, userId, readerLanguage, provider });
         }
-        seen.add(message.id);
+        seen?.add(message.id);
       } finally {
         await releaseItem(env.DB, connector.id, message.id, session.github_id, orgId);
       }

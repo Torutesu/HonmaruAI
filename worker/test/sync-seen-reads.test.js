@@ -94,18 +94,86 @@ test("mixed mail keeps account scope and source order, including a marker writte
   ]);
 });
 
-test("a dropped seen batch leaves new mail untouched", async () => {
+test("a seen lookup outage leaves new mail untouched", async () => {
   mail([{ id: "new" }]);
   const writes = [];
+  let singleReads = 0;
   const DB = {
     prepare(sql) {
       if (sql.startsWith("INSERT INTO ingested_items")) writes.push(sql);
+      if (sql.startsWith("SELECT 1 AS ok FROM ingested_items")) {
+        return {
+          bind() {
+            return {
+              async first() {
+                singleReads++;
+                throw new Error("D1 unavailable");
+              },
+            };
+          },
+        };
+      }
       return env.DB.prepare(sql);
     },
     async batch() { throw new Error("D1 unavailable"); },
   };
 
   await expect(sync(DB)).rejects.toThrow("D1 unavailable");
+  expect(singleReads).toBe(1);
   expect(writes).toEqual([]);
   expect(await env.DB.prepare("SELECT 1 FROM ingested_items LIMIT 1").first()).toBeNull();
+});
+
+test("a rejected D1 batch preserves progress up to the first unreadable item", async () => {
+  const messages = [{ id: "first" }, { id: "unreadable" }, { id: "last" }];
+  mail(messages);
+  const DB = {
+    prepare(sql) {
+      const stmt = env.DB.prepare(sql);
+      if (!sql.startsWith("SELECT 1 AS ok FROM ingested_items")) return stmt;
+      return {
+        bind(...args) {
+          if (args[1] !== "unreadable") return stmt.bind(...args);
+          return env.DB.prepare("SELECT missing_column FROM ingested_items");
+        },
+      };
+    },
+    batch: env.DB.batch.bind(env.DB),
+  };
+  const storedIds = async () => {
+    const { results } = await env.DB.prepare("SELECT external_id FROM ingested_items ORDER BY rowid").all();
+    return results.map(({ external_id }) => external_id);
+  };
+
+  await expect(sync(DB)).rejects.toThrow("no such column: missing_column");
+  expect(await storedIds()).toEqual(["first"]);
+
+  mail(messages);
+  expect(await sync(env.DB)).toMatchObject({ scanned: 3, created: 0 });
+  expect(await storedIds()).toEqual(["first", "unreadable", "last"]);
+});
+
+test("an incomplete, unsuccessful, or malformed batch falls back to individual reads", async () => {
+  const messages = [{ id: "seen-a" }, { id: "seen-b" }];
+  await Promise.all(messages.map(({ id }) => seed(id)));
+  const seen = { success: true, results: [{ ok: 1 }] };
+  for (const batchResult of [
+    [seen],
+    [seen, { ...seen, success: false }],
+    [seen, { ...seen, results: [{}] }],
+  ]) {
+    mail(messages);
+    const prepared = [];
+    const DB = {
+      prepare(sql) {
+        prepared.push(sql);
+        return env.DB.prepare(sql);
+      },
+      async batch() { return batchResult; },
+    };
+
+    expect(await sync(DB)).toMatchObject({ scanned: 2, created: 0 });
+    expect(prepared).toHaveLength(3);
+    expect(prepared.every((sql) => sql.startsWith("SELECT 1 AS ok FROM ingested_items"))).toBe(true);
+  }
 });
