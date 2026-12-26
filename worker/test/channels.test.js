@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { fetchMock } from "./helpers/fetch-mock.js";
-import { beforeEach, afterEach, expect, test } from "vitest";
+import { beforeEach, afterEach, expect, test, vi } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
 import { asksTheAI, withoutAI, recentBusinessTalk } from "../src/channels.js";
@@ -110,6 +110,59 @@ test("workspace unread badges count only visible unread conversations across aut
   const mentionsOnly = await post("/channels/workspace-unread", toru, { orgIds: [ORG] });
   expect(await mentionsOnly.json()).toEqual({ counts: { [ORG]: 0 } });
   expect((await post("/channels/workspace-unread", toru, { orgIds: [ORG, ORG] })).status).toBe(400);
+});
+
+test("workspace unread badges skip the roster for unrelated mentions and keep exact matches", async () => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const room = "b:cafe";
+  const dm = "dm:toru|u:mika@example.com";
+  const batch = { orgIds: [ORG, "personal:else"] };
+  await env.DB.batch([
+    env.DB.prepare("UPDATE users SET name='Toru Shared' WHERE login='toru'"),
+    env.DB.prepare("UPDATE users SET name='Kenji Shared' WHERE login='kenji'"),
+    env.DB.prepare("UPDATE users SET name='Roster Sentinel Shared' WHERE login='u:mika@example.com'"),
+    env.DB.prepare("UPDATE memberships SET created_at=CASE WHEN user_github_id='9703' THEN ?1 ELSE ?2 END WHERE org_id=?3")
+      .bind(at, "2026-01-02T00:00:00.000Z", ORG),
+    env.DB.prepare("INSERT INTO user_group_members (org_id,handle,login) VALUES (?1,'shared','kenji'),(?1,'oncall','toru')").bind(ORG),
+    env.DB.prepare("INSERT INTO channel_prefs (org_id,login,channel,level) VALUES (?1,'toru',?2,'mentions'),(?1,'toru',?3,'mentions')").bind(ORG, room, dm),
+    env.DB.prepare(`INSERT INTO channel_messages (org_id,id,channel,author_login,kind,body,created_at)
+      VALUES (?1,'badge-room',?2,'kenji','message','@out-of-workspace',?4),
+             (?1,'badge-dm',?3,'u:mika@example.com','message','Hello',?4)`).bind(ORG, room, dm, at),
+  ]);
+  const badge = async (count) => {
+    const response = await post("/channels/workspace-unread", toru, batch);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ counts: { [ORG]: count } });
+  };
+  const normalize = String.prototype.normalize;
+  let rosterVisits = 0;
+  const spy = vi.spyOn(String.prototype, "normalize").mockImplementation(function (...args) {
+    if (String(this) === "Roster Sentinel Shared") rosterVisits++;
+    return normalize.apply(this, args);
+  });
+  try {
+    await badge(1);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(rosterVisits).toBe(0);
+
+  for (const [body, count] of [
+    ["@Shared", 1], // An earlier member also answers to Shared.
+    ["@here @channel @all @everyone @room", 1],
+    ["@Shared and ＠ＯＮＣＡＬＬ", 2],
+    ["@ToruShared", 2],
+  ]) {
+    await env.DB.prepare("UPDATE channel_messages SET body=?1 WHERE org_id=?2 AND id='badge-room'").bind(body, ORG).run();
+    await badge(count);
+  }
+  await env.DB.prepare("UPDATE channel_prefs SET level='mute' WHERE org_id=?1 AND login='toru' AND channel=?2").bind(ORG, dm).run();
+  await badge(1);
+  await env.DB.prepare("UPDATE channel_messages SET body='@toru' WHERE org_id=?1 AND id='badge-dm'").bind(ORG).run();
+  await badge(2);
+  await env.DB.prepare("UPDATE memberships SET created_at='2026-01-03T00:00:00.000Z' WHERE org_id=?1 AND user_github_id='9703'").bind(ORG).run();
+  await env.DB.prepare("UPDATE channel_messages SET body='@Shared' WHERE org_id=?1 AND id='badge-room'").bind(ORG).run();
+  await badge(2);
 });
 
 test("a direct conversation is the two people's, named by the other's handle", async () => {
