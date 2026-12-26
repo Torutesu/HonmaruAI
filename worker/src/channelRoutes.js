@@ -155,10 +155,13 @@ export async function caller(env, request, orgId, { withMembership = false, alon
 }
 
 /// The caller, the channel they named, and how they see it — or why not.
-export async function inChannel(env, request, { orgId, channel }) {
-  const who = await caller(env, request, orgId, { alongside: (session) => listMembers(env.DB, orgId, session.github_id) });
+export async function inChannel(env, request, { orgId, channel }, { roomReceipt = false } = {}) {
+  // Room receipts need the Room's access checks and key. Neither uses the workspace roster.
+  const needsRoster = !roomReceipt || typeof channel !== "string" || !channel.startsWith("b:");
+  const alongside = needsRoster ? (session) => listMembers(env.DB, orgId, session.github_id) : null;
+  const who = await caller(env, request, orgId, { alongside });
   if (who.denied) return who;
-  const members = who.alongside;
+  const members = who.alongside ?? [];
   const resolved = await resolveChannel(env.DB, orgId, who.user, channel, members);
   if (!resolved) return { denied: json({ message: "No such channel." }, 404) };
   return { who, members, resolved, view: viewOf(resolved.key, who.user.login, members) };
@@ -1763,7 +1766,7 @@ export async function handleChannels(request, env, url, { route, after }) {
       }
       return json({ threads: threads.map(({ thread, lastReadAt, readVersion }) => ({ thread, lastReadAt, readVersion })) });
     }
-    const ctx = await inChannel(env, request, body);
+    const ctx = await inChannel(env, request, body, { roomReceipt: true });
     if (ctx.denied) return ctx.denied;
     const login = ctx.who.user.login;
     // One thread in it: Threads stops calling it unread.
@@ -1790,7 +1793,7 @@ export async function handleChannels(request, env, url, { route, after }) {
     if (limited) return limited;
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== "object") return json({ message: "Invalid JSON body." }, 400);
-    const ctx = await inChannel(env, request, body);
+    const ctx = await inChannel(env, request, body, { roomReceipt: true });
     if (ctx.denied) return ctx.denied;
     const row = await getMessage(env.DB, body.orgId, String(body.messageId || ""));
     if (!row || row.deleted_at || row.channel !== ctx.resolved.key) return json({ message: "No such message." }, 404);
