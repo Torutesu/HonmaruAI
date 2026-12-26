@@ -2951,7 +2951,7 @@ CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_pending_due
   ON hx_workflow_row_event_outbox(next_attempt,lease_until,created_at) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_org_pending
   ON hx_workflow_row_event_outbox(org_id) WHERE status='pending';
-CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_done_expiry
+CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_completed_at
   ON hx_workflow_row_event_outbox(completed_at) WHERE status='done';
 CREATE TRIGGER IF NOT EXISTS hx_workflow_row_event_outbox_capacity
 BEFORE INSERT ON hx_workflow_row_event_outbox

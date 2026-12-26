@@ -43,6 +43,33 @@ function addedColumn(statement) {
   return match ? `${match[1].toLowerCase()}.${match[2].toLowerCase()}` : null;
 }
 
+const OUTBOX_INDEX_PREFIX = 'idx_hx_workflow_row_event_outbox_';
+const OUTBOX_REPLACEMENTS = ['pending_due', 'completed_at'].map(suffix => OUTBOX_INDEX_PREFIX + suffix);
+const OUTBOX_RETIREMENTS = new Set(['due', 'done_expiry'].map(suffix => `DROP INDEX IF EXISTS ${OUTBOX_INDEX_PREFIX}${suffix};`));
+
+function migrationStatements(sql) {
+  return sql.split(/\r?\n/).filter(line =>
+    /^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|UPDATE )/.test(line) || OUTBOX_RETIREMENTS.has(line));
+}
+
+function normalizeIndexSql(sql) {
+  return sql.trim().replace(/^CREATE INDEX IF NOT EXISTS /, 'CREATE INDEX ').replace(/\s+/g, ' ').replace(/;$/, '');
+}
+
+async function outboxIndexesMatch(statements, inspect) {
+  const expected = OUTBOX_REPLACEMENTS.map(name => statements.find(sql => sql.startsWith(`CREATE INDEX IF NOT EXISTS ${name} `)));
+  if (!inspect || expected.some(sql => !sql)) return false;
+  try {
+    const names = OUTBOX_REPLACEMENTS.map(name => `'${name}'`).join(', ');
+    const result = await inspect(`SELECT sql FROM sqlite_schema WHERE type='index' AND name IN (${names});`);
+    if (result?.status !== 0) return false;
+    const [catalog] = JSON.parse(result.stdout);
+    if (catalog?.success !== true || !Array.isArray(catalog.results)) return false;
+    const definitions = new Set(catalog.results.map(row => normalizeIndexSql(row.sql)));
+    return expected.every(sql => definitions.has(normalizeIndexSql(sql)));
+  } catch { return false; }
+}
+
 // A lost response may follow a successful ALTER; its next duplicate-column
 // response is the existing already-applied signal. Other failures stay fatal.
 async function migrateColumns({ statements, execute, executeBatch, inspect, wait = ms => new Promise(r => setTimeout(r, ms)), log = console.log }) {
@@ -91,21 +118,27 @@ async function migrateColumns({ statements, execute, executeBatch, inspect, wait
   }
 
   let batch = [];
+  let outboxIndexesVerified = false;
   for (const statement of statements) {
     const column = addedColumn(statement);
-    const dropsIndex = statement.startsWith('DROP INDEX IF EXISTS ');
+    const retiresOutboxIndex = OUTBOX_RETIREMENTS.has(statement);
     if (column && columns?.has(column)) {
       log(`Already present: ${column}`);
       continue;
     }
-    // ALTERs stay single for duplicate handling. Index retirement waits until
-    // all preceding replacements have succeeded, including after batch fallback.
-    if (column || dropsIndex) {
+    // ALTERs stay single for duplicate handling. CREATE INDEX IF NOT EXISTS
+    // can succeed with a different definition, so verify before retiring an index.
+    if (column || retiresOutboxIndex) {
       await flushBatch(batch);
       batch = [];
-      if (dropsIndex && failed) {
-        log('Skipping index retirement after a migration failure.');
-        continue;
+      if (retiresOutboxIndex) {
+        if (failed) continue;
+        if (!outboxIndexesVerified) outboxIndexesVerified = await outboxIndexesMatch(statements, inspect);
+        if (!outboxIndexesVerified) {
+          log('Outbox index definitions could not be verified. Keeping legacy indexes.');
+          failed = true;
+          continue;
+        }
       }
       if (!await executeIndividually(statement)) failed = true;
     } else {
@@ -115,7 +148,7 @@ async function migrateColumns({ statements, execute, executeBatch, inspect, wait
   await flushBatch(batch);
   return failed ? 1 : 0;
 }
-module.exports = { migrateColumns, existingColumns, columnInspection, createBatchExecutor };
+module.exports = { migrateColumns, existingColumns, columnInspection, createBatchExecutor, migrationStatements };
 if (require.main === module) {
   const { spawnSync } = require('node:child_process');
   const { readFileSync } = require('node:fs');
@@ -123,7 +156,7 @@ if (require.main === module) {
   if (!database || !(flags.length === 0 || flags.length === 2 && flags[0] === '--env' && flags[1] === 'staging')) {
     console.error('Usage: node migrate-columns.cjs <database> [--env staging]'); process.exitCode = 1;
   } else {
-    const statements = readFileSync('migrations.sql', 'utf8').split(/\r?\n/).filter(line => /^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|DROP INDEX IF EXISTS |UPDATE )/.test(line));
+    const statements = migrationStatements(readFileSync('migrations.sql', 'utf8'));
     const run = statement => spawnSync('npx', ['-y', 'wrangler@4', 'd1', 'execute', database, ...flags, '--remote', '--command', statement, '--yes'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 });
     migrateColumns({ statements, inspect: statement => spawnSync('npx', ['-y', 'wrangler@4', 'd1', 'execute', database, ...flags, '--remote', '--command', statement, '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 }), execute: run, executeBatch: createBatchExecutor({ database, flags, spawnSync }) })
       .then(code => { process.exitCode = code; }).catch(error => { console.error(error.message); process.exitCode = 1; });

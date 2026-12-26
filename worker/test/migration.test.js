@@ -12,11 +12,11 @@ import migrationsSql from "../migrations.sql?raw";
 // tolerating "duplicate column name" per statement. Asserting against schema
 // alone is what let an index land in a file that could not create it.
 
-// Exactly what .github/workflows/deploy-worker.yml greps for. Reproduced here
+// Exactly what .github/scripts/migrate-columns.cjs selects. Reproduced here
 // rather than approximated, because a test that extracts statements its own way
 // can pass while the deploy silently skips one — which is the shape of the bug
 // this file exists to prevent.
-const DEPLOY_STATEMENT = /^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|DROP INDEX IF EXISTS |UPDATE )/;
+const DEPLOY_STATEMENT = /^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|UPDATE )|^DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_(?:due|done_expiry);$/;
 
 function deployStatements(sql) {
   return sql.split("\n").filter((line) => DEPLOY_STATEMENT.test(line)).map((l) => l.trim());
@@ -121,24 +121,35 @@ test("a deploy creates row-trigger idempotency receipts", async () => {
   expect(index).toBeTruthy();
 });
 
-test("outbox index migrations replace the legacy index and can be replayed", async () => {
+test("outbox index migrations replace both legacy indexes and resume after interruption", async () => {
   await env.DB.exec(schemaSql.replace(/\n/g, " "));
-  await env.DB.exec("DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_done_expiry; DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_pending_due;");
+  await env.DB.exec("DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_completed_at; DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_done_expiry; DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_pending_due;");
   await env.DB.exec("CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_due ON hx_workflow_row_event_outbox(status,next_attempt,lease_until,created_at)");
+  await env.DB.exec("CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_done_expiry ON hx_workflow_row_event_outbox(status,completed_at) WHERE status='done'");
   await env.DB.prepare(`INSERT INTO hx_workflow_row_event_outbox(id,org_id,table_id,event_hash,payload,status,created_at,completed_at)
     VALUES ('old-done','legacy-outbox','table-1','test-hash','{}','done',100,100),
            ('old-pending','legacy-outbox','table-1','test-hash','{}','pending',100,NULL)`).run();
   const statements = deployStatements(migrationsSql)
-    .filter(sql => /idx_hx_workflow_row_event_outbox_(done_expiry|pending_due|due)\b/.test(sql));
+    .filter(sql => /idx_hx_workflow_row_event_outbox_(completed_at|done_expiry|pending_due|due)\b/.test(sql));
   expect(statements.map(sql => sql.split(" ").slice(0, 2).join(" ")))
-    .toEqual(["CREATE INDEX", "CREATE INDEX", "DROP INDEX"]);
+    .toEqual(["CREATE INDEX", "CREATE INDEX", "DROP INDEX", "DROP INDEX"]);
+  for (const sql of statements.slice(0, 2)) await env.DB.exec(sql);
+  const catalog = await env.DB.prepare(`SELECT sql FROM sqlite_schema WHERE type='index' AND name IN
+    ('idx_hx_workflow_row_event_outbox_pending_due', 'idx_hx_workflow_row_event_outbox_completed_at')`).all();
+  expect(catalog.results.map(row => row.sql)).toEqual(expect.arrayContaining(
+    statements.slice(0, 2).map(sql => sql.replace("IF NOT EXISTS ", "").slice(0, -1)),
+  ));
+  await env.DB.exec(statements[2]);
   for (const sql of [...statements, ...statements]) await env.DB.exec(sql);
   const { results } = await env.DB.prepare("PRAGMA index_list(hx_workflow_row_event_outbox)").all();
   expect(results.map(({ name, partial }) => [name, partial])).toEqual(expect.arrayContaining([
-    ["idx_hx_workflow_row_event_outbox_done_expiry", 1],
+    ["idx_hx_workflow_row_event_outbox_completed_at", 1],
     ["idx_hx_workflow_row_event_outbox_pending_due", 1],
   ]));
   expect(results.map(row => row.name)).not.toContain("idx_hx_workflow_row_event_outbox_due");
+  expect(results.map(row => row.name)).not.toContain("idx_hx_workflow_row_event_outbox_done_expiry");
+  const expiry = await env.DB.prepare("PRAGMA index_info(idx_hx_workflow_row_event_outbox_completed_at)").all();
+  expect(expiry.results.map(row => row.name)).toEqual(["completed_at"]);
   const outbox = await env.DB.prepare("SELECT id FROM hx_workflow_row_event_outbox WHERE org_id=?1 ORDER BY id").bind("legacy-outbox").all();
   expect(outbox.results).toEqual([{ id: "old-done" }, { id: "old-pending" }]);
 });
@@ -312,7 +323,7 @@ test("the email index is a real constraint, not just a name", async () => {
 });
 
 test("every statement in migrations.sql is one the deploy will actually run", () => {
-  // The workflow reads the file with a line-anchored grep, so an indented or
+  // The runner selects statements by line, so an indented or
   // line-wrapped statement is not skipped loudly — it is skipped silently, and
   // everything depending on it is simply absent. Compare every non-comment
   // line with the exact selected input. A trigger body (or atomic backfill on
