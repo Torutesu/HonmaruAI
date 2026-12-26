@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { migrateColumns } = require('./migrate-columns.cjs');
+const { migrateColumns, migrationStatements } = require('./migrate-columns.cjs');
 const internal = { status: 1, stderr: 'internal error; reference = e_test [code: 7500]' };
 async function run(results, statements = ['ALTER TABLE x ADD COLUMN y TEXT;']) {
   const calls = [], waits = [];
@@ -104,6 +104,76 @@ test('failed D1 import falls back to idempotent statements before continuing wit
   assert.equal(code, 0);
   assert.deepEqual(batches, [statements.slice(0, 2).join('\n')]);
   assert.deepEqual(singles, statements);
+});
+
+const outboxPending = "CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_pending_due ON hx_workflow_row_event_outbox(next_attempt,lease_until,created_at) WHERE status='pending';";
+const outboxCompleted = "CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_completed_at ON hx_workflow_row_event_outbox(completed_at) WHERE status='done';";
+const legacyOutboxDue = "CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_due ON hx_workflow_row_event_outbox(status,next_attempt,lease_until,created_at);";
+const legacyOutboxExpiry = "CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_done_expiry ON hx_workflow_row_event_outbox(status,completed_at) WHERE status='done';";
+const outboxDrops = ['due', 'done_expiry'].map(suffix => `DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_${suffix};`);
+const outboxSnapshot = (...definitions) => ({ status: 0, stdout: JSON.stringify([{
+  success: true,
+  results: definitions.map(definition => {
+    const sql = definition.replace('IF NOT EXISTS ', '').slice(0, -1);
+    return { name: sql.split(' ')[2], sql };
+  }),
+}]) });
+
+test('the migration file selects only the two legacy outbox index drops', () => {
+  const statements = [outboxPending, outboxCompleted, ...outboxDrops, 'DROP INDEX IF EXISTS unrelated_idx;'];
+  assert.deepEqual(migrationStatements(statements.join('\n')), statements.slice(0, -1));
+});
+
+test('outbox index retirement waits for replacement indexes even after a batch falls back', async () => {
+  for (const status of [0, 1]) {
+    const batches = [], singles = [];
+    const code = await migrateColumns({
+      statements: [outboxPending, outboxCompleted, ...outboxDrops],
+      inspect: () => outboxSnapshot(outboxPending, outboxCompleted, legacyOutboxDue, legacyOutboxExpiry),
+      executeBatch: sql => { batches.push(sql); return { status: 1 }; },
+      execute: sql => { singles.push(sql); return { status: sql === outboxCompleted ? status : 0 }; },
+      log: () => {},
+    });
+    assert.equal(code, status);
+    assert.deepEqual(batches, [[outboxPending, outboxCompleted].join('\n')]);
+    assert.deepEqual(singles, status === 0 ? [outboxPending, outboxCompleted, ...outboxDrops] : [outboxPending, outboxCompleted]);
+  }
+});
+
+test('outbox index retirement skips drops for indexes absent from the verified catalog', async () => {
+  for (const [legacy, expected] of [[[], []], [[legacyOutboxDue], [outboxDrops[0]]]]) {
+    const calls = [];
+    let catalogReads = 0;
+    const code = await migrateColumns({
+      statements: [outboxPending, outboxCompleted, ...outboxDrops],
+      inspect: () => { catalogReads++; return outboxSnapshot(outboxPending, outboxCompleted, ...legacy); },
+      execute: sql => { calls.push(sql); return { status: 0 }; },
+      log: () => {},
+    });
+    assert.equal(code, 0);
+    assert.equal(catalogReads, 1);
+    assert.deepEqual(calls, [outboxPending, outboxCompleted, ...expected]);
+  }
+});
+
+test('outbox index retirement preserves legacy indexes when replacement definitions cannot be verified', async () => {
+  for (const inspect of [
+    undefined,
+    () => { throw Error('inspection unavailable'); },
+    () => outboxSnapshot(outboxPending),
+    () => outboxSnapshot(outboxPending, outboxCompleted.replace('(completed_at)', '(status,completed_at)')),
+    () => outboxSnapshot(outboxPending, outboxCompleted.replace("status='done'", "status='DONE'")),
+  ]) {
+    const calls = [];
+    const code = await migrateColumns({
+      statements: [outboxPending, outboxCompleted, ...outboxDrops],
+      inspect,
+      execute: sql => { calls.push(sql); return { status: 0 }; },
+      log: () => {},
+    });
+    assert.equal(code, 1);
+    assert.deepEqual(calls, [outboxPending, outboxCompleted]);
+  }
 });
 
 test('batch executor uses one temporary SQL file and removes it afterward', () => {

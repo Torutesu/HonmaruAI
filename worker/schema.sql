@@ -2947,10 +2947,12 @@ CREATE TABLE IF NOT EXISTS hx_workflow_row_event_outbox (
   completed_at INTEGER,
   last_error TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_due
-  ON hx_workflow_row_event_outbox(status,next_attempt,lease_until,created_at);
+CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_pending_due
+  ON hx_workflow_row_event_outbox(next_attempt,lease_until,created_at) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_org_pending
   ON hx_workflow_row_event_outbox(org_id) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_completed_at
+  ON hx_workflow_row_event_outbox(completed_at) WHERE status='done';
 CREATE TRIGGER IF NOT EXISTS hx_workflow_row_event_outbox_capacity
 BEFORE INSERT ON hx_workflow_row_event_outbox
 WHEN NEW.status='pending' AND (SELECT COUNT(*) FROM hx_workflow_row_event_outbox WHERE org_id=NEW.org_id AND status='pending')>=100
