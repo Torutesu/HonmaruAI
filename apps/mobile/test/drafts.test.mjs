@@ -253,6 +253,33 @@ test('sign-out revokes the index when storage rejects reading it or silently dro
   }
 })
 
+test('clearing blanks the old item when both the index change and item deletion fail', async () => {
+  for (const action of ['send', 'sign-out']) {
+    for (const failure of ['reject', 'drop']) {
+      const { draft, disk, fresh, intercept } = setup()
+      await draft.saveDraft('org', 'room', 'previous')
+      await draft.saveDraft('org', 'elsewhere', 'another room')
+      const [key] = JSON.parse(disk.get(indexKey))
+      intercept((operation, id) => {
+        if (operation === 'delete' || (operation === 'set' && id === indexKey)) {
+          if (failure === 'drop') return 'drop'
+          throw new Error('index change and deletion unavailable')
+        }
+      })
+
+      if (action === 'send') await draft.saveDraft('org', 'room', '')
+      else await draft.clearDrafts()
+      assert.equal(disk.get(key), '', `${action} with ${failure}`)
+      assert.equal(await fresh().loadDraft('org', 'room'), '')
+      assert.equal(await fresh().loadDraft('org', 'elsewhere'), action === 'send' ? 'another room' : '')
+
+      intercept(undefined)
+      await draft.saveDraft('org', 'room', 'next')
+      assert.equal(await fresh().loadDraft('org', 'room'), 'next')
+    }
+  }
+})
+
 test('storage errors keep the index available for a later sign-out cleanup', async () => {
   const { draft, disk, fresh, intercept } = setup()
   await draft.saveDraft('org', 'room', 'old')

@@ -84,12 +84,16 @@ async function write(key: string, text: string): Promise<void> {
     }
   } else {
     // A sent draft should stay hidden if its item deletion stalls or fails.
-    try {
-      const kept = await index()
-      if (kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key)))
-    } finally {
-      await SecureStore.deleteItemAsync(key)
+    const kept = await index().catch(() => null)
+    if (kept && !kept.includes(key)) {
+      await deleteDraft(key, true)
+      return
     }
+    if (kept) {
+      await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key))).catch(() => {})
+    }
+    // Verify the index alongside deletion because either write may be dropped.
+    await deleteDraft(key, index().then((keys) => !keys.includes(key)).catch(() => false))
   }
 }
 
@@ -103,11 +107,20 @@ export function clearDrafts(): Promise<void> {
     // Revoke access before deleting items. A restart during cleanup must
     // leave any remaining values outside the index used by fresh readers.
     const revoked = await revokeIndex().catch(() => false)
-    for (const key of keys) await SecureStore.deleteItemAsync(key).catch(() => {})
+    for (const key of keys) await deleteDraft(key, revoked).catch(() => {})
     return revoked
   }).catch(() => false)
   line = cleanup.then(() => {})
   return line
+}
+
+async function deleteDraft(key: string, revoked: boolean | Promise<boolean>): Promise<void> {
+  const [hidden] = await Promise.all([revoked, SecureStore.deleteItemAsync(key).catch(() => {})])
+  if (hidden) return
+
+  // If both routes failed, overwrite any surviving text under the item key.
+  const remaining = await SecureStore.getItemAsync(key).catch(() => undefined)
+  if (remaining !== null && remaining !== '') await SecureStore.setItemAsync(key, '')
 }
 
 async function revokeIndex(): Promise<boolean> {
