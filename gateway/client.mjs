@@ -292,7 +292,7 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
                 });
               }
             : undefined,
-          onProgress: progress => call(`jobs/${job.id}/progress`,{lease:job.lease,progress},{signal:cancel.signal}),
+          onProgress: (progress, { signal } = {}) => call(`jobs/${job.id}/progress`,{lease:job.lease,progress},{signal:signal ? AbortSignal.any([cancel.signal,signal]) : cancel.signal}),
           mcpCall: job.payload?.workspaceTools === true
             ? async (method,params) => (await call(`jobs/${job.id}/mcp`,{lease:job.lease,method,params},{signal:cancel.signal})).result
             : undefined,

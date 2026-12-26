@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { runAcp, configuredAcpAgentIds, validateAcpAgents } from '../acp.mjs';
+import { processOne } from '../client.mjs';
 
 let directory;
 afterEach(async () => {
@@ -60,6 +62,115 @@ test('ACP v1 keeps host capabilities disabled, reuses agent-owned auth, and pres
   assert.deepEqual(progress,[{kind:'tool',title:'Run checks',status:'in_progress'},{kind:'thinking',title:'Thinking'},{kind:'reply',title:'Preparing a reply'}]);
   assert.ok(!JSON.stringify(progress).includes('private reasoning'));
   assert.ok(!JSON.stringify(progress).includes('do not forward'));
+});
+
+async function progressAgent(updates, { outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [] } = {}) {
+  directory ||= await mkdtemp(join(tmpdir(), 'honmaru-acp-progress-'));
+  const agentFile = join(directory, 'agent.cjs');
+  await writeFile(agentFile, `
+    const input = require('node:readline').createInterface({ input: process.stdin });
+    const send = (...messages) => process.stdout.write(messages.map(message =>
+      JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n').join(''));
+    const notification = update => ({ method: 'session/update', params: { sessionId: 'fixture', update } });
+    input.on('line', line => {
+      const { id, method } = JSON.parse(line);
+      if (method === 'initialize') send({ id, result: { protocolVersion: 1 } });
+      if (method === 'session/new') send({ id, result: { sessionId: 'fixture' } });
+      if (method === 'session/prompt') send(
+        ...${JSON.stringify(updates)}.map(notification),
+        { id, ...${JSON.stringify(outcome)} },
+        ...${JSON.stringify(lateUpdates)}.map(notification),
+      );
+    });
+  `);
+  return { fixture: { command: process.execPath, args: [agentFile], cwd: directory } };
+}
+
+test('ACP coalesces a slow mixed progress burst and sends the newest summaries before returning the reply', async () => {
+  const thought = { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private thought' } };
+  const updates = [thought];
+  for (let i = 0; i < 8; i++) {
+    updates.push(
+      { sessionUpdate: 'plan', entries: [{ description: 'Check ' + i, status: 'in_progress', details: 'private plan details' }] },
+      { sessionUpdate: 'tool_call', toolCallId: 'call-' + i, title: 'Read ' + i, rawInput: { path: 'private input' } },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'call-' + i, title: 'Read ' + i, status: 'completed', rawOutput: 'private output' },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: String(i) } },
+      thought,
+    );
+  }
+  updates.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' done' } });
+  const delivered = [];
+  let attempts = 0;
+  let activeUploads = 0;
+  let maxActiveUploads = 0;
+  const acpAgents = await progressAgent(updates, {
+    lateUpdates: [
+      { sessionUpdate: 'tool_call', title: 'Late tool' },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' late text' } },
+    ],
+  });
+  const result = await runAcp({ agentKey: 'fixture', prompt: 'Run checks' }, {
+    acpAgents,
+    timeoutMs: 5000,
+    onProgress: async progress => {
+      const attempt = ++attempts;
+      maxActiveUploads = Math.max(maxActiveUploads, ++activeUploads);
+      await sleep(30);
+      activeUploads--;
+      if (attempt === 1) throw new Error('Synthetic dropped upload');
+      delivered.push(progress);
+    },
+  });
+  assert.equal(JSON.parse(result.stdout).text, '01234567 done late text');
+  assert.equal(attempts, 4);
+  assert.equal(maxActiveUploads, 1);
+  assert.deepEqual(delivered, [
+    { kind: 'plan', title: 'Working through a plan', steps: [{ title: 'Check 7', status: 'in_progress' }] },
+    { kind: 'tool', title: 'Read 7', status: 'completed' },
+    { kind: 'reply', title: 'Preparing a reply' },
+  ]);
+  assert.equal(result.status, 'succeeded');
+});
+
+test('ACP aborts stalled progress uploads on a failed or provider-cancelled prompt', async () => {
+  const updates = [
+    { sessionUpdate: 'agent_thought_chunk' },
+    { sessionUpdate: 'tool_call', title: 'Read files' },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial' } },
+  ];
+  for (const outcome of [{ error: { code: -32000, message: 'Synthetic failure' } }, { result: { stopReason: 'cancelled' } }]) {
+    const acpAgents = await progressAgent(updates, { outcome });
+    const events = [];
+    let result;
+    await processOne(async (path, payload, { signal } = {}) => {
+      if (path === 'claim') return { job: {
+        id: 'fixture', lease: 'synthetic', timeoutMs: 5000,
+        payload: { acp: true, agentKey: 'fixture', prompt: 'Run checks' },
+      } };
+      if (path === 'jobs/fixture/progress') {
+        events.push(payload.progress.kind);
+        try {
+          await sleep(1000, undefined, { signal });
+          events.push('upload completed');
+        } catch (error) {
+          events.push('upload aborted');
+          throw error;
+        }
+      }
+      if (path === 'jobs/fixture/finish') {
+        events.push('finish');
+        result = payload;
+      }
+      return {};
+    }, { acpAgents });
+    assert.deepEqual(events, ['thinking', 'upload aborted', 'finish']);
+    assert.equal(result.status, 'failed');
+    if (outcome.result) {
+      assert.equal(JSON.parse(result.stdout).text, 'Partial');
+    } else {
+      assert.equal(result.stdout, '');
+    }
+  }
 });
 
 test('ACP only reports signed-out when session creation returns auth_required', async () => {
@@ -232,31 +343,49 @@ test('ACP cancellation lets the agent settle its turn before terminating the pro
     import readline from 'node:readline';
     const input = readline.createInterface({input:process.stdin});
     const write = message => process.stdout.write(JSON.stringify(message) + String.fromCharCode(10));
+    const progress = sessionUpdate => write({jsonrpc:'2.0',method:'session/update',params:{sessionId:'cancel-session',update:{sessionUpdate}}});
     let promptId;
     input.on('line', line => {
       const message = JSON.parse(line);
       if (message.method === 'initialize') write({jsonrpc:'2.0',id:message.id,result:{protocolVersion:1,agentCapabilities:{},authMethods:[]}});
       else if (message.method === 'session/new') write({jsonrpc:'2.0',id:message.id,result:{sessionId:'cancel-session'}});
-      else if (message.method === 'session/prompt') { promptId=message.id; fs.writeFileSync(process.env.READY_FILE,'ready'); }
+      else if (message.method === 'session/prompt') {
+        promptId = message.id;
+        progress('agent_thought_chunk');
+        progress('tool_call');
+        fs.writeFileSync(process.env.READY_FILE,'ready');
+      }
       else if (message.method === 'session/cancel' || message.method === '$/cancel_request') {
         fs.appendFileSync(process.env.EVENT_FILE, message.method + String.fromCharCode(10));
-        if (message.method === 'session/cancel') setTimeout(() => write({jsonrpc:'2.0',id:promptId,result:{stopReason:'cancelled'}}),50);
+        if (message.method === 'session/cancel') {
+          progress('agent_message_chunk');
+          setTimeout(() => write({jsonrpc:'2.0',id:promptId,result:{stopReason:'cancelled'}}),50);
+        }
       }
     });
   `);
   const controller = new AbortController();
+  const uploads = [];
+  const started = Promise.withResolvers();
   const running = runAcp({agentKey:'fixture',prompt:'Wait for cancellation'}, {
     acpAgents:{fixture:{command:process.execPath,args:[agentFile],cwd:directory,env:{READY_FILE:readyFile,EVENT_FILE:eventFile}}},
     signal:controller.signal,
     timeoutMs:10000,
+    onProgress: async progress => {
+      uploads.push(progress.kind);
+      started.resolve();
+      await sleep(1000, undefined, { signal: controller.signal });
+    },
   });
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
     try { await readFile(readyFile); break; } catch { await new Promise(resolve => setTimeout(resolve,10)); }
   }
   await assert.doesNotReject(readFile(readyFile), 'ACP prompt should start before cancellation');
+  await started.promise;
   controller.abort();
   await assert.rejects(running,/cancelled/i);
+  assert.deepEqual(uploads, ['thinking']);
   const events = await readFile(eventFile,'utf8');
   assert.match(events,/session\/cancel/);
   assert.match(events,/\$\/cancel_request/);

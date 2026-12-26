@@ -248,7 +248,9 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
   let loadedSession = false;
   let promptRequestId = null;
   let workspaceMcp = null;
-  let progressTail = Promise.resolve();
+  const progressStop = new AbortController();
+  let progressUpload = null;
+  let pendingProgress = [];
   let lastProgress = '';
   let promptSent = false;
   let sessionActivity = false;
@@ -259,10 +261,40 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
   let cancelKillTimer = null;
   const remaining = () => Math.max(1, timeoutMs - (Date.now() - startedAt));
   const startedAt = Date.now();
+  const reportProgress = progress => {
+    if (progressUpload) {
+      pendingProgress.push(progress);
+      if (pendingProgress.length > 3) {
+        // The Worker stores one snapshot. When uploads fall behind, keep the
+        // latest state and the newest tool and plan summaries in event order.
+        const latestTool = pendingProgress.findLast(item => item.kind === 'tool');
+        const latestPlan = pendingProgress.findLast(item => item.kind === 'plan');
+        pendingProgress = pendingProgress.filter(item => item === progress || item === latestTool || item === latestPlan);
+      }
+      return;
+    }
+    progressUpload = Promise.resolve().then(async () => {
+      let next = progress;
+      while (next && !progressStop.signal.aborted) {
+        try { await onProgress(next, { signal: progressStop.signal }); } catch {}
+        next = pendingProgress.shift();
+      }
+    }).finally(() => { progressUpload = null; });
+  };
   rpc.onNotification = message => {
-    if (message.method !== 'session/update') return;
+    if (message.method !== 'session/update' || signal?.aborted) return;
     sessionActivity = true;
     const update = message.params?.update;
+    if (update?.sessionUpdate === 'agent_message_chunk') {
+      const value = chunkText(update.content);
+      if (value && textBytes < MAX_TEXT_BYTES) {
+        const allowed = Buffer.from(value).subarray(0, MAX_TEXT_BYTES - textBytes).toString('utf8');
+        text.push(allowed); textBytes += Buffer.byteLength(allowed);
+      }
+    }
+    // Reply chunks sharing a read with the prompt response still count, but
+    // progress from notifications after the response would be stale.
+    if (promptRequestId !== null && !rpc.pending.has(promptRequestId)) return;
     let progress = null;
     if (update?.sessionUpdate === 'agent_message_chunk') progress = { kind: 'reply', title: 'Preparing a reply' };
     else if (update?.sessionUpdate === 'agent_thought_chunk') progress = { kind: 'thinking', title: 'Thinking' };
@@ -284,17 +316,12 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
       // changed summary; never send tool arguments, thought text or file data.
       if (key !== lastProgress) {
         lastProgress = key;
-        progressTail = progressTail.then(() => onProgress(progress)).catch(() => {});
+        reportProgress(progress);
       }
-    }
-    if (update?.sessionUpdate !== 'agent_message_chunk') return;
-    const value = chunkText(update.content);
-    if (value && textBytes < MAX_TEXT_BYTES) {
-      const allowed = Buffer.from(value).subarray(0, MAX_TEXT_BYTES - textBytes).toString('utf8');
-      text.push(allowed); textBytes += Buffer.byteLength(allowed);
     }
   };
   abort = () => {
+    progressStop.abort();
     if (sessionId) rpc.notify('session/cancel', { sessionId });
     if (promptRequestId !== null) rpc.notify('$/cancel_request', { id: promptRequestId });
     // Give the agent time to settle the ACP turn itself. Kylon's ACP contract
@@ -365,7 +392,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     promptBlocks.push({ type: 'text', text: prompt });
     promptSent = true;
     const result = await rpc.request('session/prompt', { sessionId, prompt: promptBlocks }, remaining());
-    await progressTail;
+    if (result.stopReason !== 'cancelled') await progressUpload;
     if (signal?.aborted) throw new Error('ACP run cancelled.');
     const answer = text.join('').trim();
     return { status: result.stopReason === 'cancelled' ? 'failed' : 'succeeded', stdout: JSON.stringify({ text: answer, sessionId, stopReason: result.stopReason || null }), stderr: '', exitCode: 0 };
@@ -379,6 +406,11 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
       exitCode: 1, fallbackReason,
     };
   } finally {
+    rpc.onNotification = () => {};
+    // Successful turns have drained. On failure, cancel the transport and
+    // let the job finish even if its progress callback ignores cancellation.
+    progressStop.abort();
+    pendingProgress.length = 0;
     clearTimeout(cancelTermTimer);
     clearTimeout(cancelKillTimer);
     if (workspaceMcp) {
