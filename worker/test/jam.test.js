@@ -186,6 +186,8 @@ test("a camera, a shared screen, a reaction and a live transcript go to everyone
     "SELECT body FROM channel_messages WHERE org_id = ?1 AND parent_id = ?2"
   ).bind(ORG, started.value.messageId).first());
   expect(reply.body).toContain("Toru: Let's ship on Friday");
+  const liveReply = await message(kenji.messages, custom("channel_message", (v) => v.message?.parentId === started.value.messageId));
+  expect(liveReply.value).toMatchObject({ inboxScoped: true, message: { body: reply.body } });
   expect(clap.value.emoji).toBe("👏");
 });
 
