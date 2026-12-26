@@ -3235,6 +3235,13 @@ export async function handleChannels(request, env, url, { route, after }) {
       catch { return json({ message: "Invalid page." }, 400); }
       return json(await sharedItems(env.DB, orgId, ctx.resolved.key, ctx.members, page ?? { limit: 24 }));
     }
+    if (url.searchParams.get("summary") === "automations") {
+      // Count paused routines too, as the full Automations panel does.
+      const { automations } = await env.DB.prepare(
+        "SELECT COUNT(*) AS automations FROM routines WHERE org_id = ?1 AND channel = ?2"
+      ).bind(orgId, ctx.resolved.key).first();
+      return json({ counts: { automations } });
+    }
     const locale = await loadCopy(env, ctx.who.user.locale || "en", { orgId });
     const details = await channelDetails(env.DB, orgId, { resolved: ctx.resolved, viewer: ctx.who.user, members: ctx.members, locale });
     const roomState = await roomRoleState(env.DB, orgId, ctx.resolved.key);

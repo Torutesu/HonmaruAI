@@ -140,6 +140,34 @@ test("the details panel: what the channel is, who is in it, what was shared, wha
   expect((await get(`/channels/details?${q({ orgId: ORG, channel: "b:cafe" })}`, outsider)).status).toBe(403);
 });
 
+test("the automation badge counts enabled and paused routines in the readable room", async () => {
+  const insert = env.DB.prepare(
+    `INSERT INTO routines
+     (id, org_id, channel, owner_github_id, owner_login, recipient_login, title, instruction, cadence, hour, enabled, created_at, updated_at)
+     VALUES (?1, ?2, ?3, '9801', 'toru', 'toru', 'Report', 'Sales', 'daily', 9, ?4, '2026', '2026')`
+  );
+  await env.DB.batch([
+    insert.bind("on", ORG, "b:cafe", 1),
+    insert.bind("paused", ORG, "b:cafe", 0),
+    insert.bind("elsewhere", ORG, "b:legacy", 1),
+    insert.bind("other-org", "personal:other", "b:cafe", 1),
+  ]);
+
+  const path = (channel, extra = {}) => `/channels/details?${q({ orgId: ORG, channel, ...extra })}`;
+  const summary = { summary: "automations" };
+  const full = await (await get(path("b:cafe"), mika)).json();
+  expect(full.members.people).toHaveLength(2);
+  expect(full.counts.automations).toBe(2);
+  const compact = await get(path("b:cafe", summary), mika);
+  expect(compact.status).toBe(200);
+  expect(await compact.json()).toEqual({ counts: { automations: 2 } });
+  expect(await (await get(path("b:legacy", summary), mika)).json()).toEqual({ counts: { automations: 1 } });
+  expect((await get(path("b:cafe", summary), outsider)).status).toBe(403);
+
+  const shared = await (await get(path("b:cafe", { shared: "1" }), mika)).json();
+  expect(await (await get(path("b:cafe", { shared: "1", ...summary }), mika)).json()).toEqual(shared);
+});
+
 test("a report can be posted into a channel as well as the feed; a daily report still has to name one", () => {
   expect(postsToChannel("report")).toBe(true);
   expect(postsToChannel("brief")).toBe(false);
