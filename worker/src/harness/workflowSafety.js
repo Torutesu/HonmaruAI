@@ -1,6 +1,7 @@
 // Operational safety is independent of the published workflow definition.
 // These helpers are internal: routes must authorize workflow access first.
 import {estimateWorkflowUsageMicros} from './workflowUsage.js';
+export const workflowSafetyColumns = 'generation,failure_streak,paused_at,pause_reason,daily_run_limit,weekly_run_limit,monthly_run_limit,budget_revision,daily_ai_budget_micros,weekly_ai_budget_micros,monthly_ai_budget_micros,ai_budget_action';
 export async function ensureWorkflowSafety(db, orgId, workflowId) {
   await db.prepare(`INSERT OR IGNORE INTO hx_workflow_safety(org_id,workflow_id,generation)
     SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM hx_workflows WHERE org_id=?1 AND id=?2)`)
@@ -8,7 +9,7 @@ export async function ensureWorkflowSafety(db, orgId, workflowId) {
   return readWorkflowSafety(db,orgId,workflowId);
 }
 export async function readWorkflowSafety(db,orgId,workflowId) {
-  return db.prepare('SELECT generation,failure_streak,paused_at,pause_reason,daily_run_limit,weekly_run_limit,monthly_run_limit,budget_revision,daily_ai_budget_micros,weekly_ai_budget_micros,monthly_ai_budget_micros,ai_budget_action FROM hx_workflow_safety WHERE org_id=?1 AND workflow_id=?2').bind(orgId,workflowId).first();
+  return db.prepare(`SELECT ${workflowSafetyColumns} FROM hx_workflow_safety WHERE org_id=?1 AND workflow_id=?2`).bind(orgId,workflowId).first();
 }
 const DAY=86_400_000;
 const AI_WINDOWS=[['24h','daily_ai_budget_micros',DAY],['7d','weekly_ai_budget_micros',7*DAY],['30d','monthly_ai_budget_micros',30*DAY]];
