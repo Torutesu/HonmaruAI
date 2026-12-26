@@ -13,7 +13,7 @@ import { SYSTEM_COLUMN_IDS, isSystemTimestamp, queryValue } from './systemColumn
 import { TEMPLATES, matchTemplate } from "./templates.js";
 import { prepareTable, getTable, listRows, cleanValues, normalizeColumns, planTableUpdate, MAX_ROWS } from "./tables.js";
 import { normalizeMemberFields } from "./memberFields.js";
-import { dateInTimeZone, isValidDateOnly, parseRfc3339, validTimeZone } from './temporal.js';
+import { createCalendarDateFormatter, dateInTimeZone, isValidDateOnly, parseRfc3339, validTimeZone } from './temporal.js';
 
 export const VIEW_TYPES = ["table", "board", "metrics", "calendar"];
 export const METRIC_OPS = ["count", "sum", "avg", "min", "max"];
@@ -148,10 +148,12 @@ export function computeView(view, table, rows, today = new Date().toISOString().
     const days = new Map();
     const undated = [];
     const dateColumn = table.columns.find(column => column.id === view.dateColumn);
+    const isDatetime = dateColumn?.type === 'datetime';
+    const formatter = isDatetime && shown.length ? createCalendarDateFormatter(view.timeZone || 'UTC') : null;
     for (const row of shown) {
       const date = row.values[view.dateColumn];
-      const day = dateColumn?.type === 'datetime'
-        ? dateInTimeZone(parseRfc3339(date), view.timeZone || 'UTC')
+      const day = isDatetime
+        ? dateInTimeZone(parseRfc3339(date), formatter)
         : isValidDateOnly(date) ? date : null;
       if (!day) { undated.push(row); continue; }
       if (!days.has(day)) days.set(day, []);
