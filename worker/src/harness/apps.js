@@ -213,9 +213,10 @@ export async function listApps(db, orgId, { channel } = {}) {
   const { results } = await (channel ? stmt.bind(orgId, channel) : stmt.bind(orgId)).all();
   const apps = (results || []).map(publicApp);
   if (!apps.length) return apps;
+  // Bind app IDs as one value so a full workspace stays within D1's parameter limit.
   const { results: links } = await db
-    .prepare(`SELECT app_id, channel FROM hx_app_links WHERE org_id = ?1 AND app_id IN (${apps.map((_, i) => `?${i + 2}`).join(",")})`)
-    .bind(orgId, ...apps.map((a) => a.id))
+    .prepare("SELECT app_id, channel FROM hx_app_links WHERE org_id = ?1 AND app_id IN (SELECT value FROM json_each(?2))")
+    .bind(orgId, JSON.stringify(apps.map((a) => a.id)))
     .all();
   for (const app of apps) app.channels = (links || []).filter((l) => l.app_id === app.id).map((l) => l.channel);
   return apps;
