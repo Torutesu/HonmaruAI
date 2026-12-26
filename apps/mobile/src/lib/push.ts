@@ -18,7 +18,6 @@ import { pushTarget, type AnyPushTarget, type Api } from '@honmaru/core'
 import * as Application from 'expo-application'
 
 const PUSH_TOKEN_KEY = 'honmaru.pushToken'
-const PUSH_UNREGISTER_TIMEOUT_MS = 3000
 
 /// The Android channel messages arrive on; the Worker names it in every FCM
 /// message (`channelId`), and app.json makes it the default.
@@ -92,27 +91,12 @@ export function watchPushToken(api: Api): () => void {
   return () => sub.remove()
 }
 
-/// Forget this phone locally and attempt removal with the departing session.
+/// Forget this phone on the Worker, before the session that owns it ends, so
+/// the next person to sign in here is not sent the last one's messages.
 export async function unregisterPush(api: Api): Promise<void> {
   const token = await SecureStore.getItemAsync(PUSH_TOKEN_KEY).catch(() => null)
+  if (token) await api.unregisterDevice(token).catch(() => {})
   await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY).catch(() => {})
-  if (!token) return
-
-  // Clear storage before the request so a late response cannot erase the next
-  // account's push token. A stalled request must also release sign-in.
-  const controller = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<void>(resolve => {
-    timer = setTimeout(() => {
-      controller.abort()
-      resolve()
-    }, PUSH_UNREGISTER_TIMEOUT_MS)
-  })
-  try {
-    await Promise.race([api.unregisterDevice(token, controller.signal).catch(() => {}), deadline])
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 /// Where a tapped notification points: the parsed data on either platform,

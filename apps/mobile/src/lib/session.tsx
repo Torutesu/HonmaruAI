@@ -96,14 +96,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const replaceSession = useCallback((next: string | null) => {
-    const version = ++sessionVersion.current
     stopConfirming()
     retries.current = 0
     usedForegroundRetry.current = false
     setMe(null); setOrgId(null)
     client.setToken(next)
     setToken(next)
-    return version
   }, [client, stopConfirming])
 
   const confirm = useCallback(async function confirmSession(next: string) {
@@ -123,6 +121,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } catch (err) {
       if (attempt.current !== current) return
       if (sessionEnded(err)) {
+        sessionVersion.current += 1
         replaceSession(null)
         await persist(async () => {
           await SecureStore.deleteItemAsync(TOKEN_KEY)
@@ -178,36 +177,41 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return () => { live = false }
   }, [confirm, replaceSession])
 
-  useEffect(() => (me ? watchPushToken(api) : undefined), [api, me])
+  useEffect(() => (token ? watchPushToken(api) : undefined), [api, token])
 
   const value: SessionValue = {
     ready, api, token, me, orgId,
     signIn: async (next, landIn) => {
-      const version = replaceSession(null)
+      const version = ++sessionVersion.current
+      stopConfirming()
       await persist(async () => {
-        if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
         await SecureStore.setItemAsync(TOKEN_KEY, next)
+        if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
       })
       if (sessionVersion.current !== version) return
       replaceSession(next)
       await confirm(next)
     },
     signOut: async () => {
-      const previous = client.getToken()
-      replaceSession(null)
+      sessionVersion.current += 1
+      stopConfirming()
       await persist(async () => {
+        // Keep the departing credential until push removal and local cleanup finish.
+        await unregisterPush(api)
         await SecureStore.deleteItemAsync(TOKEN_KEY)
         await SecureStore.deleteItemAsync(ORG_KEY)
         await clearDrafts()
-        // Use the departing session for push removal after clearing it locally.
-        if (previous) await unregisterPush(new Api({ base: API_BASE, token: () => previous }))
+        replaceSession(null)
       })
     },
     chooseOrg: async (next) => {
       if (!token || client.getToken() !== token) return
       const version = sessionVersion.current
-      await persist(() => SecureStore.setItemAsync(ORG_KEY, next))
-      if (sessionVersion.current === version) setOrgId(next)
+      const isCurrent = () => sessionVersion.current === version && client.getToken() === token
+      await persist(async () => {
+        if (isCurrent()) await SecureStore.setItemAsync(ORG_KEY, next)
+      })
+      if (isCurrent()) setOrgId(next)
     },
   }
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>

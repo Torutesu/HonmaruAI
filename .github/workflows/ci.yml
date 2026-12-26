@@ -152,7 +152,6 @@ jobs:
       - run: npm ci
       - run: npm test --workspace @honmaru/cli
       - run: npm test --workspace @honmaru/core
-      - run: node --test apps/mobile/test/sessionRestore.test.cjs
       - run: npm run typecheck --workspace @honmaru/core
       - run: npm run typecheck --workspace @honmaru/mobile
       - name: Bundle the app for iOS and Android

@@ -105,9 +105,7 @@ export class Api {
   /// row per token, moved to the newest account that registered it.
   registerDevice(body: DeviceRegistration) { return this.request<{ ok: true }>('/devices', { method: 'POST', body }) }
   /// Forget this phone before signing out, while the session still says whose it is.
-  unregisterDevice(deviceToken: string, signal?: AbortSignal) {
-    return this.request<{ ok: true }>('/devices', { method: 'DELETE', body: { deviceToken }, signal })
-  }
+  unregisterDevice(deviceToken: string) { return this.request<{ ok: true }>('/devices', { method: 'DELETE', body: { deviceToken } }) }
 
   // ---- Conversations (v2) ----
   history(orgId: string, channel: string, query: HistoryQuery = {}) {

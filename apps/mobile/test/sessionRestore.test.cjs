@@ -222,38 +222,63 @@ test('an unresponsive request still times out and retries without a foreground e
   assert.equal(app.value.me.userId, 'A')
 })
 
-test('sign-out invalidates /me and a stalled push removal releases the next sign-in', async (t) => {
+test('sign-out fences /me while push removal still has the departing session', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let finishOld, finishSignOut
   const pending = new Promise(resolve => { finishOld = resolve })
   const unregistering = new Promise(resolve => { finishSignOut = resolve })
   const app = mount(t, {
-    fetchPlan: n => n === 1 ? pending : ok('B'),
+    fetchPlan: n => n === 1 ? pending : ok('A'),
     unregisterDevice: () => unregistering,
   })
   await flush()
   const leaving = app.value.signOut()
-  const signingIn = app.value.signIn('B', 'B')
-  finishOld(ok('A'))
+  const signingIn = app.value.signIn('A', 'A')
+  await flush()
+  t.mock.timers.tick(30_000)
+  finishOld(denied(401))
   app.emit('background', 'active')
   await flush()
+  assert.equal(app.value.token, 'A')
   assert.equal(app.value.me, null)
-  assert.equal(app.store.has(tokenKey), false)
+  assert.equal(app.value.orgId, null)
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.equal(app.store.get(pushKey), 'old-device')
   assert.equal(app.calls.length, 1)
   assert.equal(app.calls[0].signal?.aborted, true)
   assert.equal(app.removals.length, 1)
   assert.equal(app.removals[0].token, 'A')
-  t.mock.timers.tick(3000)
-  await flush()
-  assert.equal(app.value.me?.userId, 'B')
-  assert.equal(app.removals[0].signal.aborted, true)
-  await Promise.all([leaving, signingIn])
+  assert.deepEqual(app.push, [])
+
   finishSignOut(Response.json({ ok: true }))
+  await Promise.all([leaving, signingIn])
+  assert.deepEqual(app.calls.map(call => call.token), ['A', 'A'])
+  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.equal(app.store.get(pushKey), 'device-A')
+  assert.deepEqual(app.push, ['A'])
+})
+
+test('a confirmed user stays in the signed-in shell until push removal settles', async (t) => {
+  let finishSignOut
+  const unregistering = new Promise(resolve => { finishSignOut = resolve })
+  const app = mount(t, { fetchPlan: () => ok('A'), unregisterDevice: () => unregistering })
+  await app.confirmation
+  const leaving = app.value.signOut()
+  app.emit('background', 'active')
   await flush()
-  assert.deepEqual(app.calls.map(call => call.token), ['A', 'B'])
-  assert.equal(app.store.get(tokenKey), 'B')
-  assert.equal(app.store.get(pushKey), 'device-B')
-  assert.deepEqual(app.push, ['B'])
+  assert.equal(app.value.token, 'A')
+  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.value.orgId, 'A')
+  assert.equal(app.calls.length, 1)
+
+  finishSignOut(Response.json({ ok: true }))
+  await leaving
+  assert.equal(app.value.token, null)
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  assert.equal(app.store.has(tokenKey), false)
+  assert.equal(app.store.has(pushKey), false)
 })
 
 test('reusing a saved token still fences off the previous confirmation', async (t) => {
