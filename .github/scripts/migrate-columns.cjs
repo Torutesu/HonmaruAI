@@ -45,7 +45,10 @@ function addedColumn(statement) {
 
 const OUTBOX_INDEX_PREFIX = 'idx_hx_workflow_row_event_outbox_';
 const OUTBOX_REPLACEMENTS = ['pending_due', 'completed_at'].map(suffix => OUTBOX_INDEX_PREFIX + suffix);
-const OUTBOX_RETIREMENTS = new Set(['due', 'done_expiry'].map(suffix => `DROP INDEX IF EXISTS ${OUTBOX_INDEX_PREFIX}${suffix};`));
+const OUTBOX_RETIREMENTS = new Map(['due', 'done_expiry'].map(suffix => {
+  const name = OUTBOX_INDEX_PREFIX + suffix;
+  return [`DROP INDEX IF EXISTS ${name};`, name];
+}));
 
 function migrationStatements(sql) {
   return sql.split(/\r?\n/).filter(line =>
@@ -56,18 +59,19 @@ function normalizeIndexSql(sql) {
   return sql.trim().replace(/^CREATE INDEX IF NOT EXISTS /, 'CREATE INDEX ').replace(/\s+/g, ' ').replace(/;$/, '');
 }
 
-async function outboxIndexesMatch(statements, inspect) {
+async function inspectOutboxIndexes(statements, inspect) {
   const expected = OUTBOX_REPLACEMENTS.map(name => statements.find(sql => sql.startsWith(`CREATE INDEX IF NOT EXISTS ${name} `)));
-  if (!inspect || expected.some(sql => !sql)) return false;
+  if (!inspect || expected.some(sql => !sql)) return null;
   try {
-    const names = OUTBOX_REPLACEMENTS.map(name => `'${name}'`).join(', ');
-    const result = await inspect(`SELECT sql FROM sqlite_schema WHERE type='index' AND name IN (${names});`);
-    if (result?.status !== 0) return false;
+    const names = [...OUTBOX_REPLACEMENTS, ...OUTBOX_RETIREMENTS.values()].map(name => `'${name}'`).join(', ');
+    const result = await inspect(`SELECT name, sql FROM sqlite_schema WHERE type='index' AND name IN (${names});`);
+    if (result?.status !== 0) return null;
     const [catalog] = JSON.parse(result.stdout);
-    if (catalog?.success !== true || !Array.isArray(catalog.results)) return false;
-    const definitions = new Set(catalog.results.map(row => normalizeIndexSql(row.sql)));
-    return expected.every(sql => definitions.has(normalizeIndexSql(sql)));
-  } catch { return false; }
+    if (catalog?.success !== true || !Array.isArray(catalog.results)) return null;
+    const definitions = new Map(catalog.results.map(row => [row.name, normalizeIndexSql(row.sql)]));
+    return expected.every((sql, index) => definitions.get(OUTBOX_REPLACEMENTS[index]) === normalizeIndexSql(sql))
+      ? definitions : null;
+  } catch { return null; }
 }
 
 // A lost response may follow a successful ALTER; its next duplicate-column
@@ -118,27 +122,28 @@ async function migrateColumns({ statements, execute, executeBatch, inspect, wait
   }
 
   let batch = [];
-  let outboxIndexesVerified = false;
+  let outboxIndexes = null;
   for (const statement of statements) {
     const column = addedColumn(statement);
-    const retiresOutboxIndex = OUTBOX_RETIREMENTS.has(statement);
+    const retiredOutboxIndex = OUTBOX_RETIREMENTS.get(statement);
     if (column && columns?.has(column)) {
       log(`Already present: ${column}`);
       continue;
     }
     // ALTERs stay single for duplicate handling. CREATE INDEX IF NOT EXISTS
     // can succeed with a different definition, so verify before retiring an index.
-    if (column || retiresOutboxIndex) {
+    if (column || retiredOutboxIndex) {
       await flushBatch(batch);
       batch = [];
-      if (retiresOutboxIndex) {
+      if (retiredOutboxIndex) {
         if (failed) continue;
-        if (!outboxIndexesVerified) outboxIndexesVerified = await outboxIndexesMatch(statements, inspect);
-        if (!outboxIndexesVerified) {
+        outboxIndexes ??= await inspectOutboxIndexes(statements, inspect);
+        if (!outboxIndexes) {
           log('Outbox index definitions could not be verified. Keeping legacy indexes.');
           failed = true;
           continue;
         }
+        if (!outboxIndexes.has(retiredOutboxIndex)) continue;
       }
       if (!await executeIndividually(statement)) failed = true;
     } else {

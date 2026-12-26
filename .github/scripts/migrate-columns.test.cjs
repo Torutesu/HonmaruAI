@@ -108,10 +108,15 @@ test('failed D1 import falls back to idempotent statements before continuing wit
 
 const outboxPending = "CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_pending_due ON hx_workflow_row_event_outbox(next_attempt,lease_until,created_at) WHERE status='pending';";
 const outboxCompleted = "CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_completed_at ON hx_workflow_row_event_outbox(completed_at) WHERE status='done';";
+const legacyOutboxDue = "CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_due ON hx_workflow_row_event_outbox(status,next_attempt,lease_until,created_at);";
+const legacyOutboxExpiry = "CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_done_expiry ON hx_workflow_row_event_outbox(status,completed_at) WHERE status='done';";
 const outboxDrops = ['due', 'done_expiry'].map(suffix => `DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_${suffix};`);
 const outboxSnapshot = (...definitions) => ({ status: 0, stdout: JSON.stringify([{
   success: true,
-  results: definitions.map(definition => ({ sql: definition.replace('IF NOT EXISTS ', '').slice(0, -1) })),
+  results: definitions.map(definition => {
+    const sql = definition.replace('IF NOT EXISTS ', '').slice(0, -1);
+    return { name: sql.split(' ')[2], sql };
+  }),
 }]) });
 
 test('the migration file selects only the two legacy outbox index drops', () => {
@@ -124,7 +129,7 @@ test('outbox index retirement waits for replacement indexes even after a batch f
     const batches = [], singles = [];
     const code = await migrateColumns({
       statements: [outboxPending, outboxCompleted, ...outboxDrops],
-      inspect: () => outboxSnapshot(outboxPending, outboxCompleted),
+      inspect: () => outboxSnapshot(outboxPending, outboxCompleted, legacyOutboxDue, legacyOutboxExpiry),
       executeBatch: sql => { batches.push(sql); return { status: 1 }; },
       execute: sql => { singles.push(sql); return { status: sql === outboxCompleted ? status : 0 }; },
       log: () => {},
@@ -132,6 +137,22 @@ test('outbox index retirement waits for replacement indexes even after a batch f
     assert.equal(code, status);
     assert.deepEqual(batches, [[outboxPending, outboxCompleted].join('\n')]);
     assert.deepEqual(singles, status === 0 ? [outboxPending, outboxCompleted, ...outboxDrops] : [outboxPending, outboxCompleted]);
+  }
+});
+
+test('outbox index retirement skips drops for indexes absent from the verified catalog', async () => {
+  for (const [legacy, expected] of [[[], []], [[legacyOutboxDue], [outboxDrops[0]]]]) {
+    const calls = [];
+    let catalogReads = 0;
+    const code = await migrateColumns({
+      statements: [outboxPending, outboxCompleted, ...outboxDrops],
+      inspect: () => { catalogReads++; return outboxSnapshot(outboxPending, outboxCompleted, ...legacy); },
+      execute: sql => { calls.push(sql); return { status: 0 }; },
+      log: () => {},
+    });
+    assert.equal(code, 0);
+    assert.equal(catalogReads, 1);
+    assert.deepEqual(calls, [outboxPending, outboxCompleted, ...expected]);
   }
 });
 
