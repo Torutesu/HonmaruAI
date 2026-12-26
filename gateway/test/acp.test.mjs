@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { runAcp, configuredAcpAgentIds, validateAcpAgents } from '../acp.mjs';
+import { processOne } from '../client.mjs';
 
 let directory;
 afterEach(async () => {
@@ -63,7 +64,7 @@ test('ACP v1 keeps host capabilities disabled, reuses agent-owned auth, and pres
   assert.ok(!JSON.stringify(progress).includes('do not forward'));
 });
 
-async function runProgressFixture(updates, { onProgress, outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [] }) {
+async function progressAgent(updates, { outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [] } = {}) {
   directory ||= await mkdtemp(join(tmpdir(), 'honmaru-acp-progress-'));
   const agentFile = join(directory, 'agent.cjs');
   await writeFile(agentFile, `
@@ -82,11 +83,7 @@ async function runProgressFixture(updates, { onProgress, outcome = { result: { s
       );
     });
   `);
-  return runAcp({ agentKey: 'fixture', prompt: 'Run checks' }, {
-    acpAgents: { fixture: { command: process.execPath, args: [agentFile], cwd: directory } },
-    onProgress,
-    timeoutMs: 5000,
-  });
+  return { fixture: { command: process.execPath, args: [agentFile], cwd: directory } };
 }
 
 test('ACP coalesces a slow mixed progress burst and sends the newest summaries before returning the reply', async () => {
@@ -106,7 +103,15 @@ test('ACP coalesces a slow mixed progress burst and sends the newest summaries b
   let attempts = 0;
   let activeUploads = 0;
   let maxActiveUploads = 0;
-  const result = await runProgressFixture(updates, {
+  const acpAgents = await progressAgent(updates, {
+    lateUpdates: [
+      { sessionUpdate: 'tool_call', title: 'Late tool' },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' late text' } },
+    ],
+  });
+  const result = await runAcp({ agentKey: 'fixture', prompt: 'Run checks' }, {
+    acpAgents,
+    timeoutMs: 5000,
     onProgress: async progress => {
       const attempt = ++attempts;
       maxActiveUploads = Math.max(maxActiveUploads, ++activeUploads);
@@ -115,11 +120,8 @@ test('ACP coalesces a slow mixed progress burst and sends the newest summaries b
       if (attempt === 1) throw new Error('Synthetic dropped upload');
       delivered.push(progress);
     },
-    lateUpdates: [
-      { sessionUpdate: 'tool_call', title: 'Late tool' },
-      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' late text' } },
-    ],
   });
+  assert.equal(JSON.parse(result.stdout).text, '01234567 done late text');
   assert.equal(attempts, 4);
   assert.equal(maxActiveUploads, 1);
   assert.deepEqual(delivered, [
@@ -128,32 +130,46 @@ test('ACP coalesces a slow mixed progress burst and sends the newest summaries b
     { kind: 'reply', title: 'Preparing a reply' },
   ]);
   assert.equal(result.status, 'succeeded');
-  assert.equal(JSON.parse(result.stdout).text, '01234567 done');
 });
 
-test('ACP stops queued progress on a failed or provider-cancelled prompt', async () => {
+test('ACP aborts stalled progress uploads on a failed or provider-cancelled prompt', async () => {
   const updates = [
     { sessionUpdate: 'agent_thought_chunk' },
     { sessionUpdate: 'tool_call', title: 'Read files' },
     { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial' } },
   ];
   for (const outcome of [{ error: { code: -32000, message: 'Synthetic failure' } }, { result: { stopReason: 'cancelled' } }]) {
-    const delivered = [];
-    const running = runProgressFixture(updates, {
-      outcome,
-      onProgress: async progress => {
-        await sleep(30);
-        delivered.push(progress.kind);
-      },
-    });
-    if (outcome.error) {
-      await assert.rejects(running, /ACP request failed/);
-    } else {
-      const result = await running;
-      assert.equal(result.status, 'failed');
+    const acpAgents = await progressAgent(updates, { outcome });
+    const events = [];
+    let result;
+    await processOne(async (path, payload, { signal } = {}) => {
+      if (path === 'claim') return { job: {
+        id: 'fixture', lease: 'synthetic', timeoutMs: 5000,
+        payload: { acp: true, agentKey: 'fixture', prompt: 'Run checks' },
+      } };
+      if (path === 'jobs/fixture/progress') {
+        events.push(payload.progress.kind);
+        try {
+          await sleep(1000, undefined, { signal });
+          events.push('upload completed');
+        } catch (error) {
+          events.push('upload aborted');
+          throw error;
+        }
+      }
+      if (path === 'jobs/fixture/finish') {
+        events.push('finish');
+        result = payload;
+      }
+      return {};
+    }, { acpAgents });
+    assert.deepEqual(events, ['thinking', 'upload aborted', 'finish']);
+    assert.equal(result.status, 'failed');
+    if (outcome.result) {
       assert.equal(JSON.parse(result.stdout).text, 'Partial');
+    } else {
+      assert.equal(result.stdout, '');
     }
-    assert.deepEqual(delivered, ['thinking']);
   }
 });
 

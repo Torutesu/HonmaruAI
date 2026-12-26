@@ -248,6 +248,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
   let loadedSession = false;
   let promptRequestId = null;
   let workspaceMcp = null;
+  const progressStop = new AbortController();
   let progressUpload = null;
   let pendingProgress = [];
   let lastProgress = '';
@@ -274,18 +275,26 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     }
     progressUpload = Promise.resolve().then(async () => {
       let next = progress;
-      while (next && !signal?.aborted) {
-        try { await onProgress(next); } catch {}
+      while (next && !progressStop.signal.aborted) {
+        try { await onProgress(next, { signal: progressStop.signal }); } catch {}
         next = pendingProgress.shift();
       }
     }).finally(() => { progressUpload = null; });
   };
   rpc.onNotification = message => {
     if (message.method !== 'session/update' || signal?.aborted) return;
-    // A response and trailing notifications can arrive in the same read.
-    if (promptRequestId !== null && !rpc.pending.has(promptRequestId)) return;
     sessionActivity = true;
     const update = message.params?.update;
+    if (update?.sessionUpdate === 'agent_message_chunk') {
+      const value = chunkText(update.content);
+      if (value && textBytes < MAX_TEXT_BYTES) {
+        const allowed = Buffer.from(value).subarray(0, MAX_TEXT_BYTES - textBytes).toString('utf8');
+        text.push(allowed); textBytes += Buffer.byteLength(allowed);
+      }
+    }
+    // Reply chunks sharing a read with the prompt response still count, but
+    // progress from notifications after the response would be stale.
+    if (promptRequestId !== null && !rpc.pending.has(promptRequestId)) return;
     let progress = null;
     if (update?.sessionUpdate === 'agent_message_chunk') progress = { kind: 'reply', title: 'Preparing a reply' };
     else if (update?.sessionUpdate === 'agent_thought_chunk') progress = { kind: 'thinking', title: 'Thinking' };
@@ -310,15 +319,9 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
         reportProgress(progress);
       }
     }
-    if (update?.sessionUpdate !== 'agent_message_chunk') return;
-    const value = chunkText(update.content);
-    if (value && textBytes < MAX_TEXT_BYTES) {
-      const allowed = Buffer.from(value).subarray(0, MAX_TEXT_BYTES - textBytes).toString('utf8');
-      text.push(allowed); textBytes += Buffer.byteLength(allowed);
-    }
   };
   abort = () => {
-    pendingProgress.length = 0;
+    progressStop.abort();
     if (sessionId) rpc.notify('session/cancel', { sessionId });
     if (promptRequestId !== null) rpc.notify('$/cancel_request', { id: promptRequestId });
     // Give the agent time to settle the ACP turn itself. Kylon's ACP contract
@@ -404,6 +407,9 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     };
   } finally {
     rpc.onNotification = () => {};
+    // Successful turns have drained. On failure, cancel the transport and
+    // let the job finish even if its progress callback ignores cancellation.
+    progressStop.abort();
     pendingProgress.length = 0;
     clearTimeout(cancelTermTimer);
     clearTimeout(cancelKillTimer);
@@ -414,11 +420,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     signal?.removeEventListener('abort', abort);
     promptRequestId = null;
     signalAgent(child, 'SIGTERM');
-    // Finish an already-started upload before handing back the terminal result.
-    await Promise.all([
-      progressUpload,
-      new Promise(resolve => setTimeout(() => { signalAgent(child, 'SIGKILL'); resolve(); }, 300)),
-    ]);
+    await new Promise(resolve => setTimeout(() => { signalAgent(child, 'SIGKILL'); resolve(); }, 300));
   }
 }
 
