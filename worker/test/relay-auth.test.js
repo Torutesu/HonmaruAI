@@ -98,12 +98,14 @@ function deliverySocket(userId, { orgId = ORG, authed = true, readyState = WebSo
 
 function namedDeliveryFixture(sockets) {
   const reads = [];
-  const relay = new OrgRelay({ getWebSockets: () => [...sockets] }, {
+  let socketScans = 0;
+  const relay = new OrgRelay({ getWebSockets() { socketScans++; return [...sockets]; } }, {
     ...env,
     DB: { prepare(sql) { reads.push(sql); return env.DB.prepare(sql); } },
   });
   return {
     reads,
+    get socketScans() { return socketScans; },
     async deliver(deliveries) {
       const response = await relay.fetch(new Request(`https://relay.internal${EVENTS_PATH}?orgId=${encodeURIComponent(ORG)}`, {
         method: "POST", body: JSON.stringify({ deliveries }),
@@ -120,9 +122,9 @@ test("named room delivery skips D1 when the recipient has no open, authenticated
     deliverySocket("alice", { authed: false }),
     deliverySocket("bob"),
   ];
-  const { reads, deliver } = namedDeliveryFixture(sockets);
+  const fixture = namedDeliveryFixture(sockets);
 
-  await deliver([
+  await fixture.deliver([
     namedMessage("alice", "ordinary"),
     namedMessage("alice", "scoped", { inboxScoped: true }),
     namedInbox("alice", "inbox"),
@@ -130,7 +132,8 @@ test("named room delivery skips D1 when the recipient has no open, authenticated
   ]);
 
   expect(sockets.flatMap(socket => socket.received)).toEqual([]);
-  expect(reads).toHaveLength(0);
+  expect(fixture.reads).toHaveLength(0);
+  expect(fixture.socketScans).toBe(1);
 });
 
 test("named room delivery rechecks sockets per recipient and sends ordered events to every eligible device", async () => {
@@ -155,6 +158,7 @@ test("named room delivery rechecks sockets per recipient and sends ordered event
   const { deliver, reads } = namedDeliveryFixture(sockets);
 
   await deliver([
+    namedInbox("offline", "initially-offline"),
     namedMessage("bob", "first"),
     namedMessage("mallory", "joined", { inboxScoped: true }),
     namedInbox("departed", "closed"),
@@ -171,6 +175,28 @@ test("named room delivery rechecks sockets per recipient and sends ordered event
   expect(departed.received).toEqual([]);
   expect(denied.received).toEqual([]);
   expect(reads.filter(sql => sql.includes("FROM json_each(?3) AS candidate"))).toHaveLength(3);
+});
+
+test("named room delivery skips a socket with an unreadable attachment", async () => {
+  const { upsertBusiness } = await import("../src/db.js");
+  await upsertBusiness(env.DB, ORG, { name: "Named live room", createdBy: "2001" });
+
+  const broken = deliverySocket("alice");
+  broken.deserializeAttachment = () => { throw new Error("Unreadable attachment"); };
+  const phone = deliverySocket("bob");
+  const laptop = deliverySocket("bob");
+  const { deliver } = namedDeliveryFixture([broken, phone, laptop]);
+
+  await deliver([
+    namedMessage("alice", "denied"),
+    namedMessage("bob", "ordinary"),
+    namedMessage("bob", "scoped", { inboxScoped: true }),
+    namedInbox("bob", "inbox"),
+  ]);
+
+  expect(broken.received).toEqual([]);
+  expect(phone.received).toEqual(["ordinary", "scoped", "inbox"]);
+  expect(laptop.received).toEqual(phone.received);
 });
 
 /// A socket that tried to join and was turned away. Returns the refusal.
