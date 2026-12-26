@@ -439,13 +439,13 @@ test("Mark all as read, in Activity or in Threads, clears both; a thread read cl
 
 async function seedBulkThreads(count) {
   const now = Date.now();
-  const rootAt = new Date(now - 120_000).toISOString();
+  const rootAt = new Date(now - 180_000).toISOString();
   const insert = env.DB.prepare(`INSERT INTO channel_messages
     (org_id, id, channel, author_login, kind, body, created_at, parent_id)
     VALUES (?1, ?2, 'b:cafe', ?3, 'message', 'bulk read fixture', ?4, ?5)`);
   const rows = Array.from({ length: count }, (_, i) => {
     const suffix = String(i).padStart(2, "0");
-    return { thread: `bulk-root-${suffix}`, reply: `bulk-reply-${suffix}`, at: new Date(now - 60_000 + i * 1000).toISOString() };
+    return { thread: `bulk-root-${suffix}`, reply: `bulk-reply-${suffix}`, at: new Date(now - 120_000 + i * 1000).toISOString() };
   });
   await env.DB.batch(rows.flatMap(({ thread, reply, at }) => [
     insert.bind(ORG, thread, "toru", rootAt, null),
@@ -460,12 +460,16 @@ function trackThreadReadBatches(writeBatch = statements => env.DB.batch(statemen
   const db = {
     prepare(sql) {
       const statement = env.DB.prepare(sql);
-      if (!sql.includes("INSERT INTO channel_reads")) return statement;
-      return { bind(...values) {
-        const bound = statement.bind(...values);
-        if (values[2].startsWith("t:")) threadReads.add(bound);
-        return bound;
-      } };
+      return new Proxy(statement, { get(target, method) {
+        if (method === "bind") return (...values) => {
+          if (values.length > 100) throw new Error("Simulated D1 bind limit exceeded");
+          const bound = target.bind(...values);
+          if (sql.includes("INSERT INTO channel_reads") && values[2].startsWith("t:")) threadReads.add(bound);
+          return bound;
+        };
+        const value = target[method];
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
     },
     batch(statements) {
       const count = statements.filter(statement => threadReads.has(statement)).length;
@@ -493,6 +497,27 @@ test.each([["activity", 60], ["threads", 30]])("bulk %s returns %i ordered threa
   expect((await empty.json()).threads).toEqual([]);
   const single = await bulkRead({ channel: "activity", items: [`m:${reply}`] }, db);
   expect((await single.json()).threads).toEqual([{ thread, lastReadAt: at, readVersion: 2 }]);
+  expect(sizes).toEqual([count]);
+});
+
+test.each([100, 99])("100 Activity reply receipts update %i threads within the D1 bind limit", async (count) => {
+  const rows = await seedBulkThreads(100);
+  const { db, sizes } = trackThreadReadBatches();
+  const [first, ...rest] = rows;
+  const last = rest.pop();
+  const updated = rows.slice(0, count);
+  if (count === 99) {
+    await env.DB.prepare("UPDATE channel_messages SET parent_id = ?1 WHERE org_id = ?2 AND id = ?3")
+      .bind(first.thread, ORG, last.reply).run();
+    updated[0] = { ...first, at: last.at };
+  }
+  const items = [first, ...rest.reverse(), last].map(({ reply }) => `m:${reply}`);
+  const response = await bulkRead({ channel: "activity", items }, db);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    items,
+    threads: updated.map(({ thread, at }) => ({ thread, lastReadAt: at, readVersion: 1 })),
+  });
   expect(sizes).toEqual([count]);
 });
 

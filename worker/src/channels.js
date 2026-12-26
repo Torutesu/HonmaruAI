@@ -1019,12 +1019,13 @@ export async function markActivitySeen(db, orgId, login, keys) {
 export async function readThreadsSeenInActivity(db, orgId, login, keys) {
   const ids = [...new Set(keys.filter((k) => k.startsWith("m:")).map((k) => k.slice(2)))];
   if (!ids.length) return [];
-  // Only replies this person can read: a name sent here moves nothing else.
-  const marks = ids.map((_, i) => `?${i + 3}`).join(", ");
+  // Bind all IDs together to stay within D1's limit, then look up only those messages.
   const { results } = await db.prepare(
-    `SELECT m.parent_id AS parent_id, MAX(m.created_at) AS at FROM channel_messages m
-      WHERE m.org_id = ?1 AND ${VISIBLE} AND m.id IN (${marks}) AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL GROUP BY m.parent_id`
-  ).bind(orgId, login, ...ids).all();
+    `SELECT m.parent_id AS parent_id, MAX(m.created_at) AS at
+       FROM json_each(?3) AS item CROSS JOIN channel_messages m ON m.id = item.value AND m.org_id = ?1
+      WHERE ${VISIBLE} AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL
+      GROUP BY m.parent_id ORDER BY m.parent_id`
+  ).bind(orgId, login, JSON.stringify(ids)).all();
   return markThreadsRead(db, orgId, login, (results || []).map(({ parent_id, at }) => ({ thread: parent_id, at })));
 }
 
