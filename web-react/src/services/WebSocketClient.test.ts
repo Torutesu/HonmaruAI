@@ -65,6 +65,111 @@ async function connectedClient(userId = 'user-alice', { snapshot = true } = {}) 
   return { client, socket }
 }
 
+describe('reconnect resync', () => {
+  const snapshot = { type: 'STATE_SNAPSHOT', snapshot: { cardsById: {} } }
+
+  async function openRetry() {
+    const count = FakeWebSocket.instances.length
+    await vi.advanceTimersToNextTimerAsync()
+    expect(FakeWebSocket.instances).toHaveLength(count + 1)
+    const socket = FakeWebSocket.instances[count]
+    socket.onopen?.()
+    return socket
+  }
+
+  it('asks for room history once after the relay accepts a slow reconnect', async () => {
+    vi.useFakeTimers()
+    const { client, socket } = await connectedClient(undefined, { snapshot: false })
+    const resync = vi.fn()
+    client.onReconnectResync = resync
+    socket.emit(snapshot)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(resync).not.toHaveBeenCalled()
+
+    socket.close()
+    const next = await openRetry()
+    await vi.advanceTimersByTimeAsync(750)
+    next.emit({ type: 'STATE_SNAPSHOT', snapshot: {} })
+    expect(resync).not.toHaveBeenCalled()
+    next.emit(snapshot)
+    expect(resync).toHaveBeenCalledTimes(1)
+    next.emit(snapshot)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(resync).toHaveBeenCalledTimes(1)
+    client.disconnect()
+  })
+
+  it('falls back once without a snapshot, then fills any remaining gap after a late join', async () => {
+    vi.useFakeTimers()
+    const { client, socket } = await connectedClient()
+    const resync = vi.fn()
+    client.onReconnectResync = resync
+    socket.close()
+    const next = await openRetry()
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(resync).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(resync).toHaveBeenCalledTimes(1)
+    next.emit(snapshot)
+    next.emit(snapshot)
+    expect(resync).toHaveBeenCalledTimes(2)
+    client.disconnect()
+  })
+
+  it('waits for a surviving retry after the previous reconnect drops before joining', async () => {
+    vi.useFakeTimers()
+    const { client, socket } = await connectedClient()
+    const resync = vi.fn()
+    client.onReconnectResync = resync
+    socket.close()
+    const dropped = await openRetry()
+    dropped.close()
+    const next = await openRetry()
+
+    dropped.emit(snapshot)
+    dropped.onclose?.()
+    expect(resync).not.toHaveBeenCalled()
+    next.emit(snapshot)
+    expect(resync).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(8000)
+    expect(FakeWebSocket.instances).toHaveLength(3)
+    expect(resync).toHaveBeenCalledTimes(1)
+    client.disconnect()
+  })
+
+  it.each(['workspace switch', 'refusal'])('cancels a pending reconnect resync on %s', async (reason) => {
+    vi.useFakeTimers()
+    const { client, socket } = await connectedClient()
+    const resync = vi.fn()
+    client.onReconnectResync = resync
+    socket.close()
+    const old = await openRetry()
+    const synced = vi.fn()
+    client.onSynced = synced
+
+    if (reason === 'workspace switch') {
+      client.disconnect()
+      const connecting = client.connect('ws://test', 'user-alice', 'other-team')
+      const current = FakeWebSocket.instances[2]
+      current.onopen?.()
+      await connecting
+      old.emit(snapshot)
+      old.onclose?.()
+      current.emit(snapshot)
+    } else {
+      old.onclose?.({ code: 1008 })
+      old.emit(snapshot)
+    }
+
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(resync).not.toHaveBeenCalled()
+    expect(synced).toHaveBeenCalledTimes(reason === 'workspace switch' ? 1 : 0)
+    expect(FakeWebSocket.instances).toHaveLength(reason === 'workspace switch' ? 3 : 2)
+    client.disconnect()
+  })
+})
+
 describe('WebSocketClient', () => {
   it('sends a join message with the given userId/orgId on connect', async () => {
     const { socket } = await connectedClient('user-alice')

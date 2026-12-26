@@ -1,22 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { reconnectWatch, wakeWatch } from './resync'
-
-describe('back online', () => {
-  it('is not the first connect', () => {
-    const back = reconnectWatch()
-    expect(back(true)).toBe(false)
-  })
-
-  it('is a connect after a drop, once', () => {
-    const back = reconnectWatch()
-    back(true)
-    expect(back(false)).toBe(false)
-    // Retries that fail say "not connected" again; still nothing to read.
-    expect(back(false)).toBe(false)
-    expect(back(true)).toBe(true)
-    expect(back(true)).toBe(false)
-  })
-})
+import { wakeWatch } from './resync'
 
 describe('back after a while away', () => {
   it('is a tab visible again after more than a minute hidden', () => {

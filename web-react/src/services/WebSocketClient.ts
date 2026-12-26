@@ -6,6 +6,7 @@ import type { TypingEvent } from '../utils/typing'
 
 const RECONNECT_MIN_MS = 2000
 const RECONNECT_MAX_MS = 30000
+const RECONNECT_RESYNC_WAIT_MS = 2000
 /// A socket can die without closing — a laptop asleep, a Wi-Fi switch — and
 /// then looks connected while nothing arrives: no message, no notification,
 /// no sound, until TCP gives up minutes later. So it is asked every so often
@@ -27,6 +28,7 @@ export class WebSocketClient {
   private lastConnectParams: { url: string; orgId: string; sessionToken?: string } | null = null
   private intentionalDisconnect = false
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private joinResyncTimer: ReturnType<typeof setTimeout> | null = null
   // Grows on each failed retry (2s → 4s → 8s … capped) so a server that is
   // down is not hammered every 2s, and resets to the minimum on a success.
   private reconnectDelay = RECONNECT_MIN_MS
@@ -87,6 +89,9 @@ export class WebSocketClient {
   onRefused?: (message: string, code?: string) => void
   onToolCallResult?: (toolCallId: string, result: any) => void
   onConnectionChange?: (isConnected: boolean) => void
+  /// Room history needs a read after the relay accepts a reconnect. A relay
+  /// that never sends a snapshot still gets one bounded fallback read.
+  onReconnectResync?: () => void
   /// The relay has accepted this socket and sent everything it knows. Until
   /// this fires the feed has nothing to show — not "nothing", nothing yet.
   onSynced?: () => void
@@ -100,6 +105,11 @@ export class WebSocketClient {
     orgId: string = 'core-team',
     sessionToken?: string
   ): Promise<void> {
+    this.disconnect()
+    return this.open(url, userId, orgId, sessionToken, false)
+  }
+
+  private open(url: string, userId: string, orgId: string, sessionToken: string | undefined, reconnecting: boolean): Promise<void> {
     this.intentionalDisconnect = false
     // A fresh connect is a fresh verdict: joining a different workspace after
     // being refused by one must not inherit the refusal.
@@ -120,6 +130,7 @@ export class WebSocketClient {
         this.ws = ws
 
         ws.onopen = () => {
+          if (this.ws !== ws) return
           this.startHeartbeat(ws)
           try {
             const joinPayload = {
@@ -132,6 +143,12 @@ export class WebSocketClient {
               }
             }
             ws.send(JSON.stringify(joinPayload))
+            if (reconnecting) {
+              this.joinResyncTimer = setTimeout(() => {
+                this.joinResyncTimer = null
+                if (this.ws === ws && ws.readyState === WebSocket.OPEN) this.onReconnectResync?.()
+              }, RECONNECT_RESYNC_WAIT_MS)
+            }
             this.onConnectionChange?.(true)
             resolve()
           } catch (error) {
@@ -140,12 +157,20 @@ export class WebSocketClient {
         }
 
         ws.onmessage = (event) => {
+          if (this.ws !== ws) return
           // Anything heard means the socket is alive.
           this.heard()
           if (event.data === 'pong') return
           try {
             const json = JSON.parse(event.data)
+            const wasJoined = this.joined
             this.handleEvent(json)
+            if (reconnecting && !wasJoined && this.joined && this.ws === ws) {
+              // If the fallback ran first, its snapshot could still miss words
+              // sent before the relay accepted us. Read again after the join.
+              this.clearJoinResyncTimer()
+              this.onReconnectResync?.()
+            }
           } catch (error) {
             console.error('Failed to parse message:', error)
           }
@@ -161,7 +186,9 @@ export class WebSocketClient {
         // throws on a missing argument turns a disconnect into an unhandled
         // error instead of a reconnect.
         ws.onclose = (event?: { code?: number; reason?: string }) => {
+          if (this.ws !== ws) return
           this.stopHeartbeat()
+          this.clearJoinResyncTimer()
           this.ws = null
           this.joined = false
           this.onConnectionChange?.(false)
@@ -182,6 +209,11 @@ export class WebSocketClient {
         reject(error)
       }
     })
+  }
+
+  private clearJoinResyncTimer(): void {
+    if (this.joinResyncTimer !== null) clearTimeout(this.joinResyncTimer)
+    this.joinResyncTimer = null
   }
 
   private startHeartbeat(ws: WebSocket): void {
@@ -209,7 +241,14 @@ export class WebSocketClient {
       this.reconnectDelay = RECONNECT_MIN_MS
       try { ws.close() } catch { /* already gone */ }
       // A socket that never got as far as closing still gets a new one.
-      if (this.ws === ws) { this.ws = null; this.joined = false; this.onConnectionChange?.(false); this.scheduleReconnect() }
+      if (this.ws === ws) {
+        this.stopHeartbeat()
+        this.clearJoinResyncTimer()
+        this.ws = null
+        this.joined = false
+        this.onConnectionChange?.(false)
+        this.scheduleReconnect()
+      }
     }, SILENT_DEADLINE_MS)
   }
 
@@ -246,7 +285,7 @@ export class WebSocketClient {
     this.reconnectDelay = Math.min(Math.max(this.reconnectDelay * 2, RECONNECT_MIN_MS), RECONNECT_MAX_MS)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
-      this.connect(url, userId, orgId, sessionToken).catch(() => {
+      this.open(url, userId, orgId, sessionToken, true).catch(() => {
         // onclose (fired by the failed attempt) schedules the next retry —
         // nothing further to do here.
       })
@@ -256,14 +295,15 @@ export class WebSocketClient {
   disconnect(): void {
     this.intentionalDisconnect = true
     this.stopHeartbeat()
+    this.clearJoinResyncTimer()
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
-    if (this.ws) {
-      this.ws.close()
-      this.ws = null
-    }
+    const ws = this.ws
+    this.ws = null
+    this.joined = false
+    ws?.close()
   }
 
   /// Now, by the relay's clock.
