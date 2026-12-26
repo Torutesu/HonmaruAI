@@ -1060,6 +1060,9 @@ const inboxThreadScope = (slot) => `AND m.id IN (
   SELECT id FROM channel_messages WHERE org_id = ?1 AND parent_id = ?${slot}
   UNION ALL SELECT ?${slot})`;
 
+// Preserve the workspace parent-index scan order within each timestamp.
+const inboxTieOrder = "m.parent_id, m.rowid";
+
 export async function replyInboxDeliveries(db, orgId, row, members, logins) {
   const parentId = row.parent_id;
   const readers = members.filter(member => !String(member.login).startsWith("agent:") && (!logins || logins.includes(member.login)));
@@ -1101,11 +1104,12 @@ export async function replyInboxDeliveries(db, orgId, row, members, logins) {
 /// said anywhere you can read — the last 30 days, newest first.
 export async function activityFeed(db, orgId, login, members, { days = 30, limit = 60, parentId = null } = {}) {
   const since = new Date(Date.now() - days * 86400000).toISOString();
-  // A single-thread refresh starts from its IDs even without planner stats.
-  // Otherwise SQLite can walk the workspace's whole recent window for it.
+  // A single-thread refresh seeks to recent live replies and checks the root
+  // by ID. Keep the root out of the reply branch even for a self-linked row.
   const messages = parentId
     ? `(SELECT id FROM channel_messages WHERE org_id = ?1 AND parent_id = ?4
-        UNION SELECT ?4) wanted CROSS JOIN channel_messages m ON m.id = wanted.id`
+          AND deleted_at IS NULL AND created_at >= ?3 AND id IS NOT ?4
+        UNION ALL SELECT ?4) wanted CROSS JOIN channel_messages m ON m.id = wanted.id`
     : "channel_messages m";
   const [recent, mine, read, kw, left] = await Promise.all([
     db.prepare(
@@ -1114,7 +1118,7 @@ export async function activityFeed(db, orgId, login, members, { days = 30, limit
          FROM ${messages} LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND ${VISIBLE} AND m.deleted_at IS NULL AND m.created_at >= ?3
           AND (m.author_login IS NULL OR m.author_login != ?2)
-        ORDER BY m.created_at DESC, m.rowid DESC LIMIT 500`
+        ORDER BY m.created_at DESC, ${inboxTieOrder} LIMIT 500`
     ).bind(orgId, login, since, ...(parentId ? [parentId] : [])).all(),
     db.prepare(
       `SELECT DISTINCT COALESCE(m.parent_id, m.id) AS thread FROM channel_messages m
@@ -1278,7 +1282,7 @@ export async function threadsFor(db, orgId, login, members, { days = 30, limit =
       `SELECT m.*, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name FROM channel_messages m LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND ${VISIBLE} AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL AND m.created_at >= ?3
           ${parentId ? "AND m.parent_id = ?4" : ""}
-        ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1000`
+        ORDER BY m.created_at DESC, ${parentId ? "m.rowid DESC" : inboxTieOrder} LIMIT 1000`
     ).bind(orgId, login, since, ...(parentId ? [parentId] : [])).all(),
     db.prepare(
       `SELECT DISTINCT COALESCE(m.parent_id, m.id) AS thread FROM channel_messages m

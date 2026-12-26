@@ -27,7 +27,7 @@ test('inbox reads seek to the workspace window or one thread', async () => {
     const { results } = await env.DB.prepare('EXPLAIN QUERY PLAN ' + sql).bind(...args).all();
     const plan = results.map(row => row.detail).join('\n');
     expect(plan).toMatch(/idx_channel_messages_live_recent \(org_id=\? AND created_at>\?\)/);
-    expect(plan).not.toMatch(/B-TREE FOR .*ORDER BY/);
+    expect(plan).not.toContain('B-TREE FOR ORDER BY');
   }
   recent.length = 0;
   await activityFeed(db, org, 'alice', members, { parentId: 'root' });
@@ -38,6 +38,7 @@ test('inbox reads seek to the workspace window or one thread', async () => {
     return results.map(row => row.detail).join('\n');
   }));
   expect(activity).toMatch(/SEARCH m USING INDEX sqlite_autoindex_channel_messages_1 \(id=\?\)/);
+  expect(activity).toMatch(/idx_channel_thread_page \(org_id=\? AND parent_id=\? AND created_at>\?\)/);
   expect(threads).toMatch(/idx_channel_thread_page \(org_id=\? AND parent_id=\? AND created_at>\?\)/);
 });
 
@@ -59,13 +60,52 @@ test('inbox caps retain visible older replies and order timestamp ties by insert
   ]);
 
   const feed = await activityFeed(env.DB, org, 'alice', members);
-  expect(feed.items.map(item => item.message.id)).toEqual(['a-second', 'z-first']);
+  expect(feed.items.map(item => item.message.id)).toEqual(['z-first', 'a-second']);
   const threads = await threadsFor(env.DB, org, 'alice', members);
   expect(threads).toHaveLength(1);
   expect(threads[0].parent.id).toBe('root');
-  expect(threads[0].replies.map(reply => reply.id)).toEqual(['z-first', 'a-second']);
+  expect(threads[0].replies.map(reply => reply.id)).toEqual(['a-second', 'z-first']);
   expect(threads[0].replyCount).toBe(2);
   expect(await activityFeed(env.DB, org, 'alice', members, { parentId: 'root' })).toEqual(feed);
   expect((await activityFeed(env.DB, org, 'alice', members, { parentId: 'closed-root' })).items).toEqual([]);
   expect(await threadsFor(env.DB, org, 'alice', members, { parentId: 'closed-root' })).toEqual([]);
+
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO users(github_id,login,name,created_at) VALUES ('guest-id','alice','Alice',?1)").bind(at),
+    env.DB.prepare("INSERT INTO memberships(org_id,user_github_id,role,created_at) VALUES (?1,'guest-id','guest',?2)").bind(org, at),
+  ]);
+  expect((await activityFeed(env.DB, org, 'alice', members)).items).toEqual([]);
+  expect(await threadsFor(env.DB, org, 'alice', members)).toEqual([]);
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?1,'b:open','alice',?2)").bind(org, at).run();
+  expect(await activityFeed(env.DB, org, 'alice', members)).toEqual(feed);
+  expect(await threadsFor(env.DB, org, 'alice', members)).toEqual(threads);
+
+  await env.DB.prepare("UPDATE channel_messages SET deleted_at=?2 WHERE org_id=?1 AND id='z-first'").bind(org, newer).run();
+  expect((await activityFeed(env.DB, org, 'alice', members)).items.map(item => item.message.id)).toEqual(['a-second']);
+  expect((await threadsFor(env.DB, org, 'alice', members))[0].replyCount).toBe(1);
+});
+
+test('timestamp ties at both inbox caps favor earlier rows within the first parent', async () => {
+  const at = new Date(Date.now() - 30_000).toISOString();
+  const older = new Date(Date.now() - 60_000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at,parent_id) VALUES
+      ('a-root',?1,'b:open','bob','Starter',?2,NULL),
+      ('z-root',?1,'b:open','bob','Starter',?2,NULL),
+      ('z-reply',?1,'b:open','bob','@Alice in another thread',?3,'z-root')`).bind(org, older, at),
+    env.DB.prepare(`WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<1002)
+      INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at,parent_id)
+      SELECT 'a-'||i,?1,'b:open','bob',CASE WHEN i IN (1,500,501,1000,1001) THEN '@Alice' ELSE 'Reply' END,?2,'a-root'
+      FROM n ORDER BY i`).bind(org, at),
+  ]);
+
+  for (const options of [{}, { parentId: 'a-root' }]) {
+    const feed = await activityFeed(env.DB, org, 'alice', members, options);
+    expect(feed.items.map(item => item.message.id)).toEqual(['a-1', 'a-500']);
+  }
+  const threads = await threadsFor(env.DB, org, 'alice', members);
+  expect(threads.map(thread => thread.parent.id)).toEqual(['a-root']);
+  expect(threads[0].replies.map(reply => reply.id)).toEqual(['a-2', 'a-1']);
+  const scoped = await threadsFor(env.DB, org, 'alice', members, { parentId: 'a-root' });
+  expect(scoped[0].replies.map(reply => reply.id)).toEqual(['a-1001', 'a-1002']);
 });

@@ -141,6 +141,7 @@ async function measure(db, name, run) {
   const expected = await run(adapter);
   if (name === 'threads') assert(expected.length > 0, 'Expected participating threads in the fixture');
   const sqlCpu = [];
+  const recentSqlCpu = [];
   const wall = [];
   for (let i = 0; i < samples; i++) {
     calls = [];
@@ -148,10 +149,13 @@ async function measure(db, name, run) {
     const result = await run(adapter);
     wall.push(performance.now() - start);
     sqlCpu.push(calls.reduce((sum, call) => sum + call.cpu, 0));
+    const recent = calls.filter(({ sql }) => /LIMIT (500|1000)$/.test(sql));
+    if (recent.length) recentSqlCpu.push(recent.reduce((sum, call) => sum + call.cpu, 0));
     assert.deepEqual(result, expected);
   }
   console.log(name, JSON.stringify({
     sqlCpuMs: rounded(median(sqlCpu)),
+    ...(recentSqlCpu.length && { recentSqlCpuMs: rounded(median(recentSqlCpu)) }),
     wallMs: rounded(median(wall)),
     statements: calls.length,
     resultHash: createHash('sha256').update(JSON.stringify(expected)).digest('hex').slice(0, 12),
@@ -215,5 +219,11 @@ for (const size of sizes) {
   await measure(db, 'reply page', d => listThread(d, org, 'b:room-0', 'long', 'viewer', 'b:room-0', members, { limit: 50 }));
   await measure(db, 'room directory', d => roomThreads(d, org, 'b:room-0', 'viewer', 'b:room-0', members));
   writes(db, size);
+  if (!selected || selected.includes('scoped activity with older replies')) {
+    db.exec(`INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at,parent_id)
+      SELECT 'old-'||n,'fixture','b:room-0','writer','old reply','2020-01-01','long' FROM numbers`);
+    if (analyzed) db.exec('ANALYZE');
+    await measure(db, 'scoped activity with older replies', d => activityFeed(d, org, 'viewer', members, { parentId: 'long' }));
+  }
   db.close();
 }

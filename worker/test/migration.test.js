@@ -442,7 +442,7 @@ test('a deploy builds the recent inbox index on legacy messages', async () => {
   await env.DB.exec("INSERT INTO channel_messages(id,org_id,channel,body,created_at) VALUES('old','legacy-org','b:general','Keep this message','2026-01-01')");
   await applyDeploy(env.DB);
   await applyDeploy(env.DB);
-  const recent = "SELECT id FROM channel_messages WHERE org_id=?1 AND deleted_at IS NULL AND created_at>=?2 ORDER BY created_at DESC,rowid DESC LIMIT 500";
+  const recent = "SELECT id FROM channel_messages WHERE org_id=?1 AND deleted_at IS NULL AND created_at>=?2 ORDER BY created_at DESC,parent_id,rowid LIMIT 500";
   const args = ['legacy-org', '2026-01-01'];
   expect(await env.DB.prepare(recent).bind(...args).first()).toEqual({ id: 'old' });
   const { results } = await env.DB.prepare('EXPLAIN QUERY PLAN ' + recent).bind(...args).all();
