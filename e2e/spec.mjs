@@ -1151,21 +1151,41 @@ await step('the inbox says what today looks like and narrows by a chip', async (
   if (after !== before) throw new Error(`un-narrowing did not restore the rows: ${before} → ${after}`)
 })
 
+await step('a first visit through an app link can reopen offline', async () => {
+  const context = await browser.newContext({ locale: 'en-US' })
+  const address = `${WEB}/?e2eOfflineInstall=1`
+  try {
+    const first = await context.newPage()
+    const online = await first.goto(address, { waitUntil: 'load' })
+    if (!online?.ok() || online.fromServiceWorker()) throw new Error('expected an uncontrolled first visit')
+    await first.waitForSelector('.screen.welcome', { timeout: 15000 })
+    await first.waitForFunction(() => navigator.serviceWorker.controller?.state === 'activated')
+    await first.close()
+    await context.setOffline(true)
+    const restart = await context.newPage()
+    const offline = await restart.goto(address, { waitUntil: 'load' })
+    if (!offline?.ok() || !offline.fromServiceWorker()) {
+      throw new Error(`first offline reopen returned HTTP ${offline?.status() ?? 'unknown'}`)
+    }
+    await restart.waitForSelector('.screen.welcome', { timeout: 10000 })
+  } finally {
+    await context.close()
+  }
+})
+
 // The shell opens with no network: the page, its script and its styles come
 // from the service worker's cache, and the feed says it is reconnecting
 // rather than the browser saying there is no internet.
 await step('the app opens offline', async () => {
   const d = desk.pages()[0]
   await d.evaluate(() => { location.hash = '#/feed' })
-  await d.waitForFunction(async () => {
-    const reg = await navigator.serviceWorker.getRegistration('/')
-    return Boolean(reg && reg.active) && Boolean(await caches.match('/'))
-  }, null, { timeout: 20000 }).catch(() => { throw new Error('the service worker did not take the shell') })
+  await d.waitForFunction(() => navigator.serviceWorker.controller?.state === 'activated', null, { timeout: 20000 })
+    .catch(() => { throw new Error('the service worker did not activate') })
   await desk.setOffline(true)
   try {
-    await d.reload({ waitUntil: 'load' })
+    const offline = await d.reload({ waitUntil: 'load' })
     await d.waitForSelector('.tabbar', { timeout: 20000 })
-      .catch(() => { throw new Error('offline, the shell did not open') })
+      .catch(() => { throw new Error(`offline, the shell did not open (HTTP ${offline?.status() ?? 'unknown'}, service worker ${offline?.fromServiceWorker() ?? false})`) })
     // The last snapshot is still here to read, and the toast says offline
     // in words rather than "[object Event]".
     await d.waitForSelector('.inbox-row', { timeout: 10000 })
@@ -1178,8 +1198,8 @@ await step('the app opens offline', async () => {
     await d.screenshot({ path: `${SHOTS}/20d-offline.png` })
   } finally {
     await desk.setOffline(false)
+    await d.reload({ waitUntil: 'load' })
   }
-  await d.reload({ waitUntil: 'load' })
   await d.waitForSelector('.workbench .card-title, .page-empty', { timeout: 25000 })
 })
 
