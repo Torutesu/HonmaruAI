@@ -167,6 +167,51 @@ test('a mixed index preserves its valid draft keys and sign-out touches only dra
   assert.deepEqual([...disk], [['unrelated.storage', 'keep']])
 })
 
+test('sign-out hides the previous draft on restart while its deletion is still pending', async () => {
+  const { draft, disk, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'previous account')
+  const [key] = JSON.parse(disk.get(indexKey))
+  const deleting = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  intercept(async (operation, id) => {
+    if (operation === 'delete' && id === key) {
+      deleting.resolve()
+      await finish.promise
+      throw new Error('delete unavailable')
+    }
+  })
+
+  const clear = draft.clearDrafts()
+  await deleting.promise
+  const duringCleanup = await fresh().loadDraft('org', 'room')
+  finish.resolve()
+  await clear
+  assert.equal(duringCleanup, '')
+  assert.equal(disk.get(key), 'previous account')
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+
+  const next = fresh()
+  await next.saveDraft('org', 'room', 'new account')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'new account')
+})
+
+test('sign-out revokes the index when storage rejects reading it or silently drops deletion', async () => {
+  for (const failure of ['read', 'delete']) {
+    const { draft, disk, fresh, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'previous account')
+    const [key] = JSON.parse(disk.get(indexKey))
+    intercept((operation, id) => {
+      if (failure === 'read' && operation === 'get' && id === indexKey) throw new Error('index unreadable')
+      if (failure === 'delete' && operation === 'delete') return 'drop'
+    })
+
+    await fresh().clearDrafts()
+    intercept(undefined)
+    assert.equal(disk.get(key), 'previous account')
+    assert.equal(await fresh().loadDraft('org', 'room'), '')
+  }
+})
+
 test('storage errors keep the index available for a later sign-out cleanup', async () => {
   const { draft, disk, fresh, intercept } = setup()
   await draft.saveDraft('org', 'room', 'old')
@@ -188,7 +233,7 @@ test('storage errors keep the index available for a later sign-out cleanup', asy
   assert.equal(disk.size, 2)
 
   intercept((operation, id) => {
-    if (operation === 'delete' && id === key) throw new Error('delete unavailable')
+    if (operation === 'delete' || (operation === 'set' && id === indexKey)) throw new Error('storage unavailable')
   })
   await draft.clearDrafts()
   assert.equal(await draft.loadDraft('org', 'room'), '')

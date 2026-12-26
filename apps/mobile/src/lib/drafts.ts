@@ -91,17 +91,27 @@ async function write(key: string, text: string): Promise<void> {
 
 /// Signing out: this account's words are not the next person's.
 export function clearDrafts(): Promise<void> {
+  const knownKeys = [...current.keys()]
   current.clear()
   pending.clear()
   cleanup = line.then(async () => {
-    let cleared = true
-    for (const key of await index()) {
-      await SecureStore.deleteItemAsync(key).catch(() => { cleared = false })
-    }
-    // Keep the index if deletion fails so the next cleanup can retry.
-    if (cleared) await SecureStore.deleteItemAsync(INDEX_KEY)
-    return cleared
+    const keys = await index().catch(() => knownKeys)
+    // Revoke access before deleting items. A restart during cleanup must
+    // leave any remaining values outside the index used by fresh readers.
+    const revoked = await revokeIndex().catch(() => false)
+    for (const key of keys) await SecureStore.deleteItemAsync(key).catch(() => {})
+    return revoked
   }).catch(() => false)
   line = cleanup.then(() => {})
   return line
+}
+
+async function revokeIndex(): Promise<boolean> {
+  await SecureStore.deleteItemAsync(INDEX_KEY).catch(() => {})
+  if (await SecureStore.getItemAsync(INDEX_KEY).catch(() => undefined) === null) return true
+
+  // SecureStore can report success even when a native deletion was dropped.
+  await SecureStore.setItemAsync(INDEX_KEY, '[]')
+  const stored = await SecureStore.getItemAsync(INDEX_KEY)
+  return stored === null || stored === '[]'
 }
