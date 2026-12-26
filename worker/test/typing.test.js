@@ -144,6 +144,32 @@ test("when the first lookup of a private channel fails, nobody hears its typing"
   expect(r.sent).toEqual([]);
 });
 
+test("private room typing uses the audience after a slow typist lookup", async () => {
+  const r = recorder();
+  const held = slow(env.DB);
+  let markLookupStarted;
+  const lookupStarted = new Promise((resolve) => { markLookupStarted = resolve; });
+  held.hold();
+  r.db = {
+    prepare(sql) {
+      if (!/\bJOIN users\b/.test(sql)) return env.DB.prepare(sql);
+      markLookupStarted();
+      return held.db.prepare(sql);
+    },
+  };
+
+  const typed = handleTyping(r, as("toru", "3001"), "typing", { channel: "b:payroll" });
+  try {
+    await lookupStarted;
+    await env.DB.prepare("UPDATE conversation_members SET login = 'kenji' WHERE org_id = ?1 AND channel = 'b:payroll' AND login = 'mika'").bind(ORG).run();
+  } finally {
+    held.release();
+    await typed;
+  }
+
+  expect(r.sent.map((s) => s.to)).toEqual(["kenji"]);
+});
+
 test("a typing held up by a slow query does not land after the stop that followed it", async () => {
   const r = recorder();
   const held = slow(env.DB);

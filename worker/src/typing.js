@@ -58,12 +58,14 @@ export async function handleTyping(relay, att, type, payload) {
   try {
     // Rooms resolve access and recipient views without a workspace roster.
     const members = payload.channel.startsWith("b:") ? undefined : await listMembers(relay.db, orgId, att.githubId);
+    const me = members ? members.find((m) => m.login === att.userId) : await findRoomTypist(relay.db, att);
+    if (!me) return;
+    // Read room access after looking up the typist so a change while that
+    // lookup is pending is reflected in the audience.
     const resolved = await resolveChannel(relay.db, orgId, { login: att.userId, github_id: att.githubId }, payload.channel, members);
     // Nothing the typist may read — or a conversation with an agent, which
     // has nobody else in it.
     if (!resolved || resolved.kind === "agent") return;
-    const me = members ? members.find((m) => m.login === att.userId) : await findRoomTypist(relay.db, att);
-    if (!me) return;
     // Overtaken while it waited: what came after it is what is true now.
     if (newest.get(place) !== mine) return;
     const event = (view) => customEvent("typing", {
