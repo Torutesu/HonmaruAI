@@ -8,6 +8,9 @@
 #   scripts/verify.sh --quick    skip the Worker suite (~45 min on one machine;
 #                                CI runs it in four shards)
 #
+# Add --serial-vitest to run one Vitest file at a time on a busy machine.
+# This keeps file isolation and leaves the other test runners unchanged.
+#
 # Stops at the first failure and says which part failed.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,6 +20,7 @@ for arg in "$@"; do
   case "$arg" in
     --e2e) e2e=1 ;;
     --quick) quick=1 ;;
+    --serial-vitest) export VITEST_MAX_WORKERS=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
