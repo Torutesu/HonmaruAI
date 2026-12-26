@@ -100,14 +100,18 @@ export async function scheduleFollowup(db, { orgId, channel, threadId = null, ag
 const statusFilter = (param) => `(${param} = 'all' OR status = ${param} OR (${param} = 'scheduled' AND status = 'running'))`;
 
 export async function listFollowups(db, orgId, { channel, agentId, status = "scheduled", viewerId } = {}) {
+  if (!viewerId) return [];
   const { results } = await db.prepare(`SELECT * FROM hx_followups
     WHERE org_id = ?1 AND ${statusFilter('?2')} AND (?3 IS NULL OR channel = ?3)
       AND (?4 IS NULL OR agent_id = ?4)
     ORDER BY due_at, id LIMIT ?5`)
     .bind(orgId, status, channel || null, agentId || null, channel ? -1 : 200).all();
   const visible = [];
+  // Match history: one current access decision per conversation in this list.
+  const access = new Map();
   for (const row of results || []) {
-    if (viewerId && await mayUseConversation(db, orgId, viewerId, row.channel)) visible.push(pub(row));
+    if (!access.has(row.channel)) access.set(row.channel, await mayUseConversation(db, orgId, viewerId, row.channel));
+    if (access.get(row.channel)) visible.push(pub(row));
   }
   return visible;
 }
