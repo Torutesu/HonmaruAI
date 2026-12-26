@@ -198,6 +198,18 @@ export function jamState(peers, members, meta) {
 /// DM's two, a group's people, a private channel's members.
 const audienceOf = (relay, orgId, key) => closedAudience(relay.db, orgId, key);
 
+// Room keys are the same for every reader. Use the resolved audience and
+// current attachments in one pass without yielding between checks and sends.
+function sendNamedRoomEvent(relay, orgId, logins, event) {
+  if (!logins.length) return;
+  const recipients = new Set(logins);
+  const text = JSON.stringify(event);
+  for (const ws of relay.state.getWebSockets()) {
+    const att = ws.deserializeAttachment();
+    if (relay.constructor.listening(att, orgId) && recipients.has(att.userId)) relay.constructor.deliver(ws, text);
+  }
+}
+
 async function announceState(relay, orgId, key, members, exclude, permitted = () => true) {
   const meta = await relay.state.storage.get(STORE(orgId, key));
   const state = jamState(jamPeers(relay.state.getWebSockets(), orgId, key, exclude), members, meta);
@@ -205,6 +217,10 @@ async function announceState(relay, orgId, key, members, exclude, permitted = ()
   if (!permitted()) return state;
   if (!logins) {
     relay.broadcast(orgId, customEvent("jam_state", { channel: key, ...state }), exclude);
+    return state;
+  }
+  if (key.startsWith("b:")) {
+    sendNamedRoomEvent(relay, orgId, logins, customEvent("jam_state", { channel: key, ...state }));
     return state;
   }
   for (const login of logins) {
@@ -256,6 +272,7 @@ async function tellAudience(relay, orgId, key, members, make, exclude, permitted
   // socket which left or was removed while the lookup was in progress.
   if (!permitted()) return;
   if (!logins) { relay.broadcast(orgId, make(key), exclude); return; }
+  if (key.startsWith("b:")) { sendNamedRoomEvent(relay, orgId, logins, make(key)); return; }
   for (const login of logins) {
     const view = viewOf(key, login, members);
     if (view) relay.sendTo(orgId, login, make(view));

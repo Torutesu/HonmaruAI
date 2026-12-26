@@ -2,7 +2,9 @@ import { env } from "cloudflare:test";
 import { beforeEach, expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import { joined, message, until } from "./helpers.js";
-import { jamState, iceServers, transcriptMessage } from "../src/jam.js";
+import { handleJamMessage, jamState, iceServers, leaveJam, transcriptMessage } from "../src/jam.js";
+import { OrgRelay } from "../src/relay.js";
+import { createSession, removeBusiness, upsertMembership, upsertUser } from "../src/db.js";
 
 // A Jam: the relay introduces the browsers in it and passes their offers,
 // answers and candidates between them; everyone who can see the channel is
@@ -14,7 +16,6 @@ const custom = (name, pred = () => true) => (m) => m.type === "CUSTOM" && m.name
 beforeEach(async () => {
   await env.DB.exec(schemaSql.replace(/\n/g, " "));
   await env.DB.exec("DELETE FROM channel_messages;");
-  const { createSession, upsertUser, upsertMembership } = await import("../src/db.js");
   await upsertUser(env.DB, { githubId: "2001", login: "toru", name: "Toru", avatarUrl: null, locale: "ja" });
   await upsertUser(env.DB, { githubId: "2002", login: "mika", name: "Mika", avatarUrl: null, locale: "en" });
   await upsertUser(env.DB, { githubId: "2003", login: "kenji", name: "Kenji", avatarUrl: null, locale: "en" });
@@ -22,6 +23,70 @@ beforeEach(async () => {
   globalThis.__jamT = await createSession(env.DB, "2001", "gho_1");
   globalThis.__jamM = await createSession(env.DB, "2002", "gho_2");
   globalThis.__jamK = await createSession(env.DB, "2003", "gho_3");
+});
+
+test.each(["public with guests", "private", "deleted"])("named Jam delivery in a %s room scans sockets at most once for delivery", async (room) => {
+  const channel = "b:audience";
+  const since = new Date().toISOString();
+  const isPrivate = room !== "public with guests";
+  await env.DB.prepare("INSERT INTO businesses (org_id, slug, name, private, created_at) VALUES (?, 'audience', 'Audience', ?, ?)")
+    .bind(ORG, Number(isPrivate), since).run();
+  await upsertMembership(env.DB, ORG, "2002", "guest");
+  await upsertUser(env.DB, { githubId: "2004", login: "guest", name: "Guest" });
+  await upsertMembership(env.DB, ORG, "2004", "guest");
+  for (const login of ["toru", "mika"]) {
+    await env.DB.prepare("INSERT INTO conversation_members (org_id, channel, login, added_at) VALUES (?, ?, ?, ?)")
+      .bind(ORG, channel, login, since).run();
+  }
+  const deleted = room === "deleted";
+  if (deleted) expect(await removeBusiness(env.DB, ORG, "audience", { actorId: "2001", createdAt: since, wasPrivate: true })).toBeTruthy();
+
+  function socket(userId, extra = {}, readyState = 1) {
+    let attachment = { orgId: ORG, userId, authed: true, ...extra };
+    const events = [];
+    return {
+      events, readyState,
+      deserializeAttachment: () => structuredClone(attachment),
+      serializeAttachment: (value) => { attachment = structuredClone(value); },
+      send: (text) => events.push(JSON.parse(text)),
+    };
+  }
+  const actor = socket("toru", { githubId: "2001", jam: { key: channel, peerId: "host", since } });
+  const actorOtherDevice = socket("toru");
+  const invited = socket("mika", { guest: true, jam: { key: channel, peerId: "guest", since } });
+  const dropped = socket("mika", { guest: true });
+  dropped.send = () => { throw new Error("socket closed during delivery"); };
+  const invitedOtherDevice = socket("mika", { guest: true });
+  const member = socket("kenji");
+  const denied = [socket("guest", { guest: true }), socket("mika", { authed: false }),
+    socket("mika", { orgId: "other-workspace" }), socket("mika", { guest: true }, 3), socket("stale-login")];
+  const recipients = [actor, actorOtherDevice, invited, invitedOtherDevice, ...(isPrivate ? [] : [member])];
+  const sockets = [actor, actorOtherDevice, invited, dropped, invitedOtherDevice, member, ...denied];
+  let scans = 0;
+  const relay = new OrgRelay({ storage: { get: async () => null }, getWebSockets: () => { scans++; return sockets; } }, env);
+  for (const [type, payload, name, peerScans] of [
+    ["jam_react", { emoji: "👏" }, "jam_reaction", 0],
+    ["jam_transcript", { text: "Hello" }, "jam_transcript", 0],
+    ["jam_mute", { muted: true }, "jam_state", 1],
+  ]) {
+    scans = 0;
+    for (const ws of sockets) ws.events.length = 0;
+    await handleJamMessage(relay, actor, actor.deserializeAttachment(), type, payload);
+    for (const ws of sockets) {
+      const expected = !deleted && recipients.includes(ws) ? [{ name, value: { channel } }] : [];
+      expect(ws.events).toMatchObject(expected);
+    }
+    expect.soft(scans).toBe(peerScans + Number(!deleted));
+  }
+
+  if (!deleted) {
+    for (const ws of sockets) ws.events.length = 0;
+    await leaveJam(relay, actor, actor.deserializeAttachment());
+    for (const ws of recipients) {
+      expect(ws.events).toMatchObject([{ name: "jam_state", value: { channel, participants: [{ peerId: "guest" }] } }]);
+    }
+    for (const ws of denied) expect(ws.events).toEqual([]);
+  }
 });
 
 test("two people in a Jam are introduced, pass signals, and the channel hears it start and end", async () => {
