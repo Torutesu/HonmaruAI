@@ -126,6 +126,38 @@ test('history applies each input permission and uses the current definition only
   expect((await listRunHistoryPage(trustedDb, org, workflow)).runs).toEqual(trusted);
 });
 
+test.each(['list', 'page'])('%s retries permissions for later runs after a dropped room read', async kind => {
+  await env.DB.batch([...runStatements(1), ...runStatements(2), ...runStatements(3)]);
+  let dropped = false;
+  const db = observeReads(sql => {
+    if (dropped || !sql.includes('SELECT private, created_at FROM businesses')) return;
+    dropped = true;
+    throw new Error('Dropped room read');
+  });
+  const runs = kind === 'list'
+    ? await listRuns(db, org, workflow, 50, viewer)
+    : (await listRunHistoryPage(db, org, workflow, { viewerId: viewer })).runs;
+  expect(dropped).toBe(true);
+  expect(runs.map(run => run.id)).toEqual(['history-run-2', 'history-run-1']);
+});
+
+test.each(['list', 'page'])('%s checks each distinct or legacy definition once', async kind => {
+  await env.DB.batch([
+    ...runStatements(1, { definition: null }),
+    ...runStatements(2, { definition: JSON.stringify({ id: workflow, name: 'Older definition', trigger, steps }) }),
+    ...runStatements(3, { definition: JSON.stringify({ id: workflow, name: 'Newer definition', trigger, steps }) }),
+  ]);
+  let sourceReads = 0;
+  const db = observeReads(sql => {
+    if (sql.includes('FROM hx_workflow_sources')) sourceReads++;
+  });
+  const runs = kind === 'list'
+    ? await listRuns(db, org, workflow, 50, viewer)
+    : (await listRunHistoryPage(db, org, workflow, { viewerId: viewer })).runs;
+  expect(runs.map(run => run.id)).toEqual(['history-run-3', 'history-run-2', 'history-run-1']);
+  expect(sourceReads).toBe(3);
+});
+
 test.each(['list', 'page'])('%s checks a shared snapshot against permission revoked during usage reads', async kind => {
   await env.DB.batch([...runStatements(1), ...runStatements(2), ...runStatements(3)]);
   let revoked = false;
@@ -138,7 +170,7 @@ test.each(['list', 'page'])('%s checks a shared snapshot against permission revo
     ? await listRuns(db, org, workflow, 50, viewer)
     : (await listRunHistoryPage(db, org, workflow, { viewerId: viewer, limit: 2 })).runs;
   expect(revoked).toBe(true);
-  expect(runs.every(run => run.id === 'history-run-3')).toBe(true);
+  expect(runs).toEqual([]);
   expect(await getRun(env.DB, org, 'history-run-3', { viewerId: viewer })).toBeNull();
 });
 

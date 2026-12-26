@@ -1008,21 +1008,25 @@ async function mayViewRunRecord(db, orgId, run, viewerId, cache = createRunAcces
   return true;
 }
 
-async function visibleListedRunRows(db, orgId, rows, viewerId, limit) {
+function shareableRunSnapshot(row) {
+  if (typeof row.definition_snapshot !== 'string') return null;
+  const input = parse(row.input, null);
+  return input?.tableId || input?.records != null ? null : row.definition_snapshot;
+}
+
+async function visibleSnapshotRunRows(db, orgId, rows, viewerId, limit) {
   const visible = [];
   let scanned = 0;
-  let snapshot = null;
-  let accessCache;
+  let accessCache = createRunAccessCache();
   for (const row of rows) {
     scanned++;
-    // Only adjacent identical snapshots can share a decision. Legacy runs
-    // resolve today's definition, and inputs can require their own live checks.
-    const input = parse(row.input, null);
-    const share = typeof row.definition_snapshot === 'string' && !input?.tableId && input?.records == null;
-    if (!share || row.definition_snapshot !== snapshot) accessCache = createRunAccessCache();
-    snapshot = share ? row.definition_snapshot : null;
-    if (await mayViewRunRecord(db, orgId, row, viewerId, accessCache)) visible.push(row);
-    if (visible.length === limit) break;
+    if (await mayViewRunRecord(db, orgId, row, viewerId, accessCache)) {
+      visible.push(row);
+      if (visible.length === limit) break;
+    } else {
+      // A failed permission read can deny this row without denying the next.
+      accessCache = createRunAccessCache();
+    }
   }
   return { visible, scanned };
 }
@@ -1036,12 +1040,25 @@ async function listedRunBatch(db, orgId, rows, revisions, viewerId, limit = rows
   const runs = [];
   let scanned = 0;
   while (scanned < rows.length && runs.length < limit) {
-    const selected = await visibleListedRunRows(db, orgId, rows.slice(scanned), viewerId, limit - runs.length);
+    const row = rows[scanned];
+    const snapshot = shareableRunSnapshot(row);
+    let end = scanned + 1;
+    while (snapshot !== null && end < rows.length && shareableRunSnapshot(rows[end]) === snapshot) end++;
+    if (end === scanned + 1) {
+      // Use the detail path when there is no adjacent permission check to share.
+      const run = await getRun(db, orgId, row.id, { viewerId, revisions });
+      if (run) runs.push(run);
+      scanned = end;
+      continue;
+    }
+
+    const remaining = limit - runs.length;
+    const selected = await visibleSnapshotRunRows(db, orgId, rows.slice(scanned, end), viewerId, remaining);
     scanned += selected.scanned;
     const usage = await workflowRunsUsage(db, orgId, selected.visible.map(row => row.id));
     // A permission can be revoked while usage is read. Use a fresh cache and
     // keep scanning if the recheck removed a row needed to fill the page.
-    const current = await visibleListedRunRows(db, orgId, selected.visible.filter(row => usage.has(row.id)), viewerId, limit - runs.length);
+    const current = await visibleSnapshotRunRows(db, orgId, selected.visible.filter(row => usage.has(row.id)), viewerId, remaining);
     for (const row of current.visible) runs.push({ ...publicRun(row, revisions), usage: usage.get(row.id) });
   }
   return { runs, scanned };
