@@ -7,7 +7,7 @@ import {
 } from "./agui/adapter.js";
 import { toolCallResult, runError, custom as customEvent } from "./agui/events.js";
 import {
-  loadStore, loadJoinStore, saveCard, removeCard, loadContexts, saveContext,
+  loadJoinStore, saveCard, removeCard, loadContexts, saveContext,
   getSession, getCard, getUserByLogin, upsertBusiness, businessSlug, getMemberProfile,
   isOrgMemberLogin,
 } from "./db.js";
@@ -81,6 +81,13 @@ const JOIN_GRACE_MS = 30_000;
 const RECHECK_EVERY_MS = 10 * 60_000;
 /// Each kind of traffic's allowance per window, counted apart.
 const BUDGETS = { chat: MESSAGE_BUDGET, jam: JAM_SIGNAL_BUDGET, typing: TYPING_BUDGET };
+
+async function getDecisionCard(db, orgId, cardId) {
+  // Card IDs on the wire are strings. Match the stored ID exactly.
+  if (typeof cardId !== "string") return null;
+  const card = await getCard(db, orgId, cardId);
+  return card?.id === cardId ? card : null;
+}
 
 export class OrgRelay {
   constructor(state, env) {
@@ -1174,15 +1181,13 @@ export class OrgRelay {
     }
 
     if (type === "rollback") {
-      const target = await getCard(this.db, orgId, payload.cardId);
+      const target = await getDecisionCard(this.db, orgId, payload.cardId);
       if (target && target.recipientUserID !== att.userId) {
         ws.send(JSON.stringify(runError("Only the recipient can undo this decision.")));
         return;
       }
-      const store = await loadStore(this.db, orgId);
-      const before = JSON.parse(JSON.stringify(
-        Object.values(store).flat().find((item) => item.id === payload.cardId) || null
-      ));
+      const store = target ? { [target.recipientUserID]: [target] } : {};
+      const before = target && JSON.parse(JSON.stringify(target));
       const { card, notice } = applyRollback(store, payload.cardId, att.userId);
       await saveCard(this.db, orgId, card);
       await this.log(orgId, {
@@ -1464,18 +1469,18 @@ export class OrgRelay {
   }
 
   async applyAndPublish(orgId, content, toolCallId, actorUserId, actorGithubId) {
-    const store = await loadStore(this.db, orgId);
-    if (actorUserId && content?.cardId) {
-      const target = await getCard(this.db, orgId, content.cardId);
-      if (target && target.recipientUserID !== actorUserId) {
+    const target = await getDecisionCard(this.db, orgId, content?.cardId);
+    if (actorUserId && content?.cardId && target) {
+      if (target.recipientUserID !== actorUserId) {
         throw new Error("Only the recipient can decide this card.");
       }
-      if (target?.workflowApproval && content?.action
+      if (target.workflowApproval && content.action
         && !(await isOrgMemberLogin(this.db, orgId, actorUserId))) {
         throw new Error("Only a current workspace member can decide this workflow approval.");
       }
-      if (target?.dailyReport?.status === "draft") throw new Error(DRAFT_MUST_POST);
+      if (target.dailyReport?.status === "draft") throw new Error(DRAFT_MUST_POST);
     }
+    const store = target ? { [target.recipientUserID]: [target] } : {};
     const out = applyDecision(store, content);
     if (out.removed) {
       await removeCard(this.db, orgId, out.card.id);
