@@ -27,6 +27,10 @@ const call = async (name, args, principal = actor) => {
 };
 const seed = async (key, body, extra = {}) => (await postMessage(env.DB, { orgId, key, authorLogin: 'alex', body, ...extra })).row;
 
+function listWithDb(prepare, args = {}, principal = actor) {
+  return callChatTool({ ...env, DB: { prepare } }, principal, 'list_conversations', args, new Request('https://example.com/mcp'), context);
+}
+
 beforeEach(async () => {
   jobs = [];
   await env.DB.exec(sql.replace(/\n/g, ' '));
@@ -41,6 +45,80 @@ beforeEach(async () => {
   actor = { orgId, githubId: 'mcp-a', login: 'alex', name: 'Alex', tokenId: 'token-a', scopes: ['chat:read', 'chat:write', 'chat:schedule', 'reactions:write', 'channels:write'] };
   actor.tokenId = (await createApiToken(env.DB, { orgId, githubId: actor.githubId, name: 'chat fixture', scopes: actor.scopes })).id;
   other = (await listMembers(env.DB, orgId, 'mcp-a')).find(m => m.login === 'beth');
+});
+
+test('MCP conversation listing reads the roster once for a page of rooms, including with guests', async () => {
+  await upsertMembership(env.DB, orgId, 'mcp-c', 'guest');
+  await upsertBusiness(env.DB, orgId, { name: 'Planning', createdBy: 'mcp-b' });
+  await upsertBusiness(env.DB, orgId, { name: 'Archived', createdBy: 'mcp-b' });
+  await upsertBusiness(env.DB, orgId, { name: 'Deleted', createdBy: 'mcp-b' });
+  await upsertBusiness(env.DB, 'other-workspace', { name: 'Foreign', createdBy: 'mcp-b' });
+  await env.DB.prepare("UPDATE businesses SET archived_at=created_at WHERE org_id=?1 AND slug='archived'").bind(orgId).run();
+  await env.DB.prepare("INSERT INTO hx_room_access(org_id,channel,version,deleted_at) VALUES(?1,'b:deleted',1,'2026-01-01')").bind(orgId).run();
+
+  let rosterReads = 0;
+  const prepare = sql => {
+    if (sql.includes(' AS userId')) rosterReads++;
+    return env.DB.prepare(sql);
+  };
+  const principal = { ...actor, scopes: [...actor.scopes, 'chat:private'] };
+  const page = await listWithDb(prepare, { limit: 3 }, principal);
+  expect(page.structuredContent).toMatchObject({ conversations: [
+    { id: 'b:general', private: false }, { id: 'b:planning', private: false },
+  ] });
+  const next = await listWithDb(prepare, { limit: 3, cursor: page.structuredContent.nextCursor }, principal);
+  expect(next.structuredContent).toMatchObject({ conversations: [{ id: 'b:private', private: true }], nextCursor: null });
+  expect(rosterReads).toBe(2);
+});
+
+test.each([
+  ['archive', "UPDATE businesses SET archived_at=created_at WHERE org_id=?1 AND slug='general'", 'No accessible conversation.'],
+  ['deletion', "INSERT INTO hx_room_access(org_id,channel,version,deleted_at) VALUES(?1,'b:general',1,'2026-01-01')", 'No accessible conversation.'],
+  ['private membership removal', "DELETE FROM conversation_members WHERE org_id=?1 AND channel='b:private' AND login='alex'", 'No accessible conversation.'],
+  ['a room becomes private', "UPDATE businesses SET private=1 WHERE org_id=?1 AND slug='general'", 'This connection requires the chat:private permission.'],
+  ['role change', "UPDATE memberships SET role=' Guest ' WHERE org_id=?1 AND user_github_id='mcp-a'", 'Workspace access is no longer available.'],
+  ['workspace removal', "DELETE FROM memberships WHERE org_id=?1 AND user_github_id='mcp-a'", 'Workspace access is no longer available.'],
+  ['login change', "UPDATE users SET login='renamed' WHERE github_id=(SELECT user_github_id FROM memberships WHERE org_id=?1 AND user_github_id='mcp-a')", 'Workspace access is no longer available.'],
+])('MCP conversation listing denies the page after %s during listing', async (change, update, error) => {
+  const prepare = sql => {
+    const statement = env.DB.prepare(sql);
+    if (!sql.includes('WITH conversations AS')) return statement;
+    return { bind: (...values) => ({ all: async () => {
+      const page = await statement.bind(...values).all();
+      await env.DB.prepare(update).bind(orgId).run();
+      return page;
+    } }) };
+  };
+  const principal = change === 'a room becomes private' ? actor : { ...actor, scopes: [...actor.scopes, 'chat:private'] };
+  await expect(listWithDb(prepare, {}, principal)).rejects.toThrow(error);
+});
+
+test('MCP conversation listing rechecks rooms after a slow DM lookup', async () => {
+  await seed('dm:alex|beth', 'hello');
+  const principal = { ...actor, scopes: [...actor.scopes, 'chat:dm', 'chat:private'] };
+  expect(await call('list_conversations', { type: 'dm' }, principal)).toEqual({
+    conversations: [{ id: `dm:${other.ref}`, name: 'beth', type: 'dm', private: false }], nextCursor: null,
+  });
+
+  let rosterReads = 0;
+  const prepare = sql => {
+    const statement = env.DB.prepare(sql);
+    if (!sql.includes(' AS userId') || ++rosterReads !== 2) return statement;
+    return { bind: (...values) => ({ all: async () => {
+      await env.DB.prepare("DELETE FROM conversation_members WHERE org_id=?1 AND channel='b:private' AND login='alex'").bind(orgId).run();
+      return statement.bind(...values).all();
+    } }) };
+  };
+  await expect(listWithDb(prepare, {}, principal)).rejects.toThrow('No accessible conversation.');
+});
+
+test('MCP conversation listing fails closed when the room authorization read drops', async () => {
+  const dropped = new Error('Room authorization read dropped');
+  const prepare = sql => {
+    if (sql.includes('WITH member AS')) throw dropped;
+    return env.DB.prepare(sql);
+  };
+  await expect(listWithDb(prepare, { type: 'channel' })).rejects.toBe(dropped);
 });
 
 test('MCP Room discovery is public-only and join/leave change the token owner membership without adding an Agent', async () => {
