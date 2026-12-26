@@ -1098,12 +1098,22 @@ export async function replyInboxDeliveries(db, orgId, row, members, logins) {
 
 function mentionMatcherFor(members, login) {
   const viewer = members.filter(member => member.login === login);
+  const matches = new Map();
   return (body, roomLogins) => {
     if (!body || !viewer.length) return false;
     const options = { online: NOBODY, roomLogins };
+    if (!resolveMentions(body, viewer, options).length) return false;
+
+    // Room mentions depend on the audience of each message.
+    const tokens = mentionTokens(body);
+    const token = tokens.length === 1 && !isRoomMention(tokens[0]) ? tokens[0] : null;
+    const cached = token === null ? undefined : matches.get(token);
+    if (cached !== undefined) return cached;
+
     // Another member can win a name match by appearing earlier in the roster.
-    return resolveMentions(body, viewer, options).length > 0
-      && resolveMentions(body, members, options).some(member => member.login === login);
+    const matched = resolveMentions(body, members, options).some(member => member.login === login);
+    if (token !== null && matches.size < 64) matches.set(token, matched);
+    return matched;
   };
 }
 

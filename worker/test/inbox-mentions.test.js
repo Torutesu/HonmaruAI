@@ -29,6 +29,18 @@ test.each([
   expect(readName).not.toHaveBeenCalled();
 });
 
+test.each([
+  ["Activity", async (members) => (await activityFeed(env.DB, orgId, login, members)).items.map(({ message }) => message.id), "reply-"],
+  ["Threads", async (members) => (await threadsFor(env.DB, orgId, login, members)).map(({ parent }) => parent.id), ""],
+])("%s resolves a repeated mention token once across different messages", async (_label, readIds, prefix) => {
+  await seedThreads([["first", "Please ask @night-shift"], ["second", "For @night-shift tomorrow"]]);
+  const readGroups = vi.fn(() => []);
+  const other = { login: "other", get groups() { return readGroups(); } };
+
+  expect(await readIds([other, viewer])).toEqual([`${prefix}second`, `${prefix}first`]);
+  expect(readGroups).toHaveBeenCalledTimes(1);
+});
+
 test("inbox mentions preserve collisions, group and alias matching, Room broadcasts and access", async () => {
   await env.DB.prepare(
     "INSERT INTO businesses (org_id,slug,name,created_at,private) VALUES (?1,'private','Private',?2,1)",
@@ -36,24 +48,30 @@ test("inbox mentions preserve collisions, group and alias matching, Room broadca
   await seedThreads([
     ["name", "確認して＠佐藤健二"],
     ["collision", "@佐藤"],
+    ["repeated-collision", "Please ask @佐藤 today"],
     ["alias", "@NIGHT-SHIFT"],
     ["group", "@Support"],
+    ["mixed", "Ask @佐藤 and @night-shift"],
     ["channel", "確認して＠ｃｈａｎｎｅｌへ"],
+    ["room-in-dm", "確認して＠ｒｏｏｍへ", "dm:viewer|writer"],
     ["room", "確認して＠ｒｏｏｍへ"],
     ["here", "確認して＠ｈｅｒｅへ"],
     ["hidden", "@night-shift @room @channel", "b:private"],
   ]);
   const other = { login: "other", name: "佐藤 美香" };
-  const members = [other, viewer];
+  const writer = { login: "writer", ref: "writer-ref" };
+  const members = [other, viewer, writer];
   const activityIds = async (roster) => (await activityFeed(env.DB, orgId, login, roster)).items
     .map(({ message, type }) => [message.id, type]);
   const threadIds = async (roster) => (await threadsFor(env.DB, orgId, login, roster))
     .map(({ parent }) => parent.id);
 
   expect(await activityIds(members)).toEqual(
-    ["room", "channel", "group", "alias", "name"].map((id) => [`reply-${id}`, "mention"]),
+    ["room", "channel", "mixed", "group", "alias", "name"].map((id) => [`reply-${id}`, "mention"]),
   );
-  expect(await threadIds(members)).toEqual(["channel", "group", "alias", "name"]);
+  expect(await threadIds(members)).toEqual(["channel", "mixed", "group", "alias", "name"]);
+  expect(await activityIds([viewer, other, writer])).toContainEqual(["reply-repeated-collision", "mention"]);
+  expect(await threadIds([viewer, other, writer])).toContain("repeated-collision");
   expect(await activityIds([other])).toEqual([]);
   expect(await threadIds([other])).toEqual([]);
 });
