@@ -3243,13 +3243,26 @@ export async function handleChannels(request, env, url, { route, after }) {
     const canInvite = managed ? Boolean(participant?.eligible) : true;
     const roomPeople = new Map(managed ? roomState.members.filter(m => m.kind === 'person').map(m => [m.login,m]) : []);
     const humanAdmins = managed ? roomState.members.filter(m=>m.kind==='person' && m.role==='admin' && m.eligible).length : 0;
-    const people = managed ? details.members.people.filter(p => roomPeople.has(ctx.members.find(m => m.ref === p.ref)?.login)).map(p => {
-      const member = roomPeople.get(ctx.members.find(m => m.ref === p.ref)?.login);
-      const protectedAdmin = member.role==='admin' && member.eligible && humanAdmins===1;
-      return {...p,roomRole:member.role,
-        canChangeRole:Boolean(participant?.eligible && participant.role==='admin' && member.eligible && !p.you && !protectedAdmin),
-        canRemove:Boolean(participant?.eligible && !p.you && !protectedAdmin && (member.role!=='admin'||participant.role==='admin'))};
-    }) : details.members.people;
+    let people = details.members.people;
+    if (managed) {
+      const loginByRef = new Map();
+      for (const { ref, login } of ctx.members) {
+        // Keep the first match when workspace members share a ref.
+        if (!loginByRef.has(ref)) loginByRef.set(ref, login);
+      }
+      people = [];
+      for (const p of details.members.people) {
+        const member = roomPeople.get(loginByRef.get(p.ref));
+        if (!member) continue;
+        const protectedAdmin = member.role === 'admin' && member.eligible && humanAdmins === 1;
+        people.push({
+          ...p,
+          roomRole: member.role,
+          canChangeRole: Boolean(participant?.eligible && participant.role === 'admin' && member.eligible && !p.you && !protectedAdmin),
+          canRemove: Boolean(participant?.eligible && !p.you && !protectedAdmin && (member.role !== 'admin' || participant.role === 'admin')),
+        });
+      }
+    }
     // The agents added here, and the ones this person could add.
     const placesAgents = ctx.resolved.kind === "business" || ctx.resolved.kind === "group";
     const guest = placesAgents ? await isGuest(env.DB, orgId, ctx.who.session.github_id) : true;
