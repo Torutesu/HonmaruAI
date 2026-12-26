@@ -26,7 +26,7 @@ import { ExternalAppSharing } from '../components/ExternalAppSharing'
 import { TemplateSharing } from '../components/TemplateSharing'
 import { AppCalendar } from '../components/AppCalendar'
 import { RemoteMcpServers } from '../components/RemoteMcpServers'
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useT } from '../utils/i18n'
 import { Icon } from '../components/Icon'
 import { hashForApp, hashForAppSource, hashForCard, consumeAppDraftHash, appSectionHash, type AppSection } from '../utils/route'
@@ -359,6 +359,20 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   const [data, setData] = useState<{ app: App; table: Table; rows: Row[]; views: View[]; canCustomize?: boolean } | null>(null)
   const [snapshotPending,setSnapshotPending]=useState(false)
   const [relationEntities,setRelationEntities]=useState<RelationEntity[]>([])
+  const relationTargets = useMemo(() => {
+    const targets = new Map<string, { entity: RelationEntity; rowsById: Map<string, Row> }>()
+    // Keep the first entity and row for each key, as the previous lookups did.
+    for (const entity of relationEntities) {
+      if (targets.has(entity.key)) continue
+      const rowsById = new Map<string, Row>()
+      for (const row of entity.rows) {
+        const id = row.id
+        if (!rowsById.has(id)) rowsById.set(id, row)
+      }
+      targets.set(entity.key, { entity, rowsById })
+    }
+    return targets
+  }, [relationEntities])
   const [tableAvailableWidth,setTableAvailableWidth]=useState(0)
   const tableResizeCleanup=useRef<(()=>void)|null>(null)
   const tableWrapRef=useCallback((node:HTMLDivElement|null)=>{
@@ -597,19 +611,21 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   const tableSizing=fitTableColumns(displayColumns,layout.widths,tableAvailableWidth)
   const displayCellText=(column:Column,value:unknown)=>{
     if(column.type!=='relation')return cellText(column,value)
-    const entity=relationEntities.find(item=>item.key===column.targetEntity)
-    const label=(id:string)=>{const row=entity?.rows.find(item=>item.id===id);return row&&entity?relationOptionLabel(entity,row):id}
-    return (Array.isArray(value)?value:value==null?[]:[value]).map(id=>label(String(id))).join(', ')
+    const target = column.targetEntity === undefined ? undefined : relationTargets.get(column.targetEntity)
+    return (Array.isArray(value)?value:value==null?[]:[value]).map(linkedId => {
+      const id = String(linkedId)
+      const row = target?.rowsById.get(id)
+      return row && target ? relationOptionLabel(target.entity, row) : id
+    }).join(', ')
   }
   // A view's server-side filters are already reflected in its rows/lanes/days.
   // Search those results in every record-based presentation, using the same
   // displayed labels (including relation labels) as the table view.
   // Share the formatter within this render rather than constructing one per
   // record; a later render still picks up a changed system time zone.
-  const searchDateFormatter=search?systemDateFormatter():undefined
+  const query = search.toLowerCase()
+  const searchDateFormatter = query ? systemDateFormatter() : undefined
   const matchesSearch = (row: Row) => {
-    if(!search)return true
-    const query=search.toLowerCase()
     if(table.columns.some(c=>displayCellText(c,row.values[c.id]).toLowerCase().includes(query)))return true
     if([row.id,row.createdAt,row.updatedAt].some(value=>typeof value==='string'&&value!==''&&value.toLowerCase().includes(query)))return true
     return ['$row.createdAt','$row.updatedAt'].some(id=>{
@@ -617,10 +633,12 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
       return text!=='—'&&text.toLowerCase().includes(query)
     })
   }
-  const shownRows = (view.rows || []).filter(matchesSearch)
-  const exportRows = view.type==='table'&&view.groupBy ? (view.lanes||[]).flatMap(lane=>lane.rows.filter(matchesSearch)) : shownRows
+  const filterRows = (rows: Row[]) => query ? rows.filter(matchesSearch) : rows
+  const shownRows = view.type === 'table' ? filterRows(view.rows || []) : []
+  const groupedRowIds = view.type === 'table' && view.groupBy ? new Set(shownRows.map(row => row.id)) : undefined
   const exportCurrentView = (format:'csv'|'xlsx') => {
     const safeName=`${app.name}-${view.name}`.replace(/[\\/:*?"<>|\u0000-\u001f]/g,'-').slice(0,120)||'records'
+    const exportRows = view.groupBy ? (view.lanes || []).flatMap(lane => filterRows(lane.rows)) : shownRows
     const formatCell=(column: {id:string;name:string},_value:unknown,row: Row)=>{
       const source=table.columns.find(item=>item.id===column.id)
       return source?displayCellText(source,row.values[source.id]):''
@@ -641,9 +659,9 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
     if(format==='csv') downloadCsv(safeName,csvText(displayColumns,rowsWithDisplayedSystemColumns,formatCell))
     else downloadXlsx(safeName,serializeRowsToXlsx(displayColumns,rowsWithDisplayedSystemColumns,formatCell))
   }
-  const shownLanes = (view.lanes || []).map(lane => ({...lane, rows: lane.rows.filter(matchesSearch)}))
-  const shownDays = (view.days || []).map(day => ({...day, rows: day.rows.filter(matchesSearch)}))
-  const shownUndated = (view.undated || []).filter(matchesSearch)
+  const shownLanes = view.type === 'board' ? (view.lanes || []).map(lane => ({...lane, rows: filterRows(lane.rows)})) : []
+  const shownDays = view.type === 'calendar' ? (view.days || []).map(day => ({...day, rows: filterRows(day.rows)})) : []
+  const shownUndated = view.type === 'calendar' ? filterRows(view.undated || []) : []
   const shownCount = view.type === 'table' ? shownRows.length : view.type === 'board' ? shownLanes.reduce((n,lane)=>n+lane.rows.length,0)
     : view.type === 'calendar' ? shownDays.reduce((n,day)=>n+day.rows.length,shownUndated.length) : data.rows.length
 
@@ -775,7 +793,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
               <tr>{displayColumns.map((c) => <th key={c.id} aria-sort={view.sort===c.id?'ascending':view.sort===`-${c.id}`?'descending':'none'}><button className="hx-column-sort" disabled={!canEditView||busy!==null} aria-label={`${c.name}で${view.sort===c.id?'降順に並べ替え':view.sort===`-${c.id}`?'並べ替えを解除':'昇順に並べ替え'}`} onClick={()=>void act('sort',()=>saveView({sort:nextColumnSort(view.sort,c.id)}))}>{c.name}<Icon name={view.sort===c.id?'arrow-up':view.sort===`-${c.id}`?'arrow-down':'sort'} size={12}/></button><ColumnResize name={c.name} width={tableSizing.widths[c.id]} save={width=>act('layout',()=>savePersonal({...personal,layouts:{...personal.layouts,[view.id]:{...personal.layouts[view.id],hidden:layout.hidden,order:orderedColumns.map(c=>c.id),widths:{...layout?.widths,[c.id]:width}}}}))}/></th>)}</tr>
             </thead>
             <tbody>
-              {(view.groupBy ? (view.lanes || []).map(lane=>({...lane,rows:lane.rows.filter(row=>shownRows.some(r=>r.id===row.id))})) : [{key:null,rows:shownRows}]).map((group,groupIndex)=><React.Fragment key={group.key ?? groupIndex}>
+              {(groupedRowIds ? (view.lanes || []).map(lane => ({...lane, rows: lane.rows.filter(row => groupedRowIds.has(row.id))})) : [{key:null,rows:shownRows}]).map((group,groupIndex)=><React.Fragment key={group.key ?? groupIndex}>
               {view.groupBy && <tr className="hx-table-group"><th colSpan={displayColumns.length}>{group.key ?? '未設定'} <span className="hx-count">{group.rows.length}</span></th></tr>}
               {group.rows.map((row) => (
                 <tr key={row.id} data-row={row.id}>
