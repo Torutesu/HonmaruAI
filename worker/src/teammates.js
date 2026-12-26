@@ -1247,7 +1247,7 @@ export async function openRuns(db, { limit = 25, ids = null, now = new Date() } 
 /// turn or concurrent second settlement changes nothing. Non-proxy replies
 /// retry local publication from that outbox; remote work is never replayed.
 /// Returns the new status, or null when there is nothing new to publish.
-export async function settleRun(db, run, read, now = new Date(), {deliveryAgentId=null,expectedStatus=run.status==='fallback_running'?'fallback_running':'running'}={}) {
+export async function settleRun(db, run, read, now = new Date(), {deliveryAgentId=null,acpJobId=null,expectedStatus=run.status==='fallback_running'?'fallback_running':'running'}={}) {
   let status = null;
   if (read.stop === "end_turn" || read.stop === "requires_action" || read.stop === "retries_exhausted") status = "idle";
   else if (read.stop === "budget_reached") status = "budget";
@@ -1262,7 +1262,8 @@ export async function settleRun(db, run, read, now = new Date(), {deliveryAgentI
   let out;
   if(deliveryId) {
     const snapshot={id:run.id,org_id:run.org_id,provider:run.provider,channel:run.channel,thread_id:run.thread_id,started_by:run.started_by || null,room_hook_source:run.room_hook_source || null,turn_version:run.turn_version ?? 0,assignment_id:run.assignment_id || null,assignment_generation:run.assignment_generation ?? null,assignment_agent_id:run.assignment_agent_id || null};
-    const payload=JSON.stringify({run:snapshot,read:{texts:[(read.texts || []).join('\n\n').slice(0,16000)],stop:read.stop || null,error:Boolean(read.error)},status});
+    // Retain the committed ACP job so a later reply attempt checks the same source.
+    const payload=JSON.stringify({run:snapshot,read:{texts:[(read.texts || []).join('\n\n').slice(0,16000)],stop:read.stop || null,error:Boolean(read.error)},status,...(acpJobId?{acpJobId}:{})});
     [out]=await db.batch([update,db.prepare(`INSERT INTO ai_teammate_result_dispatch(id,org_id,run_id,turn_version,agent_id,assignment_id,assignment_generation,assignment_agent_id,payload,updated_at)
       SELECT ?1,org_id,id,turn_version,?2,assignment_id,assignment_generation,assignment_agent_id,?3,?4 FROM ai_teammate_runs WHERE id=?5 AND result_delivery_id=?1`)
       .bind(deliveryId,deliveryAgentId,payload,now.toISOString(),run.id)]);

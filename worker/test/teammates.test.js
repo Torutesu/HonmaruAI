@@ -133,6 +133,7 @@ test('a workspace ACP teammate queues prompts for a node without sending host la
 test.each([
  'scoped success', 'direct chat', 'racing poll', 'missed callback', 'finish before run registration', 'cancelled job',
  'revoked node', 'revoked requester', 'deleted source', 'runtime fallback', 'other provider', 'assignment',
+ 'superseded turn', 'requester revoked at write', 'write and acknowledgement failures',
 ])('ACP finish keeps scoped delivery with %s',async scenario=>{
  const {handleHarness}=await import('../src/harness/routes.js');
  const {gateway,token}=await (await send('POST','/gateways',toru,{orgId:ORG,name:'Local test node'})).json();
@@ -176,7 +177,27 @@ test.each([
       orgId:unrelated,channel:'b:other',runId:'foreign-run'};
  const finish=nodeRequest(`/jobs/${job.id}/finish`,input);
  const callbacks=[];
- const response=await handleHarness(finish,env,new URL(finish.url),{after:work=>callbacks.push(work)});
+ const db=new Proxy(env.DB,{get(target,property){
+   if(property!=='prepare')return typeof target[property]==='function'?target[property].bind(target):target[property];
+   return sql=>{
+     const query=target.prepare(sql);
+     if(scenario==='superseded turn'&&sql.startsWith('SELECT status, result, acp_progress, acp_progress_at FROM hx_gateway_jobs')) {
+       return {bind:(...args)=>({first:async()=>{
+         const read=await query.bind(...args).first();
+         await target.prepare("UPDATE ai_teammate_runs SET remote_id='next-job',turn_version=turn_version+1 WHERE org_id=?1 AND id=?2").bind(ORG,run.id).run();
+         return read;
+       }})};
+     }
+     if(scenario==='requester revoked at write'&&sql.startsWith('INSERT INTO channel_messages')) {
+       return {bind:(...args)=>({run:async()=>{
+         await target.prepare("DELETE FROM memberships WHERE org_id=?1 AND user_github_id='9701'").bind(ORG).run();
+         return query.bind(...args).run();
+       }})};
+     }
+     return query;
+   };
+ }});
+ const response=await handleHarness(finish,{...env,DB:db},new URL(finish.url),{after:work=>callbacks.push(work)});
  expect(response.status).toBe(scenario==='cancelled job'?409:200);
  expect(callbacks).toHaveLength(['cancelled job','runtime fallback'].includes(scenario)?0:1);
  if(scenario==='revoked node') {
@@ -191,7 +212,29 @@ test.each([
  const readReplies=async()=>(await env.DB.prepare("SELECT body FROM channel_messages WHERE org_id=?1 AND channel=?2 AND parent_id IS ?3 AND kind='agent'")
    .bind(ORG,run.channel,direct?null:message.id).all()).results;
  const poll=()=>watchTeammateRuns(env,{ids:[run.id],deadline:0});
- if(scenario==='racing poll') {
+ const readDelivery=()=>env.DB.prepare('SELECT status,attempts FROM ai_teammate_result_dispatch WHERE org_id=?1 AND run_id=?2 AND turn_version=0').bind(ORG,run.id).first();
+ if(scenario==='write and acknowledgement failures') {
+   await env.DB.exec("CREATE TRIGGER fail_acp_write BEFORE INSERT ON channel_messages WHEN NEW.kind='agent' BEGIN SELECT RAISE(ABORT,'test write error'); END;");
+   await callbacks[0]();
+   expect(await readReplies()).toEqual([]);
+   expect(await readDelivery()).toEqual({status:'pending',attempts:1});
+   await env.DB.exec('DROP TRIGGER fail_acp_write');
+   const followup=await send('POST','/channels/messages',toru,{orgId:ORG,channel:'b:cafe',parentId:message.id,body:'@acp-agent next turn'},{TEAMMATE_WATCH_MS:'0'});
+   expect(followup.status).toBe(201);
+   const {job:nextJob}=await (await claim()).json();
+   expect(nextJob.id).not.toBe(job.id);
+   await env.DB.prepare('UPDATE ai_teammate_result_dispatch SET next_attempt=0 WHERE org_id=?1 AND run_id=?2 AND turn_version=0').bind(ORG,run.id).run();
+   await env.DB.exec("CREATE TRIGGER fail_acp_ack BEFORE UPDATE ON ai_teammate_result_dispatch WHEN NEW.status='published' BEGIN SELECT RAISE(ABORT,'test acknowledgement error'); END;");
+   await expect(poll()).rejects.toThrow('test acknowledgement error');
+   expect(await readReplies()).toEqual([{body:reply}]);
+   await env.DB.exec('DROP TRIGGER fail_acp_ack');
+   await env.DB.prepare('UPDATE ai_teammate_result_dispatch SET lease_until=0 WHERE org_id=?1 AND run_id=?2 AND turn_version=0').bind(ORG,run.id).run();
+   await Promise.all([poll(),poll()]);
+   expect(await readReplies()).toEqual([{body:reply}]);
+   expect(await readDelivery()).toEqual({status:'published',attempts:3});
+   expect(await env.DB.prepare('SELECT status,turn_version,remote_id FROM ai_teammate_runs WHERE org_id=?1 AND id=?2').bind(ORG,run.id).first())
+     .toEqual({status:'running',turn_version:1,remote_id:nextJob.id});
+ } else if(scenario==='racing poll') {
    await Promise.all([callbacks[0](),poll()]);
    expect(await readReplies()).toEqual([{body:reply}]);
  } else {
@@ -199,6 +242,16 @@ test.each([
    expect(await readReplies()).toEqual(scenario==='scoped success'||direct?[{body:reply}]:[]);
    if(scenario==='scoped success') {
      expect(await env.DB.prepare("SELECT attempts FROM ai_teammate_result_dispatch WHERE org_id=?1 AND id='other-turn'").bind(ORG).first()).toEqual({attempts:0});
+   }
+   if(scenario==='superseded turn') {
+     expect(await readDelivery()).toBeNull();
+     expect(await env.DB.prepare('SELECT status,turn_version,remote_id FROM ai_teammate_runs WHERE org_id=?1 AND id=?2').bind(ORG,run.id).first())
+       .toEqual({status:'running',turn_version:1,remote_id:'next-job'});
+   }
+   if(scenario==='requester revoked at write') {
+     await poll();
+     expect(await readReplies()).toEqual([]);
+     expect(await readDelivery()).toEqual({status:'cancelled',attempts:1});
    }
    if(scenario==='finish before run registration') {
      await env.DB.prepare("UPDATE ai_teammate_runs SET status='running', remote_id=?3 WHERE org_id=?1 AND id=?2").bind(ORG,run.id,job.id).run();

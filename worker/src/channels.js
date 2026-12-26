@@ -3,6 +3,7 @@ import {conversationWriteAuthority} from './harness/conversationWriteAuthority.j
 import {workflowNoticeGuard} from './harness/workflowNoticeGuard.js';
 import {workflowEffectAuthority,followupEffectAuthority} from './harness/workflowEffectAuthority.js';
 import {assignmentReplyAuthority} from './harness/agentAssignmentReplyAuthority.js';
+import {acpReplyAuthority} from './harness/acpReplyAuthority.js';
 import {agentRequestStatement} from './agentRequestDispatch.js';
 import { roomHookReplyGuard } from './harness/roomHookExecutionGrant.js';
 import { listMembers } from "./team.js";
@@ -697,7 +698,7 @@ async function messageByClientId(db, orgId, authorLogin, clientId, creation = nu
 /// than sent without it.
 const FILES_GONE = "A file in this message is no longer there. Attach it again.";
 
-export async function postMessage(db, { orgId, key, authorLogin, body, kind = "message", cardId = null, parentId = null, replyTo = null, withFiles = false, files = null, clientId = null, alsoChannel = false, onBehalfOf = null, roomHookSource = false, agentRequest = null, deliveryTasks = false, deliveryBoundary = null, assignmentFence = null, workflowNotice = null, creationActorId = null, creationRoomSnapshot = null, conversationActorId = null, mcpAuthority = null, automationOfferId = null, workflowFence = null, followupFence = null }) {
+export async function postMessage(db, { orgId, key, authorLogin, body, kind = "message", cardId = null, parentId = null, replyTo = null, withFiles = false, files = null, clientId = null, alsoChannel = false, onBehalfOf = null, roomHookSource = false, agentRequest = null, deliveryTasks = false, deliveryBoundary = null, assignmentFence = null, workflowNotice = null, creationActorId = null, creationRoomSnapshot = null, conversationActorId = null, mcpAuthority = null, automationOfferId = null, workflowFence = null, followupFence = null, acpReply = null }) {
   const creation = creationActorId !== null;
   if (mcpAuthority && (!conversationActorId || !['chat:write', 'chat:schedule'].includes(mcpAuthority.scope) || Boolean(mcpAuthority.tokenId) === Boolean(mcpAuthority.grantId))) return { error: 'Invalid connection authority.', status: 403 };
   if (conversationActorId !== null && (typeof conversationActorId !== 'string' || !conversationActorId || creation || assignmentFence || workflowNotice || roomHookSource || kind !== 'message')) return { error: 'Invalid conversation author.', status: 403 };
@@ -711,6 +712,9 @@ export async function postMessage(db, { orgId, key, authorLogin, body, kind = "m
   if(assignmentFence && (kind!=='agent' || !parentId || files?.ids?.length || withFiles || typeof assignmentFence.assignmentId!=='string' || !Number.isSafeInteger(assignmentFence.generation) || typeof assignmentFence.sourceId!=='string' || typeof assignmentFence.sourceBody!=='string' || typeof assignmentFence.sourceAuthor!=='string'))return {error:'Invalid execution reply.',status:403};
   if (workflowFence && (typeof workflowFence.runId !== 'string' || !workflowFence.runId || typeof workflowFence.ownerId !== 'string' || !workflowFence.ownerId || files?.ids?.length || withFiles || creation || assignmentFence || workflowNotice || conversationActorId || mcpAuthority || followupFence)) return {error:'Invalid workflow effect authority.',status:403};
   if (followupFence && (typeof followupFence.id !== 'string' || !followupFence.id || typeof followupFence.ownerId !== 'string' || !followupFence.ownerId || files?.ids?.length || withFiles || creation || assignmentFence || workflowNotice || conversationActorId || mcpAuthority || workflowFence)) return {error:'Invalid follow-up effect authority.',status:403};
+  if (acpReply && (kind !== 'agent' || !clientIdOk(clientId) || !acpReply.jobId || !acpReply.provider ||
+      files?.ids?.length || withFiles || creation || assignmentFence || workflowNotice || conversationActorId || mcpAuthority ||
+      workflowFence || followupFence || onBehalfOf || roomHookSource || agentRequest || deliveryTasks)) return {error:'Invalid ACP reply authority.',status:403};
   const text = String(body || "").replace(/\r\n/g, "\n").trim();
   const remembered = clientIdOk(clientId) ? clientId : null;
   // A picture on its own is something said. A retry of one has had its
@@ -792,6 +796,10 @@ export async function postMessage(db, { orgId, key, authorLogin, body, kind = "m
       agentId: followupFence.agentId ? `?${followupFenceStart + 2}` : null,
     })}` : '';
     const followupFenceValues = followupFence ? [followupFence.id, String(followupFence.ownerId), ...(followupFence.agentId ? [followupFence.agentId] : [])] : [];
+    const acpReplyLive = acpReply ? ` AND ${acpReplyAuthority({
+      org: '?2', channel: '?3', author: '?4', parent: '?9', jobId: '?14', provider: '?15',
+    })}` : '';
+    const acpReplyValues = acpReply ? [acpReply.jobId, acpReply.provider] : [];
 
     if (files?.ids?.length) {
       // The message and its files in one step, all or none: its uploads are
@@ -818,12 +826,12 @@ export async function postMessage(db, { orgId, key, authorLogin, body, kind = "m
         return { error: FILES_GONE, code: "files_gone", status: 409 };
       }
     } else {
-      const insert = db.prepare(`INSERT INTO channel_messages (id, org_id, channel, author_login, kind, body, card_id, created_at, parent_id, reply_to_id, client_id, also_channel, on_behalf_of, automation_offer_id) SELECT ${marks}, ${offerValue} WHERE ${parentLive}${executionLive}${noticeLive}${creationLive}${actorLive}${grantLive}${workflowFenceLive}${followupFenceLive}`).bind(...values,...fenceValues,...noticeValues,...creationValues,...actorValues,...grantValues,...workflowFenceValues,...followupFenceValues);
+      const insert = db.prepare(`INSERT INTO channel_messages (id, org_id, channel, author_login, kind, body, card_id, created_at, parent_id, reply_to_id, client_id, also_channel, on_behalf_of, automation_offer_id) SELECT ${marks}, ${offerValue} WHERE ${parentLive}${executionLive}${noticeLive}${creationLive}${actorLive}${grantLive}${workflowFenceLive}${followupFenceLive}${acpReplyLive}`).bind(...values,...fenceValues,...noticeValues,...creationValues,...actorValues,...grantValues,...workflowFenceValues,...followupFenceValues,...acpReplyValues);
       const put = dispatch || deliveries.length ? (await db.batch([insert,...(dispatch ? [dispatch] : []),...deliveries]))[0] : await insert.run();
       if(conversationActorId && !put.meta?.changes)return {error:'Conversation access changed.',status:403};
       if(creation && !put.meta?.changes)return {error:'No such room.',status:403};
       if(workflowNotice && !put.meta?.changes)return {error:'Workflow notice access changed.',code:'notice_changed',status:409};
-      if (assignmentFence && !put.meta?.changes)return {error:'Execution access changed.',code:'execution_changed',status:409};
+      if ((assignmentFence || acpReply) && !put.meta?.changes)return {error:'Execution access changed.',code:'execution_changed',status:409};
       if (workflowFence && !put.meta?.changes)return {error:'Workflow source, Agent, or conversation access changed.',code:'workflow_access_changed',status:409};
       if (followupFence && !put.meta?.changes)return {error:'Follow-up source, Agent, or conversation access changed.',code:'followup_access_changed',status:409};
       if (parentId && !put.meta?.changes) return roomHookSource ? {error:"Webhook access changed.",code:"webhook_revoked",status:403} : { error: THREAD_GONE, code: "thread_gone" };

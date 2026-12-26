@@ -1270,7 +1270,7 @@ async function answerAcpWithWorkspaceAI(env, run, teammate, fallbackReason, { si
 async function publishTeammateResult(env, payload) {
   const teammate = await loadTeammate(env.DB, payload.run.org_id, payload.run.provider, env);
   return postTeammateResult(env, payload.run, teammate, payload.read, payload.status,
-    {clientId:`tmp-${payload.deliveryId}`,deliveryAgentId:payload.agentId});
+    {clientId:`tmp-${payload.deliveryId}`,deliveryAgentId:payload.agentId,acpJobId:payload.acpJobId});
 }
 
 // A committed success can arrive during the watcher's sleep. The saved
@@ -1293,7 +1293,7 @@ export async function publishFinishedAcpReply(env, orgId, gatewayId, jobId, conv
       !await mayRunAgent(env.DB, orgId, { id: teammate.agentId }, run.requester_id)) return;
   const read = await readRun(env, teammate, run);
   if (read.stop !== 'end_turn' || !read.texts.length) return;
-  const status = await settleRun(env.DB, run, read, new Date(), {deliveryAgentId:teammate.agentId});
+  const status = await settleRun(env.DB, run, read, new Date(), {deliveryAgentId:teammate.agentId,acpJobId:jobId});
   if (status) await drainTeammateResults(env, payload => publishTeammateResult(env, payload), {turn:run});
 }
 
@@ -1384,7 +1384,7 @@ export async function watchTeammateRuns(env, { ids = null, deadline = 0, pause =
   }
 }
 
-async function postTeammateResult(env, run, t, read, status, {clientId=null,deliveryAgentId=null}={}) {
+async function postTeammateResult(env, run, t, read, status, {clientId=null,deliveryAgentId=null,acpJobId=null}={}) {
   const identity=externalIdentity(run);
   const finish=async state=>{if(identity)await endAssignment(env.DB,{...identity,status:state});};
   if(identity && clientId) {
@@ -1439,6 +1439,7 @@ async function postTeammateResult(env, run, t, read, status, {clientId=null,deli
   const out = await postMessage(env.DB, {
     orgId: run.org_id, key: run.channel, authorLogin: `agent:${agentId}`, body: body.length > MAX_MESSAGE_CHARS ? `${body.slice(0, MAX_MESSAGE_CHARS - 1)}…` : body, kind: "agent",
     parentId: run.thread_id === "-" ? null : run.thread_id, onBehalfOf: run.on_behalf_of || null, roomHookSource: Boolean(run.room_hook_source), clientId, assignmentFence:externalGrant?.replyFence || null,
+    acpReply: acpJobId ? { jobId: acpJobId, provider: run.provider } : null,
   });
   if (out.row) {await finish(status==='idle'?'finished':'failed');await broadcastStored(env, run.org_id, run.channel, out.row);return {published:true};}
   if(['thread_gone','webhook_revoked','execution_changed'].includes(out.code)){await finish('cancelled');return {cancelled:true};}
