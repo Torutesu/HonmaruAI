@@ -52,12 +52,13 @@ import { followupRequest, scheduleFollowup } from "./harness/followups.js";
 import { linksIn, readLinks, linksBlock } from "./links.js";
 import { agentInstructionsForTools, agentTools } from "./agentTools.js";
 import { translateMessages, sourceHash } from "./translate.js";
-import { getSession, isMember, getUserByGithubId, getUserByLogin, saveCard, getCard, listBusinesses } from "./db.js";
+import { getSession, isMember, getUserByGithubId, getUserByLogin, saveCard, getCard, listBusinesses, businessSlug } from "./db.js";
 import { claimDraft, releaseDraft, postedCard, postable, dailyPostClientId, settleClaimedDraft, refineDailyReport, saveDraftText, discardDraft, dailyChannelFor } from "./dailyReport.js";
 import { providerFor, readerEnvFor } from "./orgAI.js";
 import { groupsIn, toClientGroup, saveGroup, deleteGroup, saveSidebar, sidebarSnapshot, saveSidebarIfVersion, foldSection } from "./people-groups.js";
 import { allowanceFor } from "./gate.js";
 import { enforce } from "./ratelimit.js";
+import { forgetRequestSessions } from "./requestContext.js";
 import { listMembers } from "./team.js";
 import { allowed } from "./permissions.js";
 import { resolveMentions } from "./threads.js";
@@ -2104,15 +2105,46 @@ export async function handleChannels(request, env, url, { route, after }) {
             if (cancelled || request.signal.aborted) return;
             // A long file scan must not let a revoked session or Room membership
             // turn an earlier search snapshot into a result disclosure.
+            forgetRequestSessions();
             const current = await caller(env, request, orgId);
             if (current.denied) { send('error', { message: 'Search access changed. Run the search again.' }); return; }
-            const currentMembers = await listMembers(env.DB, orgId, current.session.github_id);
-            const currentChannels = new Map();
-            for (const item of rows) if (!currentChannels.has(item.channel)) {
-              const resolved = await resolveChannel(env.DB, orgId, current.user, item.channel, currentMembers);
-              currentChannels.set(item.channel, Boolean(resolved && viewOf(resolved.key, current.user.login, currentMembers)));
+            const channels = [...new Set(rows.map(item => item.channel))];
+            const otherChannels = channels.filter(channel => !channel?.startsWith('b:'));
+            const currentMembers = otherChannels.length ? await listMembers(env.DB, orgId, current.session.github_id) : null;
+            const roomKeys = channels.filter(channel => {
+              if (!channel?.startsWith('b:')) return false;
+              const slug = channel.slice(2);
+              return businessSlug(slug) === slug;
+            });
+            const currentChannels = new Set();
+            if (roomKeys.length) {
+              // The viewer's slice of resolveChannel's Room audience. A missing
+              // business can still be a virtual Room, so deletion is checked
+              // separately. An inner join proves the same login still belongs
+              // to this workspace, even if it vanished after caller().
+              const { results } = await env.DB.prepare(`
+                SELECT candidate.value AS channel, b.private, cm.login IS NOT NULL AS joined,
+                       LOWER(TRIM(COALESCE(m.role, ''))) = 'guest' AS guest
+                  FROM memberships m
+                  JOIN users u ON u.github_id = m.user_github_id AND u.login = ?3
+                  CROSS JOIN json_each(?4) candidate
+                  LEFT JOIN businesses b ON b.org_id = ?1 AND b.slug = substr(candidate.value, 3)
+                  LEFT JOIN conversation_members cm ON cm.org_id = ?1 AND cm.channel = candidate.value AND cm.login = u.login
+                 WHERE m.org_id = ?1 AND m.user_github_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM hx_room_access r
+                      WHERE r.org_id = ?1 AND r.channel = candidate.value AND r.deleted_at IS NOT NULL
+                   )
+              `).bind(orgId, String(current.session.github_id), current.user.login, JSON.stringify(roomKeys)).all();
+              for (const room of results || []) {
+                if (room.joined || (!room.private && !room.guest)) currentChannels.add(room.channel);
+              }
             }
-            const finalRows = rows.filter(item => currentChannels.get(item.channel));
+            for (const channel of otherChannels) {
+              const resolved = await resolveChannel(env.DB, orgId, current.user, channel, currentMembers);
+              if (resolved && viewOf(resolved.key, current.user.login, currentMembers)) currentChannels.add(channel);
+            }
+            const finalRows = rows.filter(item => currentChannels.has(item.channel));
             const finalMessages = { ...messages, messages: finalRows };
             const finalStats = {
               messages: finalRows.length,
