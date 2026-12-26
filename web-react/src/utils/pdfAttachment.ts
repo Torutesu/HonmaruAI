@@ -6,7 +6,9 @@ export const PDF_RANGE_CHUNK = 64 * 1024
 const MIN_RANGE_SIZE = 4 * 1024 * 1024
 
 export function canRangePdf(href: string, size: number) {
- return Number.isSafeInteger(size) && size >= MIN_RANGE_SIZE && size <= PDF_PREVIEW_LIMIT &&
+ return typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function' &&
+  typeof AbortSignal.timeout === 'function' && typeof AbortSignal.prototype.throwIfAborted === 'function' &&
+  Number.isSafeInteger(size) && size >= MIN_RANGE_SIZE && size <= PDF_PREVIEW_LIMIT &&
   /^https:\/\/[^/]+\/f\/[\w-]+\/[\w-]+\/f_[a-f0-9]{24}\?/.test(href)
 }
 

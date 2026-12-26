@@ -16,6 +16,16 @@ test('only offers ranges for large signed media attachments within the preview l
  expect(canRangePdf('https://api.example/workspace/files/id/versions/2/content',size)).toBe(false)
 })
 
+test.each(['any','timeout','throwIfAborted'] as const)('keeps full download support without AbortSignal.%s',method=>{
+ const signal={
+  any:method==='any'?undefined:AbortSignal.any,
+  timeout:method==='timeout'?undefined:AbortSignal.timeout,
+  prototype:{throwIfAborted:method==='throwIfAborted'?undefined:AbortSignal.prototype.throwIfAborted},
+ }
+ vi.stubGlobal('AbortSignal',signal)
+ expect(canRangePdf(url,size)).toBe(false)
+})
+
 test('loads the cover in one bounded request and uses the renewed address for later bytes',async()=>{
  let address=url
  const fetch=vi.fn().mockResolvedValueOnce(partial(0)).mockResolvedValueOnce(partial(chunk))
