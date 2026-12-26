@@ -87,6 +87,8 @@ interface Props {
   onLeft: () => void
 }
 
+const emptyWorkspaces: Workspace[] = []
+
 type Panel = null | 'compose' | 'record'
 // A full screen over the feed, as opposed to a sheet. These are the design's
 // own screens — Tools, History, Notifications, Plan, You — and each one owns
@@ -198,9 +200,6 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   businessesRef.current = businesses
   // Who is here right now, by login — the relay's word, shown as a dot.
   const [presence, setPresence] = useState<Presence>({})
-  // The team's name, for the list's header. From /members, which is the one
-  // read that carries it and is already membership-checked.
-  const [orgName, setOrgName] = useState('')
   const [debugLog, setDebugLog] = useState<Array<{ timestamp: string; message: string }>>([])
   const showDebug = import.meta.env.VITE_DEBUG === 'true' || (typeof location !== 'undefined' && location.search.includes('debug'))
   // Bumped when the language changes, so cards re-read their localized text.
@@ -648,7 +647,18 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   // Every workspace this person is in, with its name and mark, for the
   // switcher at the top of the rail. Re-read when the team screen changes
   // a name or a logo (it says so through a window event).
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([])
+  const workspaceScope = useMemo(() => Symbol(), [relayHttpUrl, orgId, userId, sessionToken])
+  const [workspaceProfile, setWorkspaceProfile] = useState<{ scope: symbol; workspaces: Workspace[] } | null>(null)
+  const workspaceProfileRequest = useRef(0)
+  const currentProfile = workspaceProfile?.scope === workspaceScope ? workspaceProfile : null
+  const workspaces = currentProfile?.workspaces ?? emptyWorkspaces
+  const currentWorkspace = workspaces.find((workspace) => workspace?.id === orgId)
+  const profileName = currentWorkspace?.name
+  // A null name is the server's answer for an unnamed workspace.
+  const needsRosterName = currentProfile !== null && profileName !== null && typeof profileName !== 'string'
+  const [rosterName, setRosterName] = useState<{ scope: symbol; name: string } | null>(null)
+  const fallbackName = needsRosterName && rosterName?.scope === workspaceScope ? rosterName.name : ''
+  const orgName = typeof profileName === 'string' ? profileName : fallbackName
   // Your own name and photo, for the rail.
   const [myFace, setMyFace] = useState<{ name: string; url: string | null }>({ name: '', url: null })
   // Your status, open from your avatar: the top bar's on a phone, the one
@@ -692,6 +702,8 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   }
   const loadWorkspaces = useCallback(async () => {
     const preferenceVersion = translationPreferenceVersion.current
+    const request = ++workspaceProfileRequest.current
+    let orgs: Workspace[] | undefined
 
     try {
       const res = await fetch(`${relayHttpUrl}/me`, { headers: { 'x-session-token': sessionToken } })
@@ -702,19 +714,29 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
         translationPreferenceVersion.current += 1
         setTranslationPreference({ owner: translationOwner, enabled: me.translateMessages !== false, revision: translationPreferenceVersion.current })
       }
-      if (Array.isArray(me.orgs)) setWorkspaces(me.orgs)
+      if (Array.isArray(me.orgs)) orgs = me.orgs
       setQuietState({ pausedUntil: me.notifyPausedUntil || null, schedule: me.notifySchedule || null })
       setNotificationCopy(me.notificationCopy)
       setMyFace({ name: me.name || '', url: me.avatarUrl || null })
-    } catch { /* the switcher shows what it last knew */ }
+    } catch { /* the switcher shows what it last knew */ } finally {
+      if (request === workspaceProfileRequest.current) {
+        setWorkspaceProfile((previous) => ({
+          scope: workspaceScope,
+          workspaces: orgs ?? (previous?.scope === workspaceScope ? previous.workspaces : emptyWorkspaces),
+        }))
+      }
+    }
     // Read again when the language changes, for the notification words, and
     // on every switch: a workspace just made or joined is in the list at once.
-  }, [relayHttpUrl, sessionToken, localeVersion, orgId, translationOwner])
-  useEffect(() => { void loadWorkspaces() }, [loadWorkspaces])
+  }, [relayHttpUrl, sessionToken, localeVersion, translationOwner, workspaceScope])
   useEffect(() => {
     const onChange = () => { void loadWorkspaces() }
+    onChange()
     window.addEventListener('honmaru:workspace', onChange)
-    return () => window.removeEventListener('honmaru:workspace', onChange)
+    return () => {
+      workspaceProfileRequest.current++
+      window.removeEventListener('honmaru:workspace', onChange)
+    }
   }, [loadWorkspaces])
   // A channel made, renamed or deleted: the reply carries the whole list,
   // and the room hears it as well (below), so every open list agrees.
@@ -734,13 +756,23 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     }
   }, [relayHttpUrl, orgId, sessionToken, t])
   useEffect(() => {
-    let ignore = false
-    fetch(`${relayHttpUrl}/members?orgId=${encodeURIComponent(orgId)}`, { headers: { 'x-session-token': sessionToken } })
+    // The profile already carries the name. Read the roster only when that
+    // request finishes without a name field for the active workspace.
+    if (!needsRosterName) return
+    const controller = new AbortController()
+    fetch(`${relayHttpUrl}/members?orgId=${encodeURIComponent(orgId)}`, {
+      headers: { 'x-session-token': sessionToken },
+      signal: controller.signal,
+    })
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => { if (!ignore && data && typeof data.name === 'string') setOrgName(data.name) })
+      .then((data) => {
+        if (!controller.signal.aborted && typeof data?.name === 'string') {
+          setRosterName({ scope: workspaceScope, name: data.name })
+        }
+      })
       .catch(() => { /* the header falls back to a generic name */ })
-    return () => { ignore = true }
-  }, [relayHttpUrl, orgId, sessionToken])
+    return () => controller.abort()
+  }, [needsRosterName, relayHttpUrl, orgId, sessionToken, workspaceScope])
   useEffect(() => {
     const known = new Set(businesses.map((b) => b.slug))
     if (Object.values(state.cardsById || {}).some((c) => c.business && !known.has(c.business))) loadBusinesses()
@@ -1163,6 +1195,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       variant={variant}
       workspaces={workspaces.length ? workspaces : [{ id: orgId, name: orgName || null, role: 'member' }]}
       currentId={orgId}
+      fallbackName={fallbackName}
       onSwitch={switchWorkspaceByHand}
       onSettings={() => setScreen('team')}
       onCreate={() => setScreen('profile')}
@@ -1352,7 +1385,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
             <Icon name="search" size={18} />
             {/* The search field a chat client puts across its top: words on a
                 laptop, a magnifier on a phone. */}
-            <span className="palette-label">{t('Search {name}', { name: workspaceLabel(workspaces.find((w) => w.id === orgId) || (orgName ? { id: orgId, name: orgName, role: 'member' } : undefined), t) })}</span>
+            <span className="palette-label">{t('Search {name}', { name: fallbackName || workspaceLabel(currentWorkspace, t) })}</span>
             <kbd className="palette-kbd">{formatCombo('Mod+K', isMac)}</kbd>
           </button>
           <NotificationsButton httpBase={relayHttpUrl} sessionToken={sessionToken} />

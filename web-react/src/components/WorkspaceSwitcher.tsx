@@ -17,6 +17,7 @@ export interface Workspace {
 interface Props {
   workspaces: Workspace[]
   currentId: string
+  fallbackName?: string
   onSwitch: (orgId: string) => void
   onSettings: () => void
   onCreate: () => void
@@ -50,7 +51,7 @@ export const WorkspaceMark: React.FC<{ workspace?: Workspace; label: string; siz
 
 const isMac = isMacPlatform()
 
-export const WorkspaceSwitcher: React.FC<Props> = ({ workspaces, currentId, onSwitch, onSettings, onCreate, onJoin, onLogout, variant = 'rail', api }) => {
+export const WorkspaceSwitcher: React.FC<Props> = ({ workspaces, currentId, fallbackName, onSwitch, onSettings, onCreate, onJoin, onLogout, variant = 'rail', api }) => {
   const t = useT()
   const [open, setOpen] = useState(false)
   const [adding, setAdding] = useState(false)
@@ -120,7 +121,7 @@ export const WorkspaceSwitcher: React.FC<Props> = ({ workspaces, currentId, onSw
     if (res.ok) setJoinable((list) => list.map((w) => (w.orgId === orgId ? { ...w, requested: true } : w)))
   }
   const current = workspaces.find((w) => w.id === currentId)
-  const label = workspaceLabel(current, t)
+  const label = fallbackName || workspaceLabel(current, t)
 
   useEffect(() => {
     if (!open) return
