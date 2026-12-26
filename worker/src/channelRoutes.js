@@ -16,6 +16,7 @@ import {runAgentAssignment} from './harness/runAgentAssignment.js';
 import {drainAgentRequests} from './agentRequestDispatch.js';
 import {agentExecutionAuthorizer} from './agentExecutionGrant.js';
 import { mayUseConversation } from './harness/conversationAccess.js';
+import { browserConversationAllowed } from './harness/executions.js';
 import { searchRoom } from './roomSearch.js';
 import { roomHookAgentAllowed } from './harness/roomHookAgentAccess.js';
 import { createManagedRoom } from './harness/roomCreation.js';
@@ -1266,11 +1267,42 @@ async function answerAcpWithWorkspaceAI(env, run, teammate, fallbackReason, { si
   };
 }
 
+async function publishTeammateResult(env, payload) {
+  const teammate = await loadTeammate(env.DB, payload.run.org_id, payload.run.provider, env);
+  return postTeammateResult(env, payload.run, teammate, payload.read, payload.status,
+    {clientId:`tmp-${payload.deliveryId}`,deliveryAgentId:payload.agentId,acpJobId:payload.acpJobId});
+}
+
+// A committed success can arrive during the watcher's sleep. The saved
+// conversation bounds the lookup to its indexed thread. If the run is still
+// being registered, the watcher will pick up the same durable result.
+export async function publishFinishedAcpReply(env, orgId, gatewayId, jobId, conversation) {
+  const { channel, threadId, sourceMessageId } = conversation;
+  const runThread = channel?.startsWith('ag:') && threadId === sourceMessageId ? '-' : threadId;
+  // The run retains its first starter, while the job identifies this turn's requester.
+  const run = await env.DB.prepare(`SELECT r.*, j.created_by AS requester_id FROM ai_teammate_runs r
+    JOIN hx_gateway_jobs j ON j.org_id=r.org_id AND j.id=r.remote_id
+    JOIN hx_gateways g ON g.org_id=j.org_id AND g.id=j.gateway_id AND g.revoked_at IS NULL
+    WHERE r.org_id=?1 AND r.channel=?2 AND r.thread_id=?3 AND r.remote_id=?4 AND j.gateway_id=?5
+      AND j.status='succeeded' AND r.source_message_id=?6 AND r.status='running'
+      AND r.assignment_id IS NULL AND r.room_hook_source IS NULL AND r.on_behalf_of IS NULL
+    LIMIT 1`).bind(orgId, channel, runThread, jobId, gatewayId, sourceMessageId).first();
+  if (!run || !TEAMMATE_PROVIDERS[run.provider]?.localGateway) return;
+  const teammate = await loadTeammate(env.DB, orgId, run.provider, env);
+  if (!teammate?.enabled || !teammate.agentId || !canSignIn(teammate) || teammate.remote.gatewayId !== gatewayId) return;
+  if (!await browserConversationAllowed(env.DB, orgId, run.requester_id, conversation) ||
+      !await mayRunAgent(env.DB, orgId, { id: teammate.agentId }, run.requester_id)) return;
+  const read = await readRun(env, teammate, run);
+  if (read.stop !== 'end_turn' || !read.texts.length) return;
+  const status = await settleRun(env.DB, run, read, new Date(), {deliveryAgentId:teammate.agentId});
+  if (status) await drainTeammateResults(env, payload => publishTeammateResult(env, payload), {turn:run});
+}
+
 /// Look in on teammates at work, and post what each finished with into the
 /// thread it came from. Once (the minute cron), or until `deadline`.
 export async function watchTeammateRuns(env, { ids = null, deadline = 0, pause = 8000, signal = null } = {}) {
   await drainAgentFallbackNotifications(env,broadcastStored).catch(err=>console.error('Agent fallback notification drain failed',safe(err?.message)));
-  const publish=async payload=>postTeammateResult(env,payload.run,await loadTeammate(env.DB,payload.run.org_id,payload.run.provider,env),payload.read,payload.status,{clientId:`tmp-${payload.deliveryId}`,deliveryAgentId:payload.agentId});
+  const publish=payload=>publishTeammateResult(env,payload);
   const progressSeen=new Map();
   const publishProgress=async(run,teammate,progress)=>{
     if(!teammate?.agentId||!run.started_by)return;
@@ -1353,7 +1385,7 @@ export async function watchTeammateRuns(env, { ids = null, deadline = 0, pause =
   }
 }
 
-async function postTeammateResult(env, run, t, read, status, {clientId=null,deliveryAgentId=null}={}) {
+async function postTeammateResult(env, run, t, read, status, {clientId=null,deliveryAgentId=null,acpJobId=null}={}) {
   const identity=externalIdentity(run);
   const finish=async state=>{if(identity)await endAssignment(env.DB,{...identity,status:state});};
   if(identity && clientId) {
@@ -1408,6 +1440,7 @@ async function postTeammateResult(env, run, t, read, status, {clientId=null,deli
   const out = await postMessage(env.DB, {
     orgId: run.org_id, key: run.channel, authorLogin: `agent:${agentId}`, body: body.length > MAX_MESSAGE_CHARS ? `${body.slice(0, MAX_MESSAGE_CHARS - 1)}…` : body, kind: "agent",
     parentId: run.thread_id === "-" ? null : run.thread_id, onBehalfOf: run.on_behalf_of || null, roomHookSource: Boolean(run.room_hook_source), clientId, assignmentFence:externalGrant?.replyFence || null,
+    acpReply: acpJobId ? { jobId: acpJobId, provider: run.provider } : null,
   });
   if (out.row) {await finish(status==='idle'?'finished':'failed');await broadcastStored(env, run.org_id, run.channel, out.row);return {published:true};}
   if(['thread_gone','webhook_revoked','execution_changed'].includes(out.code)){await finish('cancelled');return {cancelled:true};}

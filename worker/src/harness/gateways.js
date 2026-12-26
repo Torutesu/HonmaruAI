@@ -122,7 +122,7 @@ export async function expireGatewayJobs(db, at = now(), env = null) {
   return result;
 }
 
-export async function handleGateways(request, env, url, input) {
+export async function handleGateways(request, env, url, input, after) {
   const parts = url.pathname.split('/').filter(Boolean);
   const db = env.DB;
   const nodeRoute = isGatewayNodeRoute(url.pathname);
@@ -471,7 +471,20 @@ export async function handleGateways(request, env, url, input) {
     // in rather than that it was refused. Nothing about the job changes.
     const r = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs SET status = ?5, result = ?6, finished_at = ?4 WHERE ${guard}`)
       .bind(parts[2], g.id, leaseHash, at, input.status, JSON.stringify(result)).run();
-    if (r.meta?.changes) { await settleWorkflowProgram(db,parts[2],env); return json({ ok: true }); }
+    if (r.meta?.changes) {
+      await settleWorkflowProgram(db,parts[2],env);
+      if (after && finishedPayload?.acp === true && finishedPayload.conversationContext && input.status === 'succeeded' && result.exitCode === 0) {
+        after(async () => {
+          try {
+            const { publishFinishedAcpReply } = await import('../channelRoutes.js');
+            await publishFinishedAcpReply(env, g.org_id, g.id, parts[2], finishedPayload.conversationContext);
+          } catch {
+            console.error('ACP finish reply delivery failed');
+          }
+        });
+      }
+      return json({ ok: true });
+    }
     const done = await db.prepare('SELECT 1 FROM hx_gateway_jobs WHERE id = ?1 AND gateway_id = ?2 AND lease_hash = ?3 AND status = ?4 AND result = ?5')
       .bind(parts[2], g.id, leaseHash, input.status, JSON.stringify(result)).first();
     if(done)await settleWorkflowProgram(db,parts[2],env);

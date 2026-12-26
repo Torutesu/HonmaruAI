@@ -452,7 +452,7 @@ export async function handleHarness(request, env, url, context = {}) {
     return json(saved);
   }
 
-  if (parts[0] === 'gateways') return handleGateways(request, env, url, input);
+  if (parts[0] === 'gateways') return handleGateways(request, env, url, input, context.after);
 
   // ── Mode ──────────────────────────────────────────────────────────────
   if (url.pathname === "/orgs/mode") {
