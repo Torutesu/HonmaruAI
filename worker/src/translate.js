@@ -97,9 +97,10 @@ export async function translateMessages(db, orgId, rows, { locale, provider, all
   const failed = {};
   if (!wanted.length) return { byId, called: false, failed };
   const ids = wanted.map((r) => r.id);
+  // A room directory can exceed D1's 100-parameter limit in a single read.
   const { results: kept } = await db.prepare(
-    `SELECT message_id, source_hash, body FROM message_translations WHERE org_id = ?1 AND locale = ?2 AND message_id IN (${ids.map((_, i) => `?${i + 3}`).join(", ")})`
-  ).bind(orgId, lang, ...ids).all().catch(() => ({ results: [] }));
+    `SELECT message_id, source_hash, body FROM message_translations WHERE org_id = ?1 AND locale = ?2 AND message_id IN (SELECT value FROM json_each(?3))`
+  ).bind(orgId, lang, JSON.stringify(ids)).all().catch(() => ({ results: [] }));
   const cached = new Map((kept || []).map((k) => [k.message_id, k]));
   const missing = [];
   for (const r of wanted) {
