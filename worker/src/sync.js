@@ -7,13 +7,30 @@ import { allowanceFor } from "./gate.js";
 import { fileCardUnderBusiness } from "./classify.js";
 import { jevFor } from "./orgAI.js";
 
+const SEEN_BATCH_SIZE = 50;
+
+async function alreadyIngestedIds(db, connectorId, messages, githubId) {
+  const ids = [...new Set(messages.map(({ id }) => id).filter(Boolean))];
+  if (!ids.length) return new Set();
+
+  // Like isIngested, this checks the account's marker across workspaces.
+  // Pulling into a different workspace must not re-ingest the same item.
+  const lookup = db.prepare(
+    "SELECT 1 AS ok FROM ingested_items WHERE connector = ?1 AND external_id = ?2 AND user_github_id = ?3"
+  );
+  const results = await db.batch(ids.map((id) => lookup.bind(connectorId, id, String(githubId))));
+  return new Set(ids.filter((_, i) => results[i].results.length > 0));
+}
+
 // The loop is deliberately ignorant of which connector it is running: fetch,
 // skip what we have seen, ask whether it needs a decision, and record the answer
 // either way.
 export async function syncConnector(connector, { env, session, orgId, userId, readerLanguage, provider }) {
   // Connectors that need a per-user setting (Notion needs a chosen database)
   // sit out until it exists — no error, no half-state, and no Composio call.
-  const config = await getConnectorConfig(env.DB, session.github_id, connector.id);
+  const config = connector.requiresConfig
+    ? await getConnectorConfig(env.DB, session.github_id, connector.id)
+    : null;
   if (connector.requiresConfig && !config) {
     return { connector: connector.id, scanned: 0, created: 0, skipped: "not configured" };
   }
@@ -48,22 +65,24 @@ export async function syncConnector(connector, { env, session, orgId, userId, re
   const messages = connector.parse(payload);
   let created = 0;
 
-  for (const message of messages) {
-    if (!message.id) continue;
-    if (await isIngested(env.DB, connector.id, message.id, session.github_id)) continue;
-    // A manual pull and the cron can read the same new message at once;
-    // only the run that claims it judges it, so it is one card and one
-    // model call. Claimed, it may have been finished just before: asked
-    // again. The claim goes when the work does, or is taken over once
-    // stale, so a run that died holding it does not hold the message for
-    // ever.
-    const claimed = await claimItem(env.DB, connector.id, message.id, session.github_id, orgId);
-    if (!claimed) continue;
-    try {
-      if (await isIngested(env.DB, connector.id, message.id, session.github_id)) continue;
-      created += await ingestOne(connector, message, { env, session, orgId, userId, readerLanguage, provider });
-    } finally {
-      await releaseItem(env.DB, connector.id, message.id, session.github_id, orgId);
+  for (let start = 0; start < messages.length; start += SEEN_BATCH_SIZE) {
+    const chunk = messages.slice(start, start + SEEN_BATCH_SIZE);
+    const seen = await alreadyIngestedIds(env.DB, connector.id, chunk, session.github_id);
+    for (const message of chunk) {
+      if (!message.id || seen.has(message.id)) continue;
+      // Manual sync and cron can find the same new item. Only the run that
+      // claims it judges it. Check again after claiming in case the other run
+      // finished since the batch read.
+      const claimed = await claimItem(env.DB, connector.id, message.id, session.github_id, orgId);
+      if (!claimed) continue;
+      try {
+        if (!(await isIngested(env.DB, connector.id, message.id, session.github_id))) {
+          created += await ingestOne(connector, message, { env, session, orgId, userId, readerLanguage, provider });
+        }
+        seen.add(message.id);
+      } finally {
+        await releaseItem(env.DB, connector.id, message.id, session.github_id, orgId);
+      }
     }
   }
 
