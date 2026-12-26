@@ -123,9 +123,21 @@ export async function finishSaved(db, orgId, login, id) {
 /// Each row is claimed before it is acted on, so two overlapping runs never
 /// send one message twice.
 export async function runMinuteJobs(env, { now = new Date(), broadcast } = {}) {
+  // A scheduled broadcast can queue chat pushes, so drain them after the
+  // broadcasts. Run one Later reminder at a time alongside that chain.
+  const [messages, reminders] = await Promise.allSettled([
+    sendScheduledMessagesAndPushes(env, now, broadcast),
+    sendLaterReminders(env, now),
+  ]);
+  if (messages.status === "rejected") throw messages.reason;
+  if (reminders.status === "rejected") throw reminders.reason;
+  return { sent: messages.value, reminded: reminders.value };
+}
+
+async function sendScheduledMessagesAndPushes(env, now, broadcast) {
   const db = env.DB;
   const at = now.toISOString();
-  let sent = 0; let reminded = 0;
+  let sent = 0;
   // Not finding the scheduled messages must not stop the rest of the
   // minute: the message pushes below run from here too. A message is held
   // while a run sends it and marked sent only once it is in the
@@ -172,6 +184,13 @@ export async function runMinuteJobs(env, { now = new Date(), broadcast } = {}) {
   }
   // Messages that waited a minute to see whether they were read.
   await sendDuePushes(env, now.getTime()).catch((err) => console.error("message pushes failed", err?.message || err));
+  return sent;
+}
+
+async function sendLaterReminders(env, now) {
+  const db = env.DB;
+  const at = now.toISOString();
+  let reminded = 0;
   // A reminder is held while a run brings it back, as a scheduled message is,
   // and closed (`reminded_at`) only once its card is saved and announced, or
   // once there is a lasting reason not to bring it back. A run that fails or
@@ -247,5 +266,5 @@ export async function runMinuteJobs(env, { now = new Date(), broadcast } = {}) {
       console.error("reminder failed", err?.message || err);
     }
   }
-  return { sent, reminded };
+  return reminded;
 }
