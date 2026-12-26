@@ -37,6 +37,12 @@ test('authenticated administrators cannot bypass private file scope or another w
  expect((await call(`/hx/files/${id}/content?expectedVersion=1&size=5`,'PUT','other',token,true)).status).toBe(409);
  expect((await (await call('/hx/files?scope=all')).json()).files).toEqual([]);
  expect((await call('/hx/files?scope=all&orgId=another-workspace')).status).toBe(403);
+ const recent=()=>call('/hx/files?scope=g%3Aclosed&order=recent');
+ expect(await (await recent()).json()).toEqual({files:[],next:null});
+ await env.DB.prepare("INSERT INTO conversation_members (org_id,channel,login,added_at) VALUES (?,'g:closed','file-human',?)").bind(orgId,new Date().toISOString()).run();
+ expect((await (await recent()).json()).files.map(file=>file.id)).toEqual([id]);
+ await env.DB.prepare("DELETE FROM conversation_members WHERE org_id=? AND channel='g:closed' AND login='file-human'").bind(orgId).run();
+ expect(await (await recent()).json()).toEqual({files:[],next:null});
 });
 
 test('room file scope resolution rejects unavailable and foreign rooms',async()=>{

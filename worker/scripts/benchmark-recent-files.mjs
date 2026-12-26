@@ -10,7 +10,7 @@ if(!baseline)throw new Error('Pass the path to the baseline checkout.');
 const candidate=fileURLToPath(new URL('../../',import.meta.url));
 const at='2026-01-01T00:00:00.000Z';
 const updated=index=>new Date(Date.parse(at)+Math.floor(index/3)*1000).toISOString();
-const fileId=index=>'file-'+String(index).padStart(6,'0');
+const fileId=index=>'00000000-0000-4000-8000-'+String(index).padStart(12,'0');
 const median=samples=>samples.toSorted((a,b)=>a-b)[samples.length>>1];
 const ms=value=>value.toFixed(2);
 const cpuSince=start=>{
@@ -23,7 +23,8 @@ async function load(repo) {
  const schema=read('schema.sql');
  const migrations=read('migrations.sql').split('\n').filter(line=>/^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|UPDATE )/.test(line));
  const {handleFileReads}=await import(pathToFileURL(resolve(repo,'worker/src/harness/fileReadRoutes.js')));
- return {schema,migrations,handleFileReads};
+ const {appendFileVersion}=await import(pathToFileURL(resolve(repo,'worker/src/harness/fileVersionLedger.js')));
+ return {schema,migrations,handleFileReads,appendFileVersion};
 }
 
 function fixture({schema,migrations},count,analyze) {
@@ -78,21 +79,74 @@ function fixture({schema,migrations},count,analyze) {
  return {db,createCpu,editCpu,bytes};
 }
 
+function sqliteBinding(db,onPrepare=()=>{}) {
+ return {
+  prepare(sql){
+   onPrepare();
+   const statement=db.prepare(sql);
+   // D1 binds unused numbered slots when a statement skips a number.
+   statement.setAllowUnknownNamedParameters(true);
+   return {bind(...values){
+    const args=Object.fromEntries(values.map((value,index)=>[String(index+1),value]));
+    return {
+     all:()=>({results:statement.all(args)}),
+     run:()=>({meta:{changes:statement.run(args).changes}}),
+    };
+   }};
+  },
+  batch(statements){
+   db.exec('BEGIN');
+   try{
+    const results=statements.map(statement=>statement.run());
+    db.exec('COMMIT');
+    return results;
+   }catch(error){
+    db.exec('ROLLBACK');
+    throw error;
+   }
+  },
+ };
+}
+
 async function readPage({handleFileReads},db,params,userId='1') {
  const url=new URL('https://synthetic.invalid/hx/files?order=recent&'+params);
  let queries=0;
- const binding={prepare(sql){
-  queries++;
-  const statement=db.prepare(sql);
-  return {bind:(...values)=>({async all(){
-   const args=Object.fromEntries(values.map((value,index)=>[String(index+1),value]));
-   return {results:statement.all(args)};
-  }})};
- }};
- const response=await handleFileReads(new Request(url),{DB:binding},url,{orgId:'org',userId});
+ const DB=sqliteBinding(db,()=>{queries++});
+ const response=await handleFileReads(new Request(url),{DB},url,{orgId:'org',userId});
  assert.equal(response.status,200);
  assert.equal(queries,1);
  return response.json();
+}
+
+async function measureSingleEdits(revisions,databases,count) {
+ const bindings=databases.map(db=>sqliteBinding(db));
+ const staging=databases.map(db=>db.prepare(`INSERT INTO hx_workspace_file_uploads
+  (org_id,id,file_id,object_key,created_by,expected_version,created_at,expires_at,status)
+  VALUES ('org',?,?,?,'1',?,?,?,'uploading')`));
+ const samples=[[],[]];
+ const workspaceGroups=Math.floor(count/7);
+ const rounds=Math.min(54,workspaceGroups);
+ for(let sample=0;sample<rounds;sample++){
+  const index=7*Math.floor(sample*workspaceGroups/rounds)+1;
+  const id=fileId(index);
+  const expectedVersion=index<10000?2:1;
+  const stageId='stage-'+id;
+  const objectKey='org/org/workspace-files/'+stageId;
+  const now=Date.now();
+  for(const side of [sample%2,1-sample%2]){
+   staging[side].run(stageId,id,objectKey,expectedVersion,now,now+60000);
+   const start=process.cpuUsage();
+   const result=await revisions[side].appendFileVersion(bindings[side],{
+    orgId:'org',fileId:id,createdBy:'1',expectedVersion,stageId,
+    objectKey,contentHash:'1'.repeat(64),contentType:'application/pdf',size:2048,
+    at:updated(count+10004+sample),
+   });
+   const elapsed=cpuSince(start);
+   assert.deepEqual(result,{saved:true,version:expectedVersion+1});
+   if(sample>=3)samples[side].push(elapsed);
+  }
+ }
+ return samples.map(values=>median(values).toFixed(3));
 }
 
 const before=await load(baseline), after=await load(candidate);
@@ -118,12 +172,14 @@ for(const count of [120,50000]){
    ['denied workspace','scope=workspace','2'],
    ['all scopes','scope=all'],
    ['search miss','scope=workspace&query=absent-fixture'],
+   ['sparse search','scope=workspace&query='+fileId(count-2)],
    ['include deleted','scope=workspace&includeDeleted=true'],
   ]){
    const expected=await readPage(before,old.db,params,user);
    assert.deepEqual(await readPage(after,next.db,params,user),expected,label);
    if(label==='small room')assert.deepEqual(expected.files.map(file=>file.path),['例/🗂.pdf']);
    if(label.startsWith('denied')||label==='search miss')assert.deepEqual(expected.files,[]);
+   if(label==='sparse search')assert.deepEqual(expected.files.map(file=>file.id),[fileId(count-2)]);
    if(label==='include deleted')assert.equal(expected.files[0].deleted,true);
    assert.ok(expected.files.every(file=>file.id!=='draft'&&file.id!=='purged'));
    const timings=[[],[]];
@@ -136,6 +192,7 @@ for(const count of [120,50000]){
    }
    console.log(label,'CPU ms:',...timings.map(samples=>ms(median(samples))));
   }
+  console.log('single ledger edit CPU ms:',...await measureSingleEdits([before,after],[old.db,next.db],count));
   old.db.close();
   next.db.close();
  }

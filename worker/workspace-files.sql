@@ -32,7 +32,9 @@ CREATE TABLE IF NOT EXISTS hx_workspace_file_public_urls (
  FOREIGN KEY(org_id,file_id,version) REFERENCES hx_workspace_file_versions(org_id,file_id,version) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS hx_workspace_files_listing ON hx_workspace_files(org_id,path,id);
-CREATE INDEX IF NOT EXISTS hx_workspace_files_scoped_recent ON hx_workspace_files(org_id,scope,updated_at DESC,id DESC) WHERE current_version>0;
+/* Recent Files scans this index backwards. New timestamps sort after older
+   ones within each scope, so chronological writes can pack more tightly. */
+CREATE INDEX IF NOT EXISTS hx_workspace_files_scoped_recent ON hx_workspace_files(org_id,scope,updated_at,id) WHERE current_version>0;
 CREATE TABLE IF NOT EXISTS hx_workspace_file_purges (
  org_id TEXT NOT NULL, file_id TEXT NOT NULL, version INTEGER NOT NULL,
  created_by TEXT NOT NULL, created_at TEXT NOT NULL, reason TEXT NOT NULL,
