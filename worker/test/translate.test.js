@@ -200,6 +200,37 @@ test('sidebar keeps canonical preview available while the viewer disables cached
   expect(await read()).toMatchObject({ preview: said.body, originalPreview: said.body });
 });
 
+test('large preview lists keep cache hits within the D1 parameter limit', async () => {
+  const { sourceHash, translateMessages } = await import('../src/translate.js');
+  const body = '金曜日から始めます';
+  const rows = Array.from({ length: 99 }, (_, i) => ({ id: `preview-${i}`, body }));
+  const insert = env.DB.prepare('INSERT INTO message_translations (org_id, message_id, locale, source_hash, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)');
+  const keep = (id, text, { orgId = ORG, locale = 'en', source = body } = {}) =>
+    insert.bind(orgId, id, locale, sourceHash(source), text, new Date().toISOString());
+  await env.DB.batch([
+    ...rows.map(({ id }) => keep(id, `Starts Friday (${id})`)),
+    keep('edited', 'Starts Thursday', { source: '木曜日から始めます' }),
+    keep('other-workspace', 'Another workspace', { orgId: 'elsewhere' }),
+    keep('other-language', 'Empieza el viernes', { locale: 'es' }),
+  ]);
+  // Enforce the production limit while executing the lookup against local D1.
+  const db = {
+    prepare: (sql) => ({
+      bind: (...args) => args.length <= 100
+        ? env.DB.prepare(sql).bind(...args)
+        : { all: async () => { throw new Error('D1 parameter limit exceeded'); } },
+    }),
+  };
+  const misses = ['edited', 'other-workspace', 'other-language', 'uncached'];
+  const read = [...rows, rows[0], ...misses.map(id => ({ id, body }))];
+  const out = await translateMessages(db, ORG, read, { locale: 'en-US', provider: null });
+  expect(out).toEqual({
+    byId: Object.fromEntries(rows.map(({ id }) => [id, `Starts Friday (${id})`])),
+    called: false,
+    failed: Object.fromEntries(misses.map(id => [id, 'no_provider'])),
+  });
+});
+
 test('the sidebar never waits on the model: a new preview goes out as written, translated past the response for the next read (#845)', async () => {
   const said = (await (await post('/channels/messages', toru, { orgId: ORG, channel: 'b:cafe', body: '金曜日から始めます' })).json()).message;
   let calls = 0;
