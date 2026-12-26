@@ -1294,7 +1294,7 @@ export async function publishFinishedAcpReply(env, orgId, gatewayId, jobId, conv
       !await mayRunAgent(env.DB, orgId, { id: teammate.agentId }, run.requester_id)) return;
   const read = await readRun(env, teammate, run);
   if (read.stop !== 'end_turn' || !read.texts.length) return;
-  const status = await settleRun(env.DB, run, read, new Date(), {deliveryAgentId:teammate.agentId,acpJobId:jobId});
+  const status = await settleRun(env.DB, run, read, new Date(), {deliveryAgentId:teammate.agentId});
   if (status) await drainTeammateResults(env, payload => publishTeammateResult(env, payload), {turn:run});
 }
 

@@ -142,8 +142,8 @@ test('a workspace ACP teammate queues prompts for a node without sending host la
 });
 
 test.each([
- 'scoped success', 'direct chat', 'racing poll', 'missed callback', 'finish before run registration', 'cancelled job',
- 'revoked node', 'revoked requester', 'deleted source', 'runtime fallback', 'other provider', 'assignment',
+ 'scoped success', 'direct chat', 'racing poll', 'missed callback', 'finish before run registration', 'cancelled job', 'finish before cancellation',
+ 'revoked node', 'revoked requester', 'revoked room access', 'deleted source', 'runtime fallback', 'other provider', 'assignment',
  'superseded turn', 'requester revoked at write', 'write and acknowledgement failures', 'failed authorization read', 'disabled agent',
 ])('ACP finish keeps scoped delivery with %s',async scenario=>{
  const {handleHarness}=await import('../src/harness/routes.js');
@@ -162,6 +162,10 @@ test.each([
  expect(job.id).toBe(run.remote_id);
  if(scenario==='cancelled job') {
    expect((await send('POST',`/gateways/jobs/${job.id}/cancel`,toru,{orgId:ORG})).ok).toBe(true);
+ }
+ if(scenario==='revoked room access') {
+   await env.DB.prepare("UPDATE businesses SET private=1 WHERE org_id=?1 AND slug='cafe'").bind(ORG).run();
+   await env.DB.prepare("DELETE FROM conversation_members WHERE org_id=?1 AND channel='b:cafe'").bind(ORG).run();
  }
  if(scenario==='finish before run registration') {
    await env.DB.prepare("UPDATE ai_teammate_runs SET status='starting', remote_id='' WHERE org_id=?1 AND id=?2").bind(ORG,run.id).run();
@@ -196,7 +200,7 @@ test.each([
      if(scenario==='failed authorization read'&&sql==='SELECT login FROM users WHERE github_id=?1') {
        return {bind:()=>({first:async()=>{failedAuthReads++;throw new Error('test authorization read failure');}})};
      }
-     if(scenario==='superseded turn'&&sql.startsWith('SELECT status, result, acp_progress, acp_progress_at FROM hx_gateway_jobs')) {
+     if(scenario==='superseded turn'&&sql.startsWith('SELECT status, result, acp_progress, acp_progress_at')) {
        return {bind:(...args)=>({first:async()=>{
          const read=await query.bind(...args).first();
          await target.prepare("UPDATE ai_teammate_runs SET remote_id='next-job',turn_version=turn_version+1 WHERE org_id=?1 AND id=?2").bind(ORG,run.id).run();
@@ -215,6 +219,11 @@ test.each([
  const response=await handleHarness(finish,{...env,DB:db},new URL(finish.url),{after:work=>callbacks.push(work)});
  expect(response.status).toBe(scenario==='cancelled job'?409:200);
  expect(callbacks).toHaveLength(['cancelled job','runtime fallback'].includes(scenario)?0:1);
+ if(scenario==='finish before cancellation') {
+   const cancel=await send('POST',`/gateways/jobs/${job.id}/cancel`,toru,{orgId:ORG});
+   expect(cancel.status).toBe(409);
+   expect(await cancel.json()).toMatchObject({code:'already_terminal'});
+ }
  if(scenario==='revoked node') {
    await env.DB.prepare('UPDATE hx_gateways SET revoked_at=?1 WHERE org_id=?2 AND id=?3').bind(Date.now(),ORG,gateway.id).run();
  }
@@ -252,9 +261,11 @@ test.each([
    expect(await readDelivery()).toEqual({status:'published',attempts:3});
    expect(await env.DB.prepare('SELECT status,turn_version,remote_id FROM ai_teammate_runs WHERE org_id=?1 AND id=?2').bind(ORG,run.id).first())
      .toEqual({status:'running',turn_version:1,remote_id:nextJob.id});
- } else if(scenario==='racing poll') {
+ } else if(scenario==='racing poll'||scenario==='finish before cancellation') {
    await Promise.all([callbacks[0](),poll()]);
+   await poll();
    expect(await readReplies()).toEqual([{body:reply}]);
+   expect(await readDelivery()).toEqual({status:'published',attempts:1});
  } else {
    if(scenario!=='missed callback') for(const callback of callbacks)await callback();
    expect(await readReplies()).toEqual(scenario==='scoped success'||direct?[{body:reply}]:[]);
@@ -271,13 +282,23 @@ test.each([
      expect(await readReplies()).toEqual([]);
      expect(await readDelivery()).toEqual({status:'cancelled',attempts:1});
    }
-   if(scenario==='failed authorization read'||scenario==='disabled agent') {
+   if(scenario==='failed authorization read') {
      expect(await readDelivery()).toBeNull();
-     if(scenario==='disabled agent') {
-       expect((await send('PUT','/teammates',toru,{orgId:ORG,provider:'acp',enabled:true,gatewayId:gateway.id,agentKey:'fixture'})).status).toBe(200);
-     } else expect(failedAuthReads).toBe(1);
+     expect(failedAuthReads).toBe(1);
      await poll();
      expect(await readReplies()).toEqual([{body:reply}]);
+   }
+   if(['revoked node','revoked requester','revoked room access','disabled agent'].includes(scenario)) {
+     expect(await readDelivery()).toBeNull();
+     await poll();
+     await poll();
+     expect(await readReplies()).toEqual([]);
+     expect(await readDelivery()).toEqual({status:'cancelled',attempts:1});
+   }
+   if(scenario==='cancelled job') {
+     await poll();
+     expect(await readReplies()).toHaveLength(1);
+     expect(await readReplies()).not.toContainEqual({body:reply});
    }
    if(scenario==='finish before run registration') {
      await env.DB.prepare("UPDATE ai_teammate_runs SET status='running', remote_id=?3 WHERE org_id=?1 AND id=?2").bind(ORG,run.id,job.id).run();
