@@ -1,12 +1,23 @@
 import { env } from 'cloudflare:test';
 import { expect, test } from 'vitest';
-import { activityFeed, threadsFor } from '../src/channels.js';
+import { activityFeed, channelActivity, threadsFor } from '../src/channels.js';
 
 const org = 'inbox-recent';
 const members = [
   { login: 'alice', ref: 'alice-ref', name: 'Alice' },
   { login: 'bob', ref: 'bob-ref', name: 'Bob' },
 ];
+
+test.each([false, true])('recent inbox index preserves the winning sidebar preview (statistics: %s)', async analyzed => {
+  await env.DB.prepare(`INSERT INTO channel_messages
+    (id,org_id,channel,body,created_at,parent_id,also_channel,author_login) VALUES
+    ('reply-first',?1,'b:room','Reply','same time','root',1,'bob'),
+    ('root-last',?1,'b:room','Root','same time',NULL,0,'alice')`).bind(org).run();
+  if (analyzed) await env.DB.exec('ANALYZE channel_messages');
+
+  const activity = await channelActivity(env.DB, org, 'alice', members);
+  expect(activity.map(entry => entry._row.id)).toEqual(['root-last', 'reply-first']);
+});
 
 test('inbox reads seek to the workspace window or one thread', async () => {
   const recent = [];

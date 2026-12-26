@@ -1063,6 +1063,8 @@ const inboxThreadScope = (slot) => `AND m.id IN (
 
 // Preserve the workspace parent-index scan order within each timestamp.
 const inboxTieOrder = "m.parent_id, m.rowid";
+// Opt into the inbox index for every rowid. Unary + avoids a competing rowid seek.
+const inboxRowidBound = "AND +m.rowid <= 9223372036854775807";
 
 export async function replyInboxDeliveries(db, orgId, row, members, logins) {
   const parentId = row.parent_id;
@@ -1119,6 +1121,7 @@ export async function activityFeed(db, orgId, login, members, { days = 30, limit
          FROM ${messages} LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND ${VISIBLE} AND m.deleted_at IS NULL AND m.created_at >= ?3
           AND (m.author_login IS NULL OR m.author_login != ?2)
+          ${parentId ? "" : inboxRowidBound}
         ORDER BY m.created_at DESC, ${inboxTieOrder} LIMIT 500`
     ).bind(orgId, login, since, ...(parentId ? [parentId] : [])).all(),
     db.prepare(
@@ -1282,7 +1285,7 @@ export async function threadsFor(db, orgId, login, members, { days = 30, limit =
     db.prepare(
       `SELECT m.*, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name FROM channel_messages m LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND ${VISIBLE} AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL AND m.created_at >= ?3
-          ${parentId ? "AND m.parent_id = ?4" : ""}
+          ${parentId ? "AND m.parent_id = ?4" : inboxRowidBound}
         ORDER BY m.created_at DESC, ${parentId ? "m.rowid DESC" : inboxTieOrder} LIMIT 1000`
     ).bind(orgId, login, since, ...(parentId ? [parentId] : [])).all(),
     db.prepare(

@@ -44,8 +44,8 @@ ALTER TABLE channel_messages ADD COLUMN pinned_at TEXT;
 ALTER TABLE channel_messages ADD COLUMN pinned_by TEXT;
 CREATE INDEX IF NOT EXISTS idx_channel_messages_parent ON channel_messages(org_id, parent_id);
 CREATE INDEX IF NOT EXISTS idx_channel_thread_page ON channel_messages(org_id, parent_id, created_at) WHERE deleted_at IS NULL;
-/* Inbox reads walk this index backward and sort only messages with the same timestamp. */
-CREATE INDEX IF NOT EXISTS idx_channel_messages_live_recent ON channel_messages(org_id, created_at) WHERE deleted_at IS NULL;
+/* The all-rowid bound keeps the index exclusive to inbox reads. Unary + prevents a rowid seek. */
+CREATE INDEX IF NOT EXISTS idx_channel_messages_live_recent ON channel_messages(org_id, created_at) WHERE deleted_at IS NULL AND +rowid <= 9223372036854775807;
 ALTER TABLE memberships ADD COLUMN status_emoji TEXT;
 ALTER TABLE memberships ADD COLUMN status_text TEXT;
 ALTER TABLE memberships ADD COLUMN status_until TEXT;
