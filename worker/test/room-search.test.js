@@ -33,6 +33,12 @@ test('room search walks rowids in order and only returns visible literal matches
   expect(next.messages.map(row => row.id)).toEqual(['hit-6', 'hit-5', 'hit-4', 'hit-3', 'hit-2', 'hit-1']);
   expect(next.nextCursor).toBeNull();
   expect(await search('0', '%_')).toEqual({ messages: [], nextCursor: null });
+
+  await env.DB.prepare(`INSERT INTO channel_messages (rowid, id, org_id, channel, body, created_at)
+    VALUES (9223372036854775807, 'last-rowid', ?1, ?2, 'rowid edge', 'same time'),
+      (-1, 'negative-rowid', ?1, ?2, 'rowid edge', 'same time')`).bind(ORG, ROOM).run();
+  expect((await search(null, 'rowid edge')).messages.map(row => row.id)).toEqual(['last-rowid', 'negative-rowid']);
+  expect((await search('0', 'rowid edge')).messages.map(row => row.id)).toEqual(['negative-rowid']);
 });
 
 test('room search seeks by rowid within its room and avoids sorting matches', async () => {
@@ -64,6 +70,6 @@ test('room search seeks by rowid within its room and avoids sorting matches', as
     const detail = plan.map(row => row.detail).join(' ');
     expect(detail).not.toContain('TEMP B-TREE');
     expect(detail).toMatch(/SEARCH m USING INDEX \w+ \(org_id=\? AND channel=\?/);
-    if (before) expect(detail).toContain('rowid<?');
+    expect(detail).toContain('rowid<?');
   }
 });
