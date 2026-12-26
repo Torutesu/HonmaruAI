@@ -227,16 +227,23 @@ export class OrgRelay {
       }
       // Events for named people only — a direct conversation's message goes
       // to the two people in it, never the room.
+      let roomSocketHints;
       for (const d of Array.isArray(deliveries) ? deliveries : []) {
         if (d && typeof d.to === "string" && d.event && typeof d.event === "object") {
+          const scoped = d.event.name === "channel_inbox_changed" || (d.event.name === "channel_message" && d.event.value?.inboxScoped);
+          const channel = scoped ? d.channel : d.event.name === "channel_message" ? d.event.value?.message?.channel : null;
+          const isRoom = typeof channel === "string" && channel.startsWith("b:");
+          if (isRoom) {
+            roomSocketHints ??= this.roomSocketHints(orgId);
+            if (!this.hasOpenSocket(orgId, d.to, roomSocketHints.get(d.to))) continue;
+          }
           // A room audience may have changed since the HTTP handler built it.
           // Recheck at the socket boundary before delivering room message data.
-          const channel = d.event.name === 'channel_message' ? d.event.value?.message?.channel : null;
-          if (d.event.name === "channel_inbox_changed" || (d.event.name === "channel_message" && d.event.value?.inboxScoped)) {
-            if (typeof d.channel === "string") await this.sendScopedChannelEvent(orgId, d.channel, d.event, d.to);
+          if (scoped) {
+            if (typeof channel === "string") await this.sendScopedChannelEvent(orgId, channel, d.event, d.to);
             continue;
           }
-          if (typeof channel === 'string' && channel.startsWith('b:')) {
+          if (isRoom) {
             try {
               if (!await isOrgMemberLogin(this.db,orgId,d.to)) continue;
               const room = await this.db.prepare("SELECT 1 FROM businesses WHERE org_id=?1 AND 'b:'||slug=?2 AND archived_at IS NULL").bind(orgId,channel).first();
@@ -450,6 +457,25 @@ export class OrgRelay {
         if (OrgRelay.listening(att, orgId) && readers.has(att.userId)) OrgRelay.deliver(ws, text);
       }
     } catch { /* an unreadable audience gets no event */ }
+  }
+
+  roomSocketHints(orgId) {
+    const hints = new Map();
+    for (const ws of this.state.getWebSockets()) {
+      const att = ws.deserializeAttachment();
+      if (OrgRelay.listening(att, orgId)) hints.set(att.userId, ws);
+    }
+    return hints;
+  }
+
+  hasOpenSocket(orgId, userId, hint) {
+    const matches = ws => {
+      if (!ws || (ws.readyState !== undefined && ws.readyState !== 1)) return false;
+      const att = ws.deserializeAttachment();
+      return OrgRelay.listening(att, orgId) && att.userId === userId;
+    };
+    // A recipient can join or leave while an earlier delivery waits on D1.
+    return matches(hint) || this.state.getWebSockets().some(matches);
   }
 
   sendTo(orgId, userId, obj) {
