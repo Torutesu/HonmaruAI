@@ -1,5 +1,5 @@
 import {processDocumentOne} from './document-client.mjs';
-import { setTimeout as sleep } from 'node:timers/promises';
+import timers, { setTimeout as sleep } from 'node:timers/promises';
 import { runIsolated } from './runner.mjs';
 import {runWorkflowIsolated,WORKFLOW_EXECUTION_TIMEOUT_MS} from './workflow-runner.mjs';
 import {runAcp,configuredAcpAgentIds} from './acp.mjs';
@@ -91,7 +91,11 @@ export async function serveRemoteMcpEgress(call, { signal, onError = () => {}, o
   }
 }
 
-export async function processOne(call, { signal, run = runIsolated, runWorkflow = runWorkflowIsolated, runAcpAgent = runAcp, runBrowser = runBrowserSessionAction, acpAgents = {}, retryMs = FINISH_RETRY_MS, heartbeatIntervalMs = 10000, heartbeatGraceMs = 60000, browserControlPollIntervalMs = 6000, browserAuthorizationCheckIntervalMs = 1500 } = {}) {
+export async function processOne(call, options = {}) {
+  return (await processExecutionJob(call, options)) !== 'empty';
+}
+
+async function processExecutionJob(call, { signal, run = runIsolated, runWorkflow = runWorkflowIsolated, runAcpAgent = runAcp, runBrowser = runBrowserSessionAction, acpAgents = {}, retryMs = FINISH_RETRY_MS, heartbeatIntervalMs = 10000, heartbeatGraceMs = 60000, browserControlPollIntervalMs = 6000, browserAuthorizationCheckIntervalMs = 1500 } = {}) {
   const capabilities=['workflow-program-v1'];
   // This is a separate, one-action capability. ACP remains opt-in by the
   // local agent allowlist and does not grant native Harness Agents access.
@@ -99,7 +103,7 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
   const localAcpAgents=configuredAcpAgentIds(acpAgents);
   if(localAcpAgents.length)capabilities.push('acp-v1');
   const { job } = await call('claim',{capabilities,acpAgents:localAcpAgents});
-  if (!job) return false;
+  if (!job) return 'empty';
   const cancel = new AbortController();
   const controlStop = new AbortController();
   let controlPump = null;
@@ -304,25 +308,28 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
     catch { result = { status: 'failed', stdout: '', stderr: 'The local runtime could not start this execution.', exitCode: null }; }
     controlStop.abort();
     if(controlPump)await controlPump.catch(()=>{});
-    if (leaseLost || browserAuthorizationLost) return true;
+    if (leaseLost || browserAuthorizationLost) return 'interrupted';
     // The result is kept until the server has it. A failed upload is tried
     // again, the heartbeat holding the lease meanwhile, rather than the job
     // left to expire as a failure; the code is never run again for it. A
     // refusal (cancelled, revoked, the lease gone) ends it at once, and a
     // reply saying the result is already in counts as delivered.
     for (let attempt = 0; ; attempt += 1) {
-      try { await call(`jobs/${job.id}/finish`, { lease: job.lease, ...result }); return true; }
+      try { await call(`jobs/${job.id}/finish`, { lease: job.lease, ...result }); return 'finished'; }
       catch (error) {
-        if (error.code === 'already_finished') return true;
+        if (error.code === 'already_finished') return 'finished';
         if (!transient(error) || refused || attempt >= retryMs.length || signal?.aborted) throw error;
       }
-      try { await sleep(retryMs[attempt], undefined, { signal }); } catch { return true; }
+      try { await sleep(retryMs[attempt], undefined, { signal }); } catch { return 'interrupted'; }
     }
   } finally { clearInterval(heartbeat); signal?.removeEventListener('abort', abort); }
 }
 
+const CLAIM_INTERVAL_MS = 5000;
+
 export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
   let preferDocument=false;
+  let nextClaimAt = performance.now() - CLAIM_INTERVAL_MS;
   const egressStop = new AbortController();
   const abortEgress = () => egressStop.abort();
   signal?.addEventListener('abort', abortEgress, { once: true });
@@ -332,26 +339,45 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
   try {
     if (once) { egressStop.abort(); await egressPump; }
     while (!signal?.aborted) {
+      // Bank at most one spare poll round. Pace the sustained backlog because
+      // claims and result uploads share quotas with documents and Remote MCP.
+      nextClaimAt = Math.max(nextClaimAt, performance.now() - CLAIM_INTERVAL_MS) + CLAIM_INTERVAL_MS;
+      let finished = false;
+      let pollFailed = false;
       try {
         await beforeClaim();
         if (!signal?.aborted) {
-          const documentAttempt=async()=>{
-            if(!document)return false;
-            try{return await documentRun(document.call,{image:document.image,signal});}
-            catch(error){if([401,403].includes(error.status))throw error;onError(error.status||'document-runtime');return false;}
+          const executionAttempt = async () => {
+            const outcome = await processExecutionJob(call, { signal, acpAgents });
+            finished = outcome === 'finished';
+            return outcome !== 'empty';
           };
-          if(preferDocument){if(!await documentAttempt()&&!signal?.aborted)await processOne(call,{signal,acpAgents});}
-          else if(!await processOne(call,{signal,acpAgents})&&!signal?.aborted)await documentAttempt();
+          const documentAttempt = async () => {
+            if (!document) return false;
+            try { return await documentRun(document.call, { image: document.image, signal }); }
+            catch (error) {
+              if ([401, 403].includes(error.status)) throw error;
+              pollFailed = true;
+              onError(error.status || 'document-runtime');
+              return false;
+            }
+          };
+          if(preferDocument){if(!await documentAttempt()&&!signal?.aborted)await executionAttempt();}
+          else if(!await executionAttempt()&&!signal?.aborted)await documentAttempt();
           preferDocument=!preferDocument;
         }
       }
       catch (error) {
         // Authentication revocation is terminal. Never log the token or payload.
         if ([401, 403].includes(error.status)) throw error;
+        pollFailed = true;
         onError(error.status || 'network');
       }
-      if (once) return;
-      try { await sleep(5000, undefined, { signal }); } catch { return; }
+      if (once || signal?.aborted) return;
+      const delay = finished && !pollFailed ? Math.ceil(nextClaimAt - performance.now()) : CLAIM_INTERVAL_MS;
+      if (delay > 0) {
+        try { await timers.setTimeout(delay, undefined, { signal }); } catch { return; }
+      }
     }
   } finally {
     egressStop.abort();
