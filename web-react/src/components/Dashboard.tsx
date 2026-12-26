@@ -108,6 +108,7 @@ const DECIDED_WORD: Record<string, string> = {
 /// is a sheet over it that closes back to the feed.
 const HARNESS_SCREENS = new Set<Screen>(['home', 'harness', 'apps', 'workflows', 'approvals', 'skills', 'hxagents', 'gateways'])
 const PRESENCE_BATCH_MS = 32
+const PRESENCE_FIRST_FLUSH_MS = 8
 
 function debugEnabled() {
   return import.meta.env.VITE_DEBUG === 'true' || (typeof location !== 'undefined' && location.search.includes('debug'))
@@ -401,19 +402,32 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     let presenceConnected = false
     let pendingPresence: Presence | null = null
     let presenceTimer: ReturnType<typeof setTimeout> | null = null
-    const takePresenceBatch = () => {
+    const clearPresenceTimer = () => {
       if (presenceTimer !== null) clearTimeout(presenceTimer)
       presenceTimer = null
+    }
+    const discardPresenceBatch = () => {
+      clearPresenceTimer()
+      pendingPresence = null
+    }
+    const publishPresence = () => {
       const batch = pendingPresence
       pendingPresence = null
-      return batch
+      if (ignore || !batch) return
+      setPresence((prev) => Object.keys(batch).some((who) => prev[who] !== batch[who]) ? { ...prev, ...batch } : prev)
     }
     const flushPresence = () => {
-      const batch = takePresenceBatch()
-      if (ignore || !batch) return
+      clearPresenceTimer()
+      if (ignore || !pendingPresence) return
       // Keep collecting after every flush. An empty window ends the burst.
       presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS)
-      setPresence((prev) => Object.keys(batch).some((who) => prev[who] !== batch[who]) ? { ...prev, ...batch } : prev)
+      publishPresence()
+    }
+    const flushFirstPresence = () => {
+      // Fast joins can finish early. Keep the rest of the first window open
+      // even when no peers arrived, so paced frames still share a batch.
+      presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS - PRESENCE_FIRST_FLUSH_MS)
+      publishPresence()
     }
     const flushVisiblePresence = () => {
       // Background timers can be throttled. Show the latest dots on return.
@@ -479,8 +493,10 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       // A join sends one frame per peer. Show the first status as soon as
       // it arrives in a visible tab, then collect frames in fixed windows.
       if (presenceTimer !== null) return
-      if (document.visibilityState === 'visible') flushPresence()
-      else presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS)
+      if (document.visibilityState === 'visible') {
+        presenceTimer = setTimeout(flushFirstPresence, PRESENCE_FIRST_FLUSH_MS)
+        publishPresence()
+      } else presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS)
     }
     // A comment or a reaction: the thread under the open card listens for
     // its own card; the counts ride in on the card update that follows.
@@ -559,7 +575,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       // someone comes or goes, and whoever went while the socket was down
       // would stay green. The relay says who is here again on the next join.
       else {
-        takePresenceBatch()
+        discardPresenceBatch()
         setPresence({})
       }
       // How long the relay could not be reached, and why, kept until it can
@@ -607,7 +623,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     window.addEventListener('honmaru:typing-send', typingSend)
     return () => {
       ignore = true
-      takePresenceBatch()
+      discardPresenceBatch()
       document.removeEventListener('visibilitychange', flushVisiblePresence)
       connectionAbandoned('relay')
       window.removeEventListener('honmaru:jam-send', jamSend)

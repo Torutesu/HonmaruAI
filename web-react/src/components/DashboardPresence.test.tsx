@@ -92,6 +92,10 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+function advance(ms: number) {
+  act(() => { vi.advanceTimersByTime(ms) })
+}
+
 test('shows the first status immediately and batches later socket tasks', async () => {
   vi.useFakeTimers()
   const ui = await mount()
@@ -101,19 +105,37 @@ test('shows the first status immediately and batches later socket tasks', async 
   }
   setTimeout(() => ui.socket.receive('person-0', 'offline'), 28)
 
-  for (let i = 0; i < 9; i++) act(() => vi.advanceTimersByTime(3))
-  act(() => vi.advanceTimersByTime(2))
-  expect(ui.presence()).toEqual({ 'person-0': 'online' })
-  expect(ui.renders()).toBe(initialRenders + 1)
-  act(() => vi.advanceTimersByTime(5))
+  for (let i = 0; i < 9; i++) advance(3)
+  advance(2)
+  expect(ui.presence()).toEqual({ 'person-0': 'online', 'person-1': 'online', 'person-2': 'online' })
+  expect(ui.renders()).toBe(initialRenders + 2)
+  advance(5)
   expect(Object.keys(ui.presence())).toHaveLength(10)
   expect(ui.presence()['person-0']).toBe('offline')
-  expect(ui.renders()).toBe(initialRenders + 2)
+  expect(ui.renders()).toBe(initialRenders + 3)
 
   const firstBatch = ui.presence()
   act(() => ui.socket.receive('person-1'))
-  act(() => vi.advanceTimersByTime(32))
+  advance(32)
   expect(ui.presence()).toBe(firstBatch)
+})
+
+test('finishes a fast join burst in 8 ms and keeps the 32 ms window open', async () => {
+  vi.useFakeTimers()
+  const ui = await mount()
+  const initialRenders = ui.renders()
+  for (let i = 0; i < 20; i++) act(() => ui.socket.receive(`peer-${i}`))
+  expect(ui.presence()).toEqual({ 'peer-0': 'online' })
+
+  advance(8)
+  expect(Object.keys(ui.presence())).toHaveLength(20)
+  expect(ui.renders()).toBe(initialRenders + 2)
+
+  advance(12)
+  act(() => ui.socket.receive('paced'))
+  expect(ui.presence().paced).toBeUndefined()
+  advance(12)
+  expect(ui.presence().paced).toBe('online')
 })
 
 test('keeps batching across windows and shows a new idle burst immediately', async () => {
@@ -123,21 +145,21 @@ test('keeps batching across windows and shows a new idle burst immediately', asy
   expect(ui.presence()).toEqual({ first: 'online' })
   const renders = ui.renders()
 
-  act(() => vi.advanceTimersByTime(20))
+  advance(20)
   act(() => ui.socket.receive('second'))
   expect(ui.renders()).toBe(renders)
-  act(() => vi.advanceTimersByTime(13))
+  advance(13)
   expect(ui.presence()).toEqual({ first: 'online', second: 'online' })
 
   act(() => ui.socket.receive('third'))
-  act(() => vi.advanceTimersByTime(20))
+  advance(20)
   act(() => ui.socket.receive('fourth'))
   expect(ui.renders()).toBe(renders + 1)
-  act(() => vi.advanceTimersByTime(11))
+  advance(11)
   expect(ui.presence()).toEqual({ first: 'online', second: 'online', third: 'online', fourth: 'online' })
   expect(ui.renders()).toBe(renders + 2)
 
-  act(() => vi.advanceTimersByTime(32))
+  advance(32)
   act(() => ui.socket.receive('after-idle'))
   expect(ui.presence()['after-idle']).toBe('online')
 })
@@ -152,10 +174,10 @@ test('drop clears displayed and queued presence before the next join', async () 
   act(() => ui.socket.drop())
   expect(ui.presence()).toEqual({})
   act(() => ui.socket.receive('late-while-disconnected'))
-  act(() => vi.advanceTimersByTime(32))
+  advance(32)
   expect(ui.presence()).toEqual({})
 
-  act(() => vi.advanceTimersByTime(2000))
+  advance(2000)
   const next = sockets.at(-1)!
   expect(next).not.toBe(ui.socket)
   act(() => next.open())
@@ -179,7 +201,7 @@ test('workspace, account, and token changes discard pending presence', async () 
   act(() => tree?.unmount())
   tree = undefined
   const renders = ui.renders()
-  act(() => vi.advanceTimersByTime(32))
+  advance(32)
   expect(ui.renders()).toBe(renders)
   expect(vi.getTimerCount()).toBe(0)
 })
@@ -188,15 +210,15 @@ test('a visible tab flushes presence without waiting for a throttled timer', asy
   vi.useFakeTimers()
   const ui = await mount()
   ui.doc.visibilityState = 'hidden'
-  act(() => ui.doc.dispatchEvent(new Event('visibilitychange')))
+  act(() => { ui.doc.dispatchEvent(new Event('visibilitychange')) })
   act(() => ui.socket.receive('while-hidden'))
   expect(ui.presence()).toEqual({})
 
   ui.doc.visibilityState = 'visible'
-  act(() => ui.doc.dispatchEvent(new Event('visibilitychange')))
+  act(() => { ui.doc.dispatchEvent(new Event('visibilitychange')) })
   expect(ui.presence()).toEqual({ 'while-hidden': 'online' })
   const renders = ui.renders()
-  act(() => vi.advanceTimersByTime(32))
+  advance(32)
   expect(ui.renders()).toBe(renders)
 })
 
@@ -205,7 +227,7 @@ test('the debug panel still records each presence event in order', async () => {
   const ui = await mount('?debug')
   act(() => ui.socket.receive('person'))
   act(() => ui.socket.receive('person', 'offline'))
-  act(() => vi.advanceTimersByTime(32))
+  advance(32)
   expect(ui.presence()).toEqual({ person: 'offline' })
   const entries = tree!.root.findAllByProps({ className: 'log-message' }).map((entry) => entry.children.join(''))
   expect(entries.filter((entry) => entry.startsWith('Presence:'))).toEqual([
@@ -225,7 +247,13 @@ test.runIf(process.env.DASHBOARD_PRESENCE_BENCHMARK === '1')('measures presence 
     ['ordinary', 20, 20, 0, false], ['huge', 2500, 2500, 0, false],
     ['slow proxy', 200, 10, 20, false], ['drop and rejoin', 200, 20, 12, true],
   ] as const) {
-    const samples = []
+    const samples: Array<{
+      cpuMs: number
+      commits: number
+      firstMs: number
+      tailMs: number
+      fullMs: number
+    }> = []
     for (let run = 0; run < 6; run++) {
       const ui = await mount()
       let socket = ui.socket
@@ -252,7 +280,7 @@ test.runIf(process.env.DASHBOARD_PRESENCE_BENCHMARK === '1')('measures presence 
         await deliver(25, 'lost-')
         act(() => socket.drop())
         expect(ui.presence()).toEqual({})
-        act(() => window.dispatchEvent(new Event('online')))
+        act(() => { window.dispatchEvent(new Event('online')) })
         await pause(5)
         socket = sockets.at(-1)!
         expect(socket).not.toBe(ui.socket)
