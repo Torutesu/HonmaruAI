@@ -3,7 +3,7 @@ import { fetchMock } from "./helpers/fetch-mock.js";
 import { beforeEach, afterEach, expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
-import { replyExcerpt, transcriptUpTo, SPOILER_MASK } from "../src/channels.js";
+import { listMessages, replyExcerpt, transcriptUpTo, SPOILER_MASK } from "../src/channels.js";
 
 // Discord's inline reply: a message that answers another one right in the
 // conversation, with a line quoting who said what — not a thread. Only a
@@ -79,6 +79,35 @@ test("every reply on a page is quoted, the originals read in one go", async () =
     .toEqual([["to a", "Mika", "first"], ["to b", "Kenji", "second"], ["to a again", "Mika", "first"]]);
 });
 
+test("a page looks up quoted originals by message ID without planner statistics", async () => {
+  await env.DB.prepare(`WITH RECURSIVE sequence(n) AS (
+      VALUES (1) UNION ALL SELECT n + 1 FROM sequence WHERE n < 24
+    )
+    INSERT INTO channel_messages (id, org_id, channel, body, created_at, reply_to_id)
+      SELECT 'original-' || n, ?1, 'b:cafe', 'original', '2026-01-01', NULL FROM sequence
+      UNION ALL
+      SELECT 'reply-' || n, ?1, 'b:cafe', 'reply', '2026-01-02', 'original-' || n FROM sequence`
+  ).bind(ORG).run();
+  const lookups = [];
+  const db = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      return { bind(...values) {
+        if (sql.includes("AS file_name")) lookups.push({ sql, values });
+        return statement.bind(...values);
+      } };
+    },
+  };
+  const page = await listMessages(db, ORG, { key: "b:cafe" }, "kenji", "b:cafe", []);
+  expect(page.messages.filter((m) => m.replyTo?.excerpt === "original")).toHaveLength(24);
+  expect(lookups).toHaveLength(1);
+  const [{ sql, values }] = lookups;
+  const plan = await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(...values).all();
+  expect(plan.results.map((row) => row.detail)).toEqual(expect.arrayContaining([
+    expect.stringMatching(/^SEARCH m USING .*\(id=\?\)$/),
+  ]));
+});
+
 test("a message in another conversation cannot be answered, and saying so gives nothing away", async () => {
   const kitchen = (await (await post("/channels/messages", mika, { orgId: ORG, channel: "b:kitchen", body: "oven is out" })).json()).message;
   const dm = (await (await post("/channels/messages", toru, { orgId: ORG, channel: `dm:${refs.Mika}`, body: "between us" })).json()).message;
@@ -97,6 +126,20 @@ test("a message in another conversation cannot be answered, and saying so gives 
   expect(JSON.stringify(hidden)).not.toContain("between us");
   // Nothing was said.
   expect(await list(toru)).toHaveLength(0);
+});
+
+test("stored quotes hide missing originals, other workspaces, and inaccessible conversations", async () => {
+  await env.DB.prepare(`INSERT INTO channel_messages (id, org_id, channel, body, created_at, reply_to_id) VALUES
+    ('foreign', 'other-org', 'b:cafe', 'foreign original', '2026-01-01', NULL),
+    ('private', ?1, 'dm:someone|toru', 'private original', '2026-01-01', NULL),
+    ('reply-a', ?1, 'b:cafe', 'reply', '2026-01-02', 'foreign'),
+    ('reply-b', ?1, 'b:cafe', 'reply', '2026-01-02', 'private'),
+    ('reply-c', ?1, 'b:cafe', 'reply', '2026-01-02', 'missing')`
+  ).bind(ORG).run();
+  const shown = await list(kenji);
+  expect(shown.map((m) => m.replyTo)).toEqual(["foreign", "private", "missing"].map((id) => ({
+    id, kind: null, authorName: null, authorRef: null, excerpt: "", deleted: true,
+  })));
 });
 
 test("a reply is answered where it is read: in the conversation, or in its own thread", async () => {
