@@ -715,5 +715,5 @@ ALTER TABLE channel_messages ADD COLUMN keep_replies INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS share_tokens (token TEXT PRIMARY KEY, session TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_share_tokens_session ON share_tokens(session);
 
--- Room search walks visible messages in rowid order within a room.
-CREATE INDEX IF NOT EXISTS idx_channel_messages_room_search ON channel_messages(org_id, channel) WHERE (parent_id IS NULL OR also_channel=1) AND deleted_at IS NULL;
+-- The rowid bound keeps this index out of sidebar reads that rely on their original tie order.
+CREATE INDEX IF NOT EXISTS idx_channel_messages_room_search ON channel_messages(org_id, channel) WHERE (parent_id IS NULL OR also_channel=1) AND deleted_at IS NULL AND rowid >= -9223372036854775808;

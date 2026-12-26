@@ -1,5 +1,6 @@
 import { env } from 'cloudflare:test';
 import { expect, test } from 'vitest';
+import { channelActivity } from '../src/channels.js';
 import { searchRoom } from '../src/roomSearch.js';
 
 const ORG = 'room-search';
@@ -36,9 +37,10 @@ test('room search walks rowids in order and only returns visible literal matches
 
   await env.DB.prepare(`INSERT INTO channel_messages (rowid, id, org_id, channel, body, created_at)
     VALUES (9223372036854775807, 'last-rowid', ?1, ?2, 'rowid edge', 'same time'),
-      (-1, 'negative-rowid', ?1, ?2, 'rowid edge', 'same time')`).bind(ORG, ROOM).run();
-  expect((await search(null, 'rowid edge')).messages.map(row => row.id)).toEqual(['last-rowid', 'negative-rowid']);
-  expect((await search('0', 'rowid edge')).messages.map(row => row.id)).toEqual(['negative-rowid']);
+      (-1, 'negative-rowid', ?1, ?2, 'rowid edge', 'same time'),
+      (-9223372036854775808, 'first-rowid', ?1, ?2, 'rowid edge', 'same time')`).bind(ORG, ROOM).run();
+  expect((await search(null, 'rowid edge')).messages.map(row => row.id)).toEqual(['last-rowid', 'negative-rowid', 'first-rowid']);
+  expect((await search('0', 'rowid edge')).messages.map(row => row.id)).toEqual(['negative-rowid', 'first-rowid']);
 });
 
 test('room search seeks by rowid within its room and avoids sorting matches', async () => {
@@ -72,4 +74,45 @@ test('room search seeks by rowid within its room and avoids sorting matches', as
     expect(detail).toMatch(/SEARCH m USING INDEX \w+ \(org_id=\? AND channel=\?/);
     expect(detail).toContain('rowid<?');
   }
+});
+
+test('an empty room search avoids scanning a busy room after SQLite gathers statistics', async () => {
+  await env.DB.prepare(`WITH RECURSIVE sequence(n) AS (
+      VALUES (1) UNION ALL SELECT n + 1 FROM sequence WHERE n < 4000
+    )
+    INSERT INTO channel_messages (id, org_id, channel, body, created_at)
+    SELECT 'busy-' || n, ?1, 'b:busy', 'match', printf('%08d', n) FROM sequence`).bind(ORG).run();
+  await env.DB.exec('ANALYZE channel_messages');
+
+  const reads = [];
+  const db = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes('m.rowid AS position')) return statement;
+      return {
+        bind(...params) {
+          return {
+            async all() {
+              const result = await statement.bind(...params).all();
+              reads.push(result.meta.rows_read);
+              return result;
+            },
+          };
+        },
+      };
+    },
+  };
+  expect(await search(null, 'match', db)).toEqual({ messages: [], nextCursor: null });
+  expect(reads).toHaveLength(1);
+  expect(reads[0]).toBeLessThan(20);
+});
+
+test('the room search index preserves the sidebar preview when messages tie', async () => {
+  await env.DB.prepare(`INSERT INTO channel_messages
+      (id, org_id, channel, body, created_at, parent_id, also_channel, author_login)
+    VALUES ('reply-first', ?1, ?2, 'reply', 'same time', 'root', 1, 'writer'),
+      ('root-last', ?1, ?2, 'root', 'same time', NULL, 0, 'reader')`).bind(ORG, ROOM).run();
+
+  const activity = await channelActivity(env.DB, ORG, 'reader', []);
+  expect(activity.map(({ _row }) => _row.id)).toEqual(['root-last', 'reply-first']);
 });

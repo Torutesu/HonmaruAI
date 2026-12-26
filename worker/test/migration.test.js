@@ -219,9 +219,10 @@ test("thread paging and room search indexes are created after upgrading a pre-th
   const roomSearchPlan = await env.DB.prepare(`EXPLAIN QUERY PLAN
     SELECT body FROM channel_messages WHERE org_id=?1 AND channel=?2 AND rowid<?3
       AND (parent_id IS NULL OR also_channel=1) AND deleted_at IS NULL
+      AND rowid >= -9223372036854775808
     ORDER BY rowid DESC LIMIT 31`).bind("legacy-org", "b:general", 50).all();
   expect(roomSearchPlan.results.map(row => row.detail).join(" "))
-    .toContain("idx_channel_messages_room_search (org_id=? AND channel=? AND rowid<?)");
+    .toContain("idx_channel_messages_room_search (org_id=? AND channel=? AND rowid>? AND rowid<?)");
 });
 
 test("adding webhook execution attribution preserves existing teammate runs", async () => {
