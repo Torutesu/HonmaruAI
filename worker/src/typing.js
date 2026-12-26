@@ -1,4 +1,4 @@
-import { listMembers } from "./team.js";
+import { listMembers, memberRef } from "./team.js";
 import { resolveChannel, viewOf } from "./channels.js";
 import { custom as customEvent } from "./agui/events.js";
 import { safe } from "./log.js";
@@ -30,6 +30,18 @@ const MESSAGE_ID = /^[\w-]{1,80}$/;
 const newest = new Map();
 let signals = 0;
 
+async function findRoomTypist(db, { orgId, githubId, userId }) {
+  if (!githubId) return null;
+  const row = await db.prepare(
+    `SELECT u.login, COALESCE(u.name, u.login) AS name
+       FROM memberships m JOIN users u ON u.github_id = m.user_github_id
+      WHERE m.org_id = ?1 AND m.user_github_id = ?2`
+  ).bind(orgId, githubId).first();
+  // A socket may still hold an old login after it is renamed or reassigned.
+  if (!row || row.login !== userId) return null;
+  return { ref: await memberRef(orgId, githubId), name: row.name };
+}
+
 /// One `typing` or `typing_stop` from a browser. `att` is the socket's
 /// attachment, already signed in. Never throws: a typing line is not worth
 /// an error on anybody's screen.
@@ -44,13 +56,16 @@ export async function handleTyping(relay, att, type, payload) {
   const mine = (signals += 1);
   newest.set(place, mine);
   try {
-    const members = await listMembers(relay.db, orgId, att.githubId);
+    // Rooms resolve access and recipient views without a workspace roster.
+    const members = payload.channel.startsWith("b:") ? undefined : await listMembers(relay.db, orgId, att.githubId);
+    const me = members ? members.find((m) => m.login === att.userId) : await findRoomTypist(relay.db, att);
+    if (!me) return;
+    // Read room access after looking up the typist so a change while that
+    // lookup is pending is reflected in the audience.
     const resolved = await resolveChannel(relay.db, orgId, { login: att.userId, github_id: att.githubId }, payload.channel, members);
     // Nothing the typist may read — or a conversation with an agent, which
     // has nobody else in it.
     if (!resolved || resolved.kind === "agent") return;
-    const me = members.find((m) => m.login === att.userId);
-    if (!me) return;
     // Overtaken while it waited: what came after it is what is true now.
     if (newest.get(place) !== mine) return;
     const event = (view) => customEvent("typing", {
