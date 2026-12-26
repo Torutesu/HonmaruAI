@@ -1935,8 +1935,9 @@ final class ChatStore: ObservableObject {
         quoteUpdates["\(original.channel)|\(original.id)"] ?? ChatQuote(of: currentMessage(original) ?? original)
     }
     private func refreshQuotes(from original: ChatMessage) {
-        quoteUpdates["\(original.channel)|\(original.id)"] = ChatQuote(of: original)
-        let refresh: (ChatMessage) -> ChatMessage = { $0.refreshingQuotes(from: original) }
+        let quote = ChatQuote(of: original)
+        quoteUpdates["\(original.channel)|\(original.id)"] = quote
+        let refresh: (ChatMessage) -> ChatMessage = { $0.refreshingQuotes(from: original, using: quote) }
         for channel in Array(messages.keys) { messages[channel] = messages[channel]?.map(refresh) }
         for key in Array(threadCache.keys) {
             guard var cached = threadCache[key] else { continue }
@@ -1948,9 +1949,9 @@ final class ChatStore: ObservableObject {
         if var t = thread { t.parent = refresh(t.parent); t.replies = t.replies.map(refresh); thread = t }
         for id in Array(heldSends.keys) {
             guard let h = heldSends[id], h.user == appState?.currentUser?.id, h.orgId == orgId, h.view == original.channel, h.replyTo?.id == original.id else { continue }
-            heldSends[id]?.replyTo = ChatQuote(of: original)
+            heldSends[id]?.replyTo = quote
         }
-        if dataWarning?.view == original.channel, dataWarning?.replyTo?.id == original.id { dataWarning?.replyTo = ChatQuote(of: original) }
+        if dataWarning?.view == original.channel, dataWarning?.replyTo?.id == original.id { dataWarning?.replyTo = quote }
     }
 
     private var inboxRefresh: Task<Void, Never>?
