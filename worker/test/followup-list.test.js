@@ -38,7 +38,7 @@ function observeReads(afterRead) {
           const statement = env.DB.prepare(sql).bind(...args);
           const read = async (method) => {
             const value = await statement[method]();
-            await afterRead(sql);
+            await afterRead(sql, args);
             return value;
           };
           return { first: () => read('first'), all: () => read('all') };
@@ -53,9 +53,10 @@ async function revokePrivateAccess() {
     .bind(org, 'b:private', viewer).run();
 }
 
-test('checks each distinct conversation once and preserves due date and ID order', async () => {
+test('reuses consecutive approvals and preserves due date and ID order', async () => {
   await env.DB.batch([
-    followup('d', 'b:private'), followup('c', 'b:open'), followup('b', 'b:private', { status: 'running' }),
+    followup('e', 'b:private'), followup('d', 'b:open'), followup('c', 'b:private'),
+    followup('b', 'b:private', { status: 'running' }),
     followup('a', 'b:open', { due: '2026-01-02T00:00:00Z' }),
     followup('missing-1', 'b:missing'), followup('missing-2', 'b:missing'),
     followup('other', 'b:private', { workspace: otherOrg }),
@@ -64,12 +65,35 @@ test('checks each distinct conversation once and preserves due date and ID order
   const db = observeReads(sql => {
     if (sql.includes('SELECT u.* FROM users u JOIN memberships')) checks++;
   });
-  expect((await listFollowups(db, org, { viewerId: viewer })).map(row => row.id)).toEqual(['b', 'c', 'd', 'a']);
-  expect(checks).toBe(3);
+  expect((await listFollowups(db, org, { viewerId: viewer })).map(row => row.id)).toEqual(['b', 'c', 'd', 'e', 'a']);
+  expect(checks).toBe(6);
   expect(await listFollowups(db, org, { viewerId: guest })).toEqual([]);
   expect(await listFollowups(db, otherOrg, { viewerId: viewer })).toEqual([]);
   await revokePrivateAccess();
-  expect((await listFollowups(db, org, { viewerId: viewer })).map(row => row.id)).toEqual(['c', 'a']);
+  expect((await listFollowups(db, org, { viewerId: viewer })).map(row => row.id)).toEqual(['d', 'a']);
+});
+
+test('one interrupted room read hides only the row whose access check failed', async () => {
+  await env.DB.batch([
+    followup('a', 'b:private'), followup('b', 'b:private'), followup('c', 'b:open'), followup('d', 'b:private'),
+  ]);
+  let interrupted = false;
+  const db = observeReads((sql, args) => {
+    if (!interrupted && sql.includes('SELECT private, created_at FROM businesses') && args[1] === 'private') {
+      interrupted = true;
+      throw new Error('Room read interrupted');
+    }
+  });
+  expect((await listFollowups(db, org, { viewerId: viewer })).map(row => row.id)).toEqual(['b', 'c', 'd']);
+  expect(interrupted).toBe(true);
+});
+
+test('checks private room access again after reading another room', async () => {
+  await env.DB.batch([followup('a', 'b:private'), followup('b', 'b:open'), followup('c', 'b:private')]);
+  const db = observeReads(async (sql, args) => {
+    if (sql.includes('SELECT 1 FROM businesses') && args[1] === 'open') await revokePrivateAccess();
+  });
+  expect((await listFollowups(db, org, { viewerId: viewer })).map(row => row.id)).toEqual(['a', 'b']);
 });
 
 test('checks access after reading the candidate rows and fails closed on a read error', async () => {

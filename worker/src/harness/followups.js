@@ -107,11 +107,16 @@ export async function listFollowups(db, orgId, { channel, agentId, status = "sch
     ORDER BY due_at, id LIMIT ?5`)
     .bind(orgId, status, channel || null, agentId || null, channel ? -1 : 200).all();
   const visible = [];
-  // Match history: one current access decision per conversation in this list.
-  const access = new Map();
+  // Reuse an approval only until the next conversation. A failed read can
+  // look like a denial, so the next row still gets its own check in that case.
+  let allowedChannel = null;
   for (const row of results || []) {
-    if (!access.has(row.channel)) access.set(row.channel, await mayUseConversation(db, orgId, viewerId, row.channel));
-    if (access.get(row.channel)) visible.push(pub(row));
+    if (allowedChannel === null || allowedChannel !== row.channel) {
+      allowedChannel = null;
+      if (!await mayUseConversation(db, orgId, viewerId, row.channel)) continue;
+      allowedChannel = row.channel;
+    }
+    visible.push(pub(row));
   }
   return visible;
 }
