@@ -227,23 +227,46 @@ export class OrgRelay {
       }
       // Events for named people only — a direct conversation's message goes
       // to the two people in it, never the room.
+      let roomSockets;
+      let socketScanIsCurrent = false;
+      let skippedRoomRecipient = false;
       for (const d of Array.isArray(deliveries) ? deliveries : []) {
         if (d && typeof d.to === "string" && d.event && typeof d.event === "object") {
+          const scoped = d.event.name === "channel_inbox_changed" || (d.event.name === "channel_message" && d.event.value?.inboxScoped);
+          const channel = scoped ? d.channel : d.event.name === "channel_message" ? d.event.value?.message?.channel : null;
+          const isRoom = typeof channel === "string" && channel.startsWith("b:");
+          if (isRoom && OrgRelay.openRoomSocketLogin(roomSockets?.get(d.to), orgId) !== d.to) {
+            // A lone miss needs only a lookup. Consecutive skips can share a scan.
+            if (!socketScanIsCurrent && (!roomSockets || skippedRoomRecipient)) {
+              roomSockets = this.openRoomSockets(orgId);
+              socketScanIsCurrent = true;
+            }
+            const online = socketScanIsCurrent ? roomSockets.has(d.to)
+              : this.state.getWebSockets().some(ws => OrgRelay.openRoomSocketLogin(ws, orgId) === d.to);
+            if (!online) {
+              skippedRoomRecipient = true;
+              continue;
+            }
+          }
+          // A recipient can join or leave while a delivery waits on D1.
+          socketScanIsCurrent = false;
+          skippedRoomRecipient = false;
           // A room audience may have changed since the HTTP handler built it.
           // Recheck at the socket boundary before delivering room message data.
-          const channel = d.event.name === 'channel_message' ? d.event.value?.message?.channel : null;
-          if (d.event.name === "channel_inbox_changed" || (d.event.name === "channel_message" && d.event.value?.inboxScoped)) {
-            if (typeof d.channel === "string") await this.sendScopedChannelEvent(orgId, d.channel, d.event, d.to);
+          if (scoped) {
+            if (typeof channel === "string") await this.sendScopedChannelEvent(orgId, channel, d.event, d.to);
             continue;
           }
-          if (typeof channel === 'string' && channel.startsWith('b:')) {
+          if (isRoom) {
             try {
               if (!await isOrgMemberLogin(this.db,orgId,d.to)) continue;
               const room = await this.db.prepare("SELECT 1 FROM businesses WHERE org_id=?1 AND 'b:'||slug=?2 AND archived_at IS NULL").bind(orgId,channel).first();
               if (!room || !await resolveChannel(this.db,orgId,{login:d.to},channel)) continue;
             } catch { continue; }
+            this.sendNamedRoomEvent(orgId, d.to, d.event);
+          } else {
+            this.sendTo(orgId, d.to, d.event);
           }
-          this.sendTo(orgId, d.to, d.event);
         }
       }
       return new Response(JSON.stringify({ announced: events.length }), {
@@ -444,12 +467,41 @@ export class OrgRelay {
       // in one snapshot and send to those sockets without yielding again.
       const readers = new Set(await liveChannelReaders(this.db, orgId, channel, [...logins]));
       if (!readers.size) return;
+      if (to !== null && channel.startsWith("b:")) {
+        if (readers.has(to)) this.sendNamedRoomEvent(orgId, to, event);
+        return;
+      }
       const text = JSON.stringify(event);
       for (const ws of this.state.getWebSockets()) {
         const att = ws.deserializeAttachment();
         if (OrgRelay.listening(att, orgId) && readers.has(att.userId)) OrgRelay.deliver(ws, text);
       }
     } catch { /* an unreadable audience gets no event */ }
+  }
+
+  openRoomSockets(orgId) {
+    const sockets = new Map();
+    for (const ws of this.state.getWebSockets()) {
+      const login = OrgRelay.openRoomSocketLogin(ws, orgId);
+      if (login !== null) sockets.set(login, ws);
+    }
+    return sockets;
+  }
+
+  static openRoomSocketLogin(ws, orgId) {
+    if (!ws) return null;
+    try {
+      if (ws.readyState !== undefined && ws.readyState !== 1) return null;
+      const att = ws.deserializeAttachment();
+      return OrgRelay.listening(att, orgId) ? att.userId : null;
+    } catch { return null; }
+  }
+
+  sendNamedRoomEvent(orgId, userId, event) {
+    const text = JSON.stringify(event);
+    for (const ws of this.state.getWebSockets()) {
+      if (OrgRelay.openRoomSocketLogin(ws, orgId) === userId) OrgRelay.deliver(ws, text);
+    }
   }
 
   sendTo(orgId, userId, obj) {
