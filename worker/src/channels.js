@@ -359,29 +359,40 @@ export async function hydrate(db, orgId, rows, members = null) {
   return out;
 }
 
-/// Rows to messages, with their threads, reactions and files — each file
-/// with an address signed for whoever is being shown it.
-export async function present(db, orgId, rows, viewerLogin, view, members) {
-  const [extras, files, agents, originals] = await Promise.all([hydrate(db, orgId, rows, members), filesFor(db, orgId, rows.map((r) => r.id)), agentsOf(db, orgId, rows), originalsOf(db, orgId, rows)]);
-  const now = Date.now();
-  // One agent's picture, as this reader may see it, is looked up once for
-  // the whole page, not once per message it wrote (#845). Only within this
-  // call: the next request asks again, so access taken away is not cached.
-  const avatars = new Map();
-  const avatarOf = (sourceAgent) => {
-    const key = `${sourceAgent.id}\n${sourceAgent.avatar_url || ""}`;
-    if (!avatars.has(key)) avatars.set(key, clientAgentAvatarUrl(mediaEnv() || { DB: db }, orgId,
-      { ...sourceAgent, avatarUrl: sourceAgent.avatar_url || null, ownerLogin: sourceAgent.owner_login }, viewerLogin));
-    return avatars.get(key);
+/// Read the shared message data once. Each call to the returned presenter
+/// formats one view and checks that reader's access to agent avatars.
+export async function preparePresentation(db, orgId, rows, members) {
+  const [extras, files, agents, originals] = await Promise.all([
+    hydrate(db, orgId, rows, members),
+    filesFor(db, orgId, rows.map((r) => r.id)),
+    agentsOf(db, orgId, rows),
+    originalsOf(db, orgId, rows),
+  ]);
+  return async (viewerLogin, view) => {
+    const now = Date.now();
+    // Look up each agent's picture once per reader for the page (#845).
+    // The next call checks access again.
+    const avatars = new Map();
+    const avatarOf = (sourceAgent) => {
+      const key = `${sourceAgent.id}\n${sourceAgent.avatar_url || ""}`;
+      if (!avatars.has(key)) avatars.set(key, clientAgentAvatarUrl(mediaEnv() || { DB: db }, orgId,
+        { ...sourceAgent, avatarUrl: sourceAgent.avatar_url || null, ownerLogin: sourceAgent.owner_login }, viewerLogin));
+      return avatars.get(key);
+    };
+    return Promise.all(rows.map(async (r) => {
+      const x = extras.get(r.id) || {};
+      const replyRefs = (x.replyLogins || []).map((l) => (l === "ai" || String(l).startsWith("agent:") ? l : members.find((m) => m.login === l)?.ref)).filter(Boolean).slice(0, 5);
+      const own = await Promise.all((files.get(r.id) || []).map((f) => toFile(db, f, now)));
+      const sourceAgent = agents.get(r.author_login) || null;
+      const agent = sourceAgent ? { ...sourceAgent, avatar_url: null, avatarUrl: await avatarOf(sourceAgent) } : null;
+      return toMessage(r, viewerLogin, typeof view === "function" ? view(r) : view, members, { ...x, replyRefs, files: own, agent, original: originals.get(r.reply_to_id) || null, threadParent: r.also_channel ? originals.get(r.parent_id) || null : null });
+    }));
   };
-  return Promise.all(rows.map(async (r) => {
-    const x = extras.get(r.id) || {};
-    const replyRefs = (x.replyLogins || []).map((l) => (l === "ai" || String(l).startsWith("agent:") ? l : members.find((m) => m.login === l)?.ref)).filter(Boolean).slice(0, 5);
-    const own = await Promise.all((files.get(r.id) || []).map((f) => toFile(db, f, now)));
-    const sourceAgent = agents.get(r.author_login) || null;
-    const agent = sourceAgent ? { ...sourceAgent, avatar_url: null, avatarUrl: await avatarOf(sourceAgent) } : null;
-    return toMessage(r, viewerLogin, typeof view === "function" ? view(r) : view, members, { ...x, replyRefs, files: own, agent, original: originals.get(r.reply_to_id) || null, threadParent: r.also_channel ? originals.get(r.parent_id) || null : null });
-  }));
+}
+
+export async function present(db, orgId, rows, viewerLogin, view, members) {
+  const presentFor = await preparePresentation(db, orgId, rows, members);
+  return presentFor(viewerLogin, view);
 }
 
 /// A page of a conversation: up to `PAGE` messages before `before`, oldest

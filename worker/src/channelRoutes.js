@@ -74,7 +74,7 @@ import { custom as customEvent } from "./agui/events.js";
 import {
   resolveChannel, listMessages, postMessage, getMessage, linkCard, transcriptUpTo, channelActivity,
   viewOf, asksTheAI, asksForDecision, withoutAI, MAX_MESSAGE_CHARS,
-  present, referenceMessages, listThread, threadReadable, threadPageRequest, listPins, editMessage, deleteMessage, toggleReaction, setPinned, setPreviewsHidden,
+  present, preparePresentation, referenceMessages, listThread, threadReadable, threadPageRequest, listPins, editMessage, deleteMessage, toggleReaction, setPinned, setPreviewsHidden,
   markRead, markUnreadFrom, markActivitySeen, readThreadsSeenInActivity, readsFor, activityFeed, searchMessages, threadsFor, roomThreads, replyInboxDeliveries,
 } from "./channels.js";
 import { safe } from "./log.js";
@@ -191,8 +191,10 @@ async function broadcast(env, orgId, resolved, row, members, options = {}) {
     await announceEvents(env, orgId, [payload(message)], options);
     return;
   }
+  if (!resolved.logins.length) return;
+  const presentFor = await preparePresentation(env.DB, orgId, [fresh], members);
   await announceTo(env, orgId, await Promise.all(resolved.logins.map(async (login) => {
-    const [message] = await present(env.DB, orgId, [fresh], login, viewOf(resolved.key, login, members), members);
+    const [message] = await presentFor(login, viewOf(resolved.key, login, members));
     return { to: login, event: payload(message), ...(options.inboxScoped ? { channel: resolved.key } : {}) };
   })), options);
 }
