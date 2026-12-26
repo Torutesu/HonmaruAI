@@ -77,11 +77,13 @@ test('sign-out orders old saves, cleanup and new saves even for a reused room ke
   const { draft, fresh, disk } = setup()
   await draft.saveDraft('org', 'room', 'old')
   await draft.saveDraft('org', 'elsewhere', 'old elsewhere')
-  const old = draft.saveDraft('org', 'room', 'queued before sign-out')
+  const old = draft.saveDraft('org', 'room', 'first before sign-out')
+  const oldLatest = draft.saveDraft('org', 'room', 'queued before sign-out')
   const clear = draft.clearDrafts()
   const read = draft.loadDraft('org', 'elsewhere')
+  const newFirst = draft.saveDraft('org', 'room', 'first after sign-out')
   const save = draft.saveDraft('org', 'room', 'new account')
-  await Promise.all([old, clear, save])
+  await Promise.all([old, oldLatest, clear, newFirst, save])
 
   assert.equal(await read, '')
   const restarted = fresh()
@@ -128,6 +130,43 @@ test('a dropped item write leaves the previous disk value and the next save surv
   assert.equal(await fresh().loadDraft('org', 'room'), 'recovered')
 })
 
+test('drafts can save again after index corruption without reviving an unindexed draft', async () => {
+  for (const damaged of ['[', '{}']) {
+    const { draft, disk, fresh, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'previous account')
+    disk.set(indexKey, damaged)
+    assert.equal(await fresh().loadDraft('org', 'room'), '')
+    const repair = fresh()
+    await repair.saveDraft('org', 'elsewhere', 'new draft')
+    assert.equal(await fresh().loadDraft('org', 'elsewhere'), 'new draft')
+    await repair.clearDrafts()
+
+    intercept((operation, _key, value) => {
+      if (operation === 'set' && value === 'dropped') return 'drop'
+    })
+    const next = fresh()
+    await next.saveDraft('org', 'room', 'dropped')
+    assert.equal(await fresh().loadDraft('org', 'room'), '')
+    await next.saveDraft('org', 'room', 'recovered')
+    assert.equal(await fresh().loadDraft('org', 'room'), 'recovered')
+  }
+})
+
+test('a mixed index preserves its valid draft keys and sign-out touches only draft storage', async () => {
+  const { draft, disk, fresh } = setup()
+  await draft.saveDraft('org', 'room', 'old')
+  const [key] = JSON.parse(disk.get(indexKey))
+  disk.set('unrelated.storage', 'keep')
+  disk.set(indexKey, JSON.stringify([key, null, 'unrelated.storage']))
+
+  await draft.saveDraft('org', 'elsewhere', 'new')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'old')
+  assert.equal(await fresh().loadDraft('org', 'elsewhere'), 'new')
+
+  await draft.clearDrafts()
+  assert.deepEqual([...disk], [['unrelated.storage', 'keep']])
+})
+
 test('storage errors keep the index available for a later sign-out cleanup', async () => {
   const { draft, disk, fresh, intercept } = setup()
   await draft.saveDraft('org', 'room', 'old')
@@ -138,6 +177,7 @@ test('storage errors keep the index available for a later sign-out cleanup', asy
   await draft.saveDraft('org', 'elsewhere', 'in memory')
   assert.equal(await draft.loadDraft('org', 'elsewhere'), 'in memory')
   assert.equal(await fresh().loadDraft('org', 'elsewhere'), '')
+  assert.deepEqual(JSON.parse(disk.get(indexKey)), [key])
 
   intercept((operation, id) => {
     if (operation === 'set' && id === indexKey) throw new Error('index write unavailable')
@@ -145,6 +185,7 @@ test('storage errors keep the index available for a later sign-out cleanup', asy
   await draft.saveDraft('org', 'elsewhere', 'still in memory')
   assert.equal(await draft.loadDraft('org', 'elsewhere'), 'still in memory')
   assert.equal(await fresh().loadDraft('org', 'elsewhere'), '')
+  assert.equal(disk.size, 2)
 
   intercept((operation, id) => {
     if (operation === 'delete' && id === key) throw new Error('delete unavailable')

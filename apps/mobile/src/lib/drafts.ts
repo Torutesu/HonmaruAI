@@ -13,11 +13,17 @@ type Store = 'chat' | 'v2'
 const keyOf = (orgId: string, channel: string, store: Store) => store === 'v2' ? previousKey(orgId, channel) : `honmaru.draft.${JSON.stringify([orgId, channel]).replace(/[^A-Za-z0-9.-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}`
 
 async function index(): Promise<string[]> {
-  const keys: unknown = JSON.parse((await SecureStore.getItemAsync(INDEX_KEY)) ?? '[]')
-  if (!Array.isArray(keys) || !keys.every((key) => typeof key === 'string')) {
-    throw new Error('Invalid draft index')
+  // A failed read may be temporary. Keep the existing index in that case.
+  const stored = await SecureStore.getItemAsync(INDEX_KEY)
+  try {
+    const keys: unknown = JSON.parse(stored ?? '[]')
+    return Array.isArray(keys)
+      ? keys.filter((key): key is string => typeof key === 'string'
+        && key.startsWith('honmaru.draft.') && !/[^A-Za-z0-9._-]/.test(key))
+      : []
+  } catch {
+    return []
   }
-  return keys
 }
 
 let cleanup: Promise<boolean> | undefined
@@ -32,11 +38,13 @@ export async function loadDraft(orgId: string, channel: string, store: Store = '
     if (latest !== undefined) return latest
     if (!cleared) return ''
   }
-  // A draft the keychain cannot read (a locked device, a damaged item) is
-  // no draft: it must never turn into an error for what the person did.
-  const saved = await SecureStore.getItemAsync(key).catch(() => null)
+  // A damaged index can leave items from an earlier account behind.
+  const [keys, saved] = await Promise.all([
+    index().catch(() => null),
+    SecureStore.getItemAsync(key).catch(() => null),
+  ])
   if (signOut !== cleanup) return ''
-  return current.get(key) ?? saved ?? ''
+  return current.get(key) ?? (keys?.includes(key) ? saved ?? '' : '')
 }
 
 let line: Promise<void> = Promise.resolve()
@@ -67,9 +75,13 @@ export function saveDraft(orgId: string, channel: string, text: string, store: S
 async function write(key: string, text: string): Promise<void> {
   if (text) {
     const kept = await index()
-    // Track the item first so sign-out can still find it if a write fails.
-    if (!kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...kept, key]))
     await SecureStore.setItemAsync(key, text)
+    if (!kept.includes(key)) {
+      // A dropped write must not make an older unindexed value readable.
+      if (await SecureStore.getItemAsync(key) !== text) return
+      await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...kept, key]))
+        .catch(() => SecureStore.deleteItemAsync(key))
+    }
   } else {
     await SecureStore.deleteItemAsync(key)
     const kept = await index()
