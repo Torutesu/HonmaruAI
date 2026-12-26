@@ -2150,11 +2150,14 @@ export const ClassicList: React.FC<Props> = ({
           if (!prev || prev.channel !== m.channel || prev.parent.id !== m.parentId) return prev
           const previewReplies = prev.previewReplies?.filter(row => row.id !== m.id)
           if (m.deleted) return { ...prev, previewReplies, replies: prev.replies.filter((x) => x.id !== m.id) }
+          // The preview can carry a newer edit than the event that confirms it.
+          const reply = reconcileMessage(prev.previewReplies?.find(row => row.id === msg.id), msg)
           const held = echoOf(prev.replies, msg)
           if (held) drawnAs.current.set(m.id, held.id)
           // One that looked failed got there: not kept to send again.
           if (held?.failed) queueMicrotask(() => settle(held.id, msg))
-          return { ...prev, previewReplies, replies: refreshQuotes(arrive(prev.replies, msg), msg) }
+          const replies = held ? reconcile(prev.replies, held.id, reply) : arrive(prev.replies, reply)
+          return { ...prev, previewReplies, replies: refreshQuotes(replies, reply) }
         })
         setThreadReplying((prev) => (prev?.quote.id === m.id ? { ...prev, quote: quoteOf(msg) } : prev))
         // Sent to the conversation too: there as well.
@@ -2523,9 +2526,11 @@ export const ClassicList: React.FC<Props> = ({
     // Drawn on in ours' place — unless something else already took it.
     if (parentId) {
       setThread((prev) => {
-        if (!prev || prev.parent.id !== parentId) return prev
+        if (!prev || prev.channel !== channel || prev.parent.id !== parentId || cacheScope.current !== messageCache) return prev
+        const reply = reconcileMessage(prev.previewReplies?.find(row => row.id === msg.id), msg)
+        const previewReplies = prev.previewReplies?.filter(row => row.id !== msg.id)
         drawUnder(drawnAs.current, msg.id, tempId, prev.replies)
-        return { ...prev, replies: reconcile(prev.replies, tempId, msg) }
+        return { ...prev, previewReplies, replies: reconcile(prev.replies, tempId, reply) }
       })
       // The parent as the server now has it: its count is a fact, not
       // one more than whatever the live event already made it.
@@ -3312,11 +3317,13 @@ export const ClassicList: React.FC<Props> = ({
     if (msg.parentId) {
       setThread(prev => {
         if (prev?.channel !== channel || prev.parent.id !== msg.parentId) return prev
+        const preview = prev.previewReplies?.find(row => row.id === msg.id)
         const previewReplies = prev.previewReplies?.filter(row => row.id !== msg.id)
+        const reply = reconcileMessage(prev.replies.find(row => row.id === msg.id) || preview, msg)
         const replies = msg.deleted ? prev.replies.filter(row => row.id !== msg.id)
-          : prev.previewReplies?.some(row => row.id === msg.id) ? arrive(prev.replies, msg)
-          : prev.replies.map(row => row.id === msg.id ? msg : row)
-        return { ...prev, previewReplies, replies: refreshQuotes(replies, msg) }
+          : preview ? arrive(prev.replies, reply)
+          : prev.replies.map(row => row.id === msg.id ? reply : row)
+        return { ...prev, previewReplies, replies: refreshQuotes(replies, reply) }
       })
       setThreadReplying((prev) => (prev?.quote.id === msg.id ? { ...prev, quote: quoteOf(msg) } : prev))
       if (msg.alsoChannel) inConversationToo(channel, msg)

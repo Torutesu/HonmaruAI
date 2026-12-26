@@ -12,8 +12,10 @@ const row = (n: number, body = `Reply ${n}`) => ({ id: `r${n}`, parentId: 'root'
 const parent = { ...row(0, 'Starter'), id: 'root', parentId: null, replyCount: 4 }
 const otherParent = { ...parent, id: 'other-root', body: 'Another starter' }
 const page = (replies: ReturnType<typeof row>[], nextCursor: string | null = null, starter = parent) => Response.json({ parent: starter, replies, more: Boolean(nextCursor), nextCursor })
+const previewEdit = { ...row(5, 'Edit on first page'), contentVersion: 2 }
+const retryEdit = { ...row(5, 'Edit on retry'), contentVersion: 3 }
 
-it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'account-write', 'workspace-switch', 'reopen'] as const)('handles thread refresh and read state during %s', async (outcome) => {
+it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'account-write', 'workspace-switch', 'reopen', 'edited preview retry', 'edited preview send'] as const)('handles thread refresh and read state during %s', async (outcome) => {
   vi.useFakeTimers()
   vi.setSystemTime(new Date(row(4).createdAt))
   const saved = new Map<string, string>()
@@ -38,6 +40,7 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'accou
 
   let finishHistory!: (res: Response) => void
   let finishReceipt!: (res: Response) => void
+  let finishSend!: (res: Response) => void
   let latestReads = 0
   let olderReads = 0
   const markRead = vi.fn()
@@ -46,7 +49,10 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'accou
     const host = new URL(url)
     const token = new Headers(init?.headers).get('x-session-token')
     const otherWorkspace = host.searchParams.get('orgId') === nextWorkspace.orgId
-    if (host.pathname === '/channels/messages') return Response.json({ messages: [otherWorkspace ? otherParent : parent], more: false })
+    if (host.pathname === '/channels/messages') {
+      if (init?.method === 'POST') return new Promise<Response>(resolve => { finishSend = resolve })
+      return Response.json({ messages: [otherWorkspace ? otherParent : parent], more: false })
+    }
     if (host.pathname === '/channels/thread') {
       if (otherWorkspace) return page([{ ...row(8), parentId: otherParent.id }], null, otherParent)
       if (token === nextAccount.sessionToken) return page([row(7)])
@@ -55,7 +61,11 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'accou
         return new Promise<Response>(resolve => { finishHistory = resolve })
       }
       if (++latestReads === 1) return page([row(1), row(2), row(3), row(4)], 'older')
-      if (latestReads === 2) return page([row(3), row(4), row(5)], 'history')
+      if (latestReads === 2) {
+        const newest = outcome === 'edited preview send' ? { ...previewEdit, mine: true } : outcome === 'edited preview retry' ? previewEdit : row(5)
+        return page([row(3), row(4), newest], 'history')
+      }
+      if (outcome === 'edited preview retry') return page([row(3), row(4), retryEdit], 'retry-history')
       return page([row(2, 'Missed edit'), row(3), row(4), row(5)])
     }
     if (host.pathname === '/channels/read' && init?.method === 'POST') {
@@ -102,6 +112,10 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'accou
       return
     }
     markRead.mockClear()
+    if (outcome === 'edited preview send') {
+      act(() => threadBox()!.props.onChange({ target: { value: 'Originally sent text' }, nativeEvent: { inputType: 'insertText' } }))
+      await act(async () => root.findByProps({ className: 'slk-composer thread' }).props.onSubmit({ preventDefault() {} }))
+    }
     act(() => threadBox()!.props.onChange({ target: { value: 'Draft survives reconnect' }, nativeEvent: { inputType: 'insertText' } }))
     await act(async () => { window.dispatchEvent(new Event('honmaru:resync')); await vi.advanceTimersByTimeAsync(1000) })
     expect(drawn(5)).toBe(true)
@@ -112,6 +126,39 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'accou
     expect(cache.get(channel, 'root')?.replies.at(-1)?.id).toBe('r4')
     expect(cache.fresh(channel, 'root')).toBe(false)
 
+    if (outcome === 'edited preview send') {
+      const original = { ...row(5, 'Originally sent text'), contentVersion: 1, mine: true }
+      expect(JSON.stringify(tree!.toJSON()).includes(previewEdit.body)).toBe(true)
+      await act(async () => finishSend(Response.json({ message: original })))
+      await act(async () => finishHistory(new Response(null, { status: 500 })))
+      expect(JSON.stringify(tree!.toJSON()).includes(previewEdit.body)).toBe(true)
+      expect(cache.get(channel, 'root')?.replies.at(-1)?.contentVersion).toBe(previewEdit.contentVersion)
+      expect(threadBox()?.props.value).toBe('Draft survives reconnect')
+      expect(markRead).not.toHaveBeenCalled()
+      return
+    }
+    if (outcome === 'edited preview retry') {
+      const messageText = () => JSON.stringify(tree!.toJSON())
+      const delayedCopy = { ...row(5, 'Older live copy'), contentVersion: 1 }
+      const receiveDelayedCopy = () => window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: delayedCopy }))
+      expect(messageText().includes(previewEdit.body)).toBe(true)
+      await act(async () => { receiveDelayedCopy() })
+      await act(async () => finishHistory(new Response(null, { status: 500 })))
+      expect(messageText().includes(previewEdit.body)).toBe(true)
+      expect(cache.get(channel, 'root')?.replies.at(-1)?.contentVersion).toBe(previewEdit.contentVersion)
+      expect(cache.fresh(channel, 'root')).toBe(false)
+      expect(markRead).not.toHaveBeenCalled()
+      await act(async () => root.findAllByType('button').find(button => button.children.includes('Try again'))!.props.onClick())
+      await act(async () => { receiveDelayedCopy() })
+      await act(async () => finishHistory(page([row(2)])))
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+      expect(messageText().includes(retryEdit.body)).toBe(true)
+      expect(cache.get(channel, 'root')?.replies.at(-1)?.contentVersion).toBe(retryEdit.contentVersion)
+      expect(markRead).toHaveBeenCalledTimes(1)
+      expect(latestReads).toBe(3)
+      expect(olderReads).toBe(2)
+      return
+    }
     if (outcome === 'workspace-switch') {
       await act(async () => { close(); tree!.update(list(nextWorkspace)) })
       expect(drawn(5)).toBe(false)
