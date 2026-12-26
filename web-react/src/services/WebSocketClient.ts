@@ -373,10 +373,22 @@ export class WebSocketClient {
     if (!event.delta) return
 
     try {
-      // mutateDocument=false: returns a new object rather than mutating
-      // this.state in place, for the same reference-identity reason as
-      // handleSnapshot above.
-      const result = applyPatch(this.state, event.delta as Operation[], false, false)
+      const patch = event.delta as Operation[]
+      const operation = Array.isArray(patch) && patch.length === 1 ? patch[0] : undefined
+      const cardsById = this.state?.cardsById
+      const wholeCard = typeof operation?.path === 'string'
+        && /^\/cardsById\/(?:[^/~]|~[01])+$/.test(operation.path)
+        && (operation.op === 'remove'
+          || ((operation.op === 'add' || operation.op === 'replace') && operation.value !== undefined))
+        && cardsById != null
+        && Object.getPrototypeOf(cardsById) === Object.prototype
+        && Object.getPrototypeOf(this.state) === Object.prototype
+
+      // A whole-card operation only writes to the map. Copy it and the state
+      // before applying the patch so published snapshots stay immutable.
+      const result = wholeCard
+        ? applyPatch({ ...this.state, cardsById: { ...cardsById } }, patch, false, true)
+        : applyPatch(this.state, patch, false, false)
       this.state = result.newDocument
       this.onStateChange?.(this.state)
 

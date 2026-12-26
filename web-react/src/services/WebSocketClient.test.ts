@@ -90,6 +90,127 @@ describe('WebSocketClient', () => {
     expect(states[0].cardsById.c1).toEqual({ id: 'c1' })
   })
 
+  it('copies just the state and card map for whole-card updates', async () => {
+    const { client, socket } = await connectedClient()
+    socket.emit({
+      type: 'STATE_SNAPSHOT',
+      snapshot: { cardsById: { stable: { id: 'stable', options: [{ id: 'keep' }] } } },
+    })
+    socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'add', path: '/context', value: { user: { name: 'Aki' } } }] })
+
+    const before = client.getState()
+    const stable = Object.freeze(before.cardsById.stable)
+    const context = Object.freeze(before.context)
+    function freezeState() {
+      const state = client.getState()
+      Object.freeze(state.cardsById)
+      return Object.freeze(state)
+    }
+    freezeState()
+    const changes: unknown[] = []
+    client.onStateChange = state => changes.push(state)
+    client.onCardCreated = card => changes.push(['created', card])
+    client.onCardUpdated = card => changes.push(['updated', card])
+    client.onCardDeleted = id => changes.push(['deleted', id])
+
+    const id = 'slash/tilde~'
+    const path = '/cardsById/slash~1tilde~0'
+    socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'add', path, value: { id, title: 'First' } }] })
+    const added = freezeState()
+    Object.freeze(added.cardsById[id])
+    socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'replace', path, value: { id, title: 'Second' } }] })
+    const updated = freezeState()
+    Object.freeze(updated.cardsById[id])
+    socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'remove', path }] })
+    const removed = client.getState()
+
+    expect(changes).toEqual([
+      added, ['created', { id, title: 'First' }],
+      updated, ['updated', { id, title: 'Second' }],
+      removed, ['deleted', id],
+    ])
+    expect(new Set([before, added, updated, removed]).size).toBe(4)
+    expect(new Set([before.cardsById, added.cardsById, updated.cardsById, removed.cardsById]).size).toBe(4)
+    expect(before.cardsById[id]).toBeUndefined()
+    expect(removed.cardsById[id]).toBeUndefined()
+    for (const state of [added, updated, removed]) {
+      expect(state.cardsById.stable).toBe(stable)
+      expect(state.context).toBe(context)
+    }
+  })
+
+  it('keeps nested, mixed and unusual deltas on the immutable patch path', async () => {
+    const { client, socket } = await connectedClient()
+    socket.emit({
+      type: 'STATE_SNAPSHOT',
+      snapshot: { cardsById: { one: { id: 'one', localized: { ja: { title: 'Before' } } } } },
+    })
+    socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'add', path: '/context', value: { user: { name: 'Aki' } } }] })
+    const before = client.getState()
+    Object.freeze(before.cardsById.one.localized!.ja)
+    Object.freeze(before.context.user)
+    const updated = vi.fn()
+    client.onCardUpdated = updated
+
+    socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'replace', path: '/cardsById/one/localized/ja/title', value: 'After' }] })
+    const nested = client.getState()
+    expect(before.cardsById.one.localized?.ja.title).toBe('Before')
+    expect(nested.cardsById.one.localized?.ja.title).toBe('After')
+    expect(updated).toHaveBeenCalledExactlyOnceWith(nested.cardsById.one)
+
+    socket.emit({ type: 'STATE_DELTA', delta: [
+      { op: 'replace', path: '/context/user/name', value: 'Ren' },
+      { op: 'add', path: '/cardsById/two', value: { id: 'two' } },
+    ] })
+    expect(nested.context.user.name).toBe('Aki')
+    expect(client.getState().context.user.name).toBe('Ren')
+    expect(client.getCard('two')).toEqual({ id: 'two' })
+    const mixed = client.getState()
+
+    socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'copy', from: '/cardsById/two', path: '/cardsById/copy' }] })
+    expect(mixed.cardsById.copy).toBeUndefined()
+    expect(client.getCard('copy')).toEqual({ id: 'two' })
+    expect(client.getCard('copy')).not.toBe(client.getCard('two'))
+  })
+
+  it('keeps array patch semantics for a malformed card map', async () => {
+    const { client, socket } = await connectedClient()
+    socket.emit({ type: 'STATE_SNAPSHOT', snapshot: { cardsById: [{ id: 'one' }, { id: 'two' }] } })
+    const before = client.getState()
+    Object.freeze(before.cardsById)
+
+    socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'remove', path: '/cardsById/0' }] })
+
+    expect(client.getState().cardsById).toEqual([{ id: 'two' }])
+    expect(before.cardsById).toEqual([{ id: 'one' }, { id: 'two' }])
+  })
+
+  it('keeps state and callbacks untouched when a delta fails', async () => {
+    const { client, socket } = await connectedClient()
+    const before = client.getState()
+    const changed = vi.fn()
+    const created = vi.fn()
+    client.onStateChange = changed
+    client.onCardCreated = created
+    const reported = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      socket.emit({ type: 'STATE_DELTA', delta: [{ op: 'add', path: '/cardsById/__proto__', value: { id: 'blocked' } }] })
+      socket.emit({ type: 'STATE_DELTA', delta: [null] })
+      socket.emit({ type: 'STATE_DELTA', delta: [
+        { op: 'add', path: '/cardsById/valid', value: { id: 'valid' } },
+        { op: 'replace', path: '/cardsById/missing/title', value: 'Invalid' },
+      ] })
+
+      expect(reported).toHaveBeenCalledTimes(3)
+      expect(changed).not.toHaveBeenCalled()
+      expect(created).not.toHaveBeenCalled()
+      expect(client.getState()).toBe(before)
+      expect(before.cardsById).toEqual({})
+    } finally {
+      reported.mockRestore()
+    }
+  })
+
   it('a request_decision tool call produces a new cardsById object, not a mutated one', async () => {
     const { client, socket } = await connectedClient()
     const states: any[] = []
