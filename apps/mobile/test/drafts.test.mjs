@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+import test from 'node:test'
+
+const source = stripTypeScriptTypes(readFileSync(new URL('../src/lib/drafts.ts', import.meta.url), 'utf8'))
+  .replace(/^import \* as SecureStore from 'expo-secure-store'$/m, '')
+  .replace(/^export /gm, '')
+const start = new Function('SecureStore', source + '\nreturn { saveDraft, loadDraft, clearDrafts }')
+const indexKey = 'honmaru.drafts'
+
+function setup() {
+  const disk = new Map()
+  const calls = []
+  let beforeCall
+  const io = async (operation, key, value) => {
+    calls.push({ operation, key, value })
+    if (await beforeCall?.(operation, key, value) === 'drop') return
+    if (operation === 'get') return disk.get(key) ?? null
+    if (operation === 'set') disk.set(key, value)
+    if (operation === 'delete') disk.delete(key)
+  }
+  const fresh = () => start({
+    getItemAsync: (key) => io('get', key),
+    setItemAsync: (key, value) => io('set', key, value),
+    deleteItemAsync: (key) => io('delete', key),
+  })
+  return { draft: fresh(), fresh, disk, calls, intercept: (fn) => { beforeCall = fn } }
+}
+
+test('starts idle saves on the next microtask and coalesces only waiting snapshots of the same draft', async () => {
+  const { draft, fresh, calls, intercept } = setup()
+  const indexRead = Promise.withResolvers()
+  intercept((operation, key) => {
+    if (operation === 'get' && key === indexKey) return indexRead.promise
+  })
+  const first = draft.saveDraft('org', 'room', 'first')
+  await Promise.resolve()
+  assert.deepEqual(calls.map(({ key }) => key), [indexKey])
+
+  const middle = draft.saveDraft('org', 'room', 'superseded')
+  const room = draft.saveDraft('org', 'elsewhere', 'other room')
+  const org = draft.saveDraft('another-org', 'room', 'other workspace')
+  const legacy = draft.saveDraft('org', 'room', 'other store', 'v2')
+  const last = draft.saveDraft('org', 'room', 'latest')
+  assert.equal(await draft.loadDraft('org', 'room'), 'latest')
+  indexRead.resolve()
+  await Promise.all([first, middle, last, room, org, legacy])
+
+  assert.deepEqual(calls.filter(({ operation, key }) => operation === 'set' && key !== indexKey)
+    .map(({ value }) => value), ['first', 'latest', 'other room', 'other workspace', 'other store'])
+  const restarted = fresh()
+  assert.equal(await restarted.loadDraft('org', 'room'), 'latest')
+  assert.equal(await restarted.loadDraft('org', 'elsewhere'), 'other room')
+  assert.equal(await restarted.loadDraft('another-org', 'room'), 'other workspace')
+  assert.equal(await restarted.loadDraft('org', 'room', 'v2'), 'other store')
+})
+
+test('keeps clear after send ahead of a later edit that fails to persist', async () => {
+  const { draft, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'sent')
+  intercept((operation, _key, value) => {
+    if (operation === 'set' && value === 'too large') throw new Error('storage rejected draft')
+  })
+  const queued = draft.saveDraft('org', 'room', 'superseded by clear')
+  const clear = draft.saveDraft('org', 'room', '')
+  const save = draft.saveDraft('org', 'room', 'too large')
+  await Promise.all([queued, clear, save])
+
+  assert.equal(await draft.loadDraft('org', 'room'), 'too large')
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+  await draft.saveDraft('org', 'room', 'retry')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'retry')
+})
+
+test('a sent draft stays hidden on restart while deletion is suspended or rejected', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'sent')
+  await draft.saveDraft('another-org', 'room', 'other workspace')
+  const [key] = JSON.parse(disk.get(indexKey))
+  const deleting = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  intercept(async (operation, id) => {
+    if (operation === 'delete' && id === key) {
+      deleting.resolve()
+      await resume.promise
+      throw new Error('delete unavailable')
+    }
+  })
+
+  const clear = draft.saveDraft('org', 'room', '')
+  await deleting.promise
+  const duringClear = await fresh().loadDraft('org', 'room')
+  resume.resolve()
+  await clear
+
+  assert.equal(duringClear, '')
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+  assert.equal(await fresh().loadDraft('another-org', 'room'), 'other workspace')
+  await draft.saveDraft('org', 'room', 'next draft')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'next draft')
+})
+
+test('clear after send still deletes the item when its index update fails', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'sent')
+  const [key] = JSON.parse(disk.get(indexKey))
+  intercept((operation, id) => {
+    if (operation === 'set' && id === indexKey) throw new Error('index unavailable')
+  })
+
+  await draft.saveDraft('org', 'room', '')
+  assert.equal(disk.has(key), false)
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+})
+
+test('sign-out orders old saves, cleanup and new saves even for a reused room key', async () => {
+  const { draft, fresh, disk } = setup()
+  await draft.saveDraft('org', 'room', 'old')
+  await draft.saveDraft('org', 'elsewhere', 'old elsewhere')
+  const old = draft.saveDraft('org', 'room', 'first before sign-out')
+  const oldLatest = draft.saveDraft('org', 'room', 'queued before sign-out')
+  const clear = draft.clearDrafts()
+  const read = draft.loadDraft('org', 'elsewhere')
+  const newFirst = draft.saveDraft('org', 'room', 'first after sign-out')
+  const save = draft.saveDraft('org', 'room', 'new account')
+  await Promise.all([old, oldLatest, clear, newFirst, save])
+
+  assert.equal(await read, '')
+  const restarted = fresh()
+  assert.equal(await restarted.loadDraft('org', 'room'), 'new account')
+  assert.equal(await restarted.loadDraft('org', 'elsewhere'), '')
+  assert.equal(JSON.parse(disk.get(indexKey)).length, 1)
+})
+
+test('a disk read started before sign-out cannot return the previous account’s draft', async () => {
+  const { draft, fresh, disk } = setup()
+  await draft.saveDraft('org', 'room', 'old')
+  const [key] = JSON.parse(disk.get(indexKey))
+  const read = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  // Return a previously fetched value after the account has changed.
+  const { loadDraft, clearDrafts } = start({
+    getItemAsync: (id) => {
+      if (id !== key) return Promise.resolve(disk.get(id) ?? null)
+      started.resolve()
+      return read.promise
+    },
+    deleteItemAsync: async (id) => { disk.delete(id) },
+  })
+  const old = loadDraft('org', 'room')
+  await started.promise
+  await clearDrafts()
+  read.resolve('old')
+
+  assert.equal(await old, '')
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+})
+
+test('a dropped item write leaves the previous disk value and the next save survives a restart', async () => {
+  const { draft, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'previous')
+  intercept((operation, _key, value) => {
+    if (operation === 'set' && value === 'dropped') return 'drop'
+  })
+  await draft.saveDraft('org', 'room', 'dropped')
+  assert.equal(await draft.loadDraft('org', 'room'), 'dropped')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'previous')
+
+  await draft.saveDraft('org', 'room', 'recovered')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'recovered')
+})
+
+test('drafts can save again after index corruption without reviving an unindexed draft', async () => {
+  for (const damaged of ['[', '{}']) {
+    const { draft, disk, fresh, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'previous account')
+    disk.set(indexKey, damaged)
+    assert.equal(await fresh().loadDraft('org', 'room'), '')
+    const repair = fresh()
+    await repair.saveDraft('org', 'elsewhere', 'new draft')
+    assert.equal(await fresh().loadDraft('org', 'elsewhere'), 'new draft')
+    await repair.clearDrafts()
+
+    intercept((operation, _key, value) => {
+      if (operation === 'set' && value === 'dropped') return 'drop'
+    })
+    const next = fresh()
+    await next.saveDraft('org', 'room', 'dropped')
+    assert.equal(await fresh().loadDraft('org', 'room'), '')
+    await next.saveDraft('org', 'room', 'recovered')
+    assert.equal(await fresh().loadDraft('org', 'room'), 'recovered')
+  }
+})
+
+test('a mixed index preserves its valid draft keys and sign-out touches only draft storage', async () => {
+  const { draft, disk, fresh } = setup()
+  await draft.saveDraft('org', 'room', 'old')
+  const [key] = JSON.parse(disk.get(indexKey))
+  disk.set('unrelated.storage', 'keep')
+  disk.set(indexKey, JSON.stringify([key, null, 'unrelated.storage']))
+
+  await draft.saveDraft('org', 'elsewhere', 'new')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'old')
+  assert.equal(await fresh().loadDraft('org', 'elsewhere'), 'new')
+
+  await draft.clearDrafts()
+  assert.deepEqual([...disk], [['unrelated.storage', 'keep']])
+})
+
+test('sign-out hides the previous draft on restart while its deletion is still pending', async () => {
+  const { draft, disk, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'previous account')
+  const [key] = JSON.parse(disk.get(indexKey))
+  const deleting = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  intercept(async (operation, id) => {
+    if (operation === 'delete' && id === key) {
+      deleting.resolve()
+      await finish.promise
+      throw new Error('delete unavailable')
+    }
+  })
+
+  const clear = draft.clearDrafts()
+  await deleting.promise
+  const duringCleanup = await fresh().loadDraft('org', 'room')
+  finish.resolve()
+  await clear
+  assert.equal(duringCleanup, '')
+  assert.equal(disk.get(key), 'previous account')
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+
+  const next = fresh()
+  await next.saveDraft('org', 'room', 'new account')
+  assert.equal(await fresh().loadDraft('org', 'room'), 'new account')
+})
+
+test('sign-out revokes the index when storage rejects reading it or silently drops deletion', async () => {
+  for (const failure of ['read', 'delete']) {
+    const { draft, disk, fresh, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'previous account')
+    const [key] = JSON.parse(disk.get(indexKey))
+    intercept((operation, id) => {
+      if (failure === 'read' && operation === 'get' && id === indexKey) throw new Error('index unreadable')
+      if (failure === 'delete' && operation === 'delete') return 'drop'
+    })
+
+    await fresh().clearDrafts()
+    intercept(undefined)
+    assert.equal(disk.get(key), 'previous account')
+    assert.equal(await fresh().loadDraft('org', 'room'), '')
+  }
+})
+
+test('storage errors keep the index available for a later sign-out cleanup', async () => {
+  const { draft, disk, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'old')
+  const [key] = JSON.parse(disk.get(indexKey))
+  intercept((operation, id) => {
+    if (operation === 'get' && id === indexKey) throw new Error('index unavailable')
+  })
+  await draft.saveDraft('org', 'elsewhere', 'in memory')
+  assert.equal(await draft.loadDraft('org', 'elsewhere'), 'in memory')
+  assert.equal(await fresh().loadDraft('org', 'elsewhere'), '')
+  assert.deepEqual(JSON.parse(disk.get(indexKey)), [key])
+
+  intercept((operation, id) => {
+    if (operation === 'set' && id === indexKey) throw new Error('index write unavailable')
+  })
+  await draft.saveDraft('org', 'elsewhere', 'still in memory')
+  assert.equal(await draft.loadDraft('org', 'elsewhere'), 'still in memory')
+  assert.equal(await fresh().loadDraft('org', 'elsewhere'), '')
+  assert.equal(disk.size, 2)
+
+  intercept((operation, id) => {
+    if (operation === 'delete' || (operation === 'set' && id === indexKey)) throw new Error('storage unavailable')
+  })
+  await draft.clearDrafts()
+  assert.equal(await draft.loadDraft('org', 'room'), '')
+  assert.deepEqual(JSON.parse(disk.get(indexKey)), [key])
+
+  intercept(undefined)
+  await draft.clearDrafts()
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+  assert.equal(disk.size, 0)
+})
