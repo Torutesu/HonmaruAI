@@ -113,15 +113,33 @@ test("the context is stored per person, per workspace", async () => {
 });
 
 test("a context cleared on purpose reads as saved, unlike one never written", async () => {
+  const { saveContext } = await import("../src/db.js");
+  await saveContext(env.DB, ORG_B, "u:alice@x.jp", { text: "Different workspace" });
+  await env.DB.prepare("INSERT INTO contexts (org_id, user_id, data) VALUES (?1, ?2, ?3)")
+    .bind(ORG_A, "u:bob@x.jp", "invalid JSON").run();
+
   let res = await get(`/me/context?orgId=${encodeURIComponent(ORG_A)}`, alice);
   expect(await res.json()).toMatchObject({ text: "", saved: false });
-  await put("/me/context", alice, { orgId: ORG_A, text: "Old responsibilities" });
+  await saveContext(env.DB, ORG_A, "u:alice@x.jp", { text: "Old responsibilities", notes: ["keep"] });
   res = await put("/me/context", alice, { orgId: ORG_A, text: "" });
   expect(res.status).toBe(200);
   res = await get(`/me/context?orgId=${encodeURIComponent(ORG_A)}`, alice);
   expect(await res.json()).toMatchObject({ text: "", saved: true });
+  const row = await env.DB.prepare("SELECT data FROM contexts WHERE org_id = ?1 AND user_id = ?2")
+    .bind(ORG_A, "u:alice@x.jp").first();
+  expect(JSON.parse(row.data)).toEqual({ text: "", notes: ["keep"] });
   res = await get(`/me/context?orgId=${encodeURIComponent(ORG_B)}`, bob);
   expect(await res.json()).toMatchObject({ text: "Bob prefers mornings", saved: true });
+});
+
+test("a failed read of the signed-in person's context prevents overwriting it", async () => {
+  await env.DB.prepare("INSERT INTO contexts (org_id, user_id, data) VALUES (?1, ?2, ?3)")
+    .bind(ORG_A, "u:alice@x.jp", "invalid JSON").run();
+  const res = await put("/me/context", alice, { orgId: ORG_A, text: "Attempted update" });
+  expect(res.status).toBe(500);
+  const row = await env.DB.prepare("SELECT data FROM contexts WHERE org_id = ?1 AND user_id = ?2")
+    .bind(ORG_A, "u:alice@x.jp").first();
+  expect(row.data).toBe("invalid JSON");
 });
 
 test("a saved context reaches the workspace's open sockets and nobody else's", async () => {
@@ -136,6 +154,8 @@ test("a saved context reaches the workspace's open sockets and nobody else's", a
 });
 
 test("routing without a client context falls back to the stored one", async () => {
+  await env.DB.prepare("INSERT INTO contexts (org_id, user_id, data) VALUES (?1, ?2, ?3)")
+    .bind(ORG_B, "u:alice@x.jp", "invalid JSON").run();
   const { fetchMock } = await import("./helpers/fetch-mock.js");
   fetchMock.activate();
   let captured;

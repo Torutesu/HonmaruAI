@@ -7,7 +7,7 @@ import {
 } from "./agui/adapter.js";
 import { toolCallResult, runError, custom as customEvent } from "./agui/events.js";
 import {
-  loadStore, loadJoinStore, saveCard, removeCard, loadContexts, saveContext,
+  loadStore, loadJoinStore, saveCard, removeCard, loadContext, saveContext,
   getSession, getCard, getUserByLogin, upsertBusiness, businessSlug, getMemberProfile,
   isOrgMemberLogin,
 } from "./db.js";
@@ -670,10 +670,9 @@ export class OrgRelay {
         store[owner] = cards.filter((c) => mayReadCard(c, sees));
         if (!store[owner].length) delete store[owner];
       }
-      const everyContext = await loadContexts(this.db, orgId);
-      // Your own "How I work", nobody else's: the router reads the team's on
-      // the server, and a device only ever shows its own person's.
-      const contexts = everyContext[userId] ? { [userId]: everyContext[userId] } : {};
+      // A device only needs the signed-in person's "How I work".
+      const context = await loadContext(this.db, orgId, userId);
+      const contexts = context ? { [userId]: context } : {};
       for (const ev of joinEvents(userId, store, contexts)) ws.send(JSON.stringify(ev));
       // Who is already here. Presence otherwise only moves when someone joins
       // or leaves, so a joiner without this sees an empty room until the next
@@ -1166,8 +1165,8 @@ export class OrgRelay {
         ws.send(JSON.stringify(runError("That context is too large.")));
         return;
       }
-      const existing = await loadContexts(this.db, orgId);
-      const isNew = !(userId in existing);
+      const existing = await loadContext(this.db, orgId, userId);
+      const isNew = existing === undefined;
       await saveContext(this.db, orgId, userId, payload.context);
       for (const ev of contextEvents(userId, payload.context, { isNew })) this.sendTo(orgId, userId, ev);
       return;

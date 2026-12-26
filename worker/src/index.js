@@ -25,7 +25,7 @@ import {
   registerSubscription, removeSubscription, listBusinesses, hasPrivateBusinesses, upsertBusiness, createPrivateBusiness, removeBusiness, businessSlug, renameBusiness,
   rememberConnections, getCard, normalizeAliases, setUserAliases, parseAliases,
   setOwnTitle, ownTitle, SELF_ASSIGNABLE_ROLES, listUserOrgs, primaryOrgId,
-  loadContexts, saveContext, cleanName, checkHandle, setUserName, setUserHandle, MAX_NAME_CHARS,
+  loadContext, saveContext, cleanName, checkHandle, setUserName, setUserHandle, MAX_NAME_CHARS,
 } from "./db.js";
 import { enforce } from "./ratelimit.js";
 import { announceCards, evictMember, evictRoomJam, announceEvents, announceTo } from "./announce.js";
@@ -1338,7 +1338,7 @@ async function handle(request, env, url, ctx) {
       if (!senderContext && session && routeOrgId) {
         try {
           const user = await getUserByGithubId(env.DB, session.github_id);
-          const stored = user ? (await loadContexts(env.DB, routeOrgId))[user.login] : undefined;
+          const stored = user ? await loadContext(env.DB, routeOrgId, user.login) : undefined;
           if (typeof stored?.text === "string" && stored.text.trim()) senderContext = stored.text;
         } catch (err) {
           console.error("stored context failed", err?.message || err);
@@ -1877,16 +1877,15 @@ async function handle(request, env, url, ctx) {
       if (request.method === "PUT") {
         if (typeof body.text !== "string") return json({ message: "text must be a string" }, 400);
         if (body.text.length > MAX_INSTRUCTION_CHARS) return json({ message: "That context is too long." }, 400);
-        const existing = await loadContexts(env.DB, orgId);
-        const isNew = !(user.login in existing);
-        const context = { ...(existing[user.login] || {}), text: body.text };
+        const existing = await loadContext(env.DB, orgId, user.login);
+        const isNew = existing === undefined;
+        const context = { ...existing, text: body.text };
         await saveContext(env.DB, orgId, user.login, context);
         // Tell the workspace's open sockets, as the relay would have.
         await announceEvents(env, orgId, contextEvents(user.login, context, { isNew }));
         return json({ orgId, text: body.text });
       }
-      const contexts = await loadContexts(env.DB, orgId);
-      const mine = contexts[user.login];
+      const mine = await loadContext(env.DB, orgId, user.login);
       // `saved`: whether any text was ever kept, an empty one included. An
       // empty one was cleared on purpose, on some device; a browser's older
       // copy must not be sent up over it as if it had never been saved.

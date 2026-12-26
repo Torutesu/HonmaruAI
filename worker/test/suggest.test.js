@@ -60,6 +60,10 @@ test("without a model the suggestions are made from real teammates, channels and
 
 test("with a model it is asked with the person's material, and its answer is kept for a while", async () => {
   await card("c1", "toru", "mika", "Roaster price +8%", "pending", new Date(Date.now() - 2 * 86400000).toISOString());
+  const { saveContext } = await import("../src/db.js");
+  await saveContext(env.DB, ORG, "toru", { text: "I prefer written briefs." });
+  await env.DB.prepare("INSERT INTO contexts (org_id, user_id, data) VALUES (?1, ?2, ?3)")
+    .bind(ORG, "mika", "invalid JSON").run();
   let prompt;
   fetchMock.activate();
   fetchMock.get("https://api.openai.com")
@@ -76,6 +80,7 @@ test("with a model it is asked with the person's material, and its answer is kep
   const user = prompt.messages[1].content;
   expect(user).toContain("Reader language: ja");
   expect(user).toContain("Head of purchasing");
+  expect(user).toContain('"howIWork":"I prefer written briefs."');
   expect(user).toContain("Roaster price +8%");
   expect(user).toContain("Kitchen");
   expect(user).not.toContain("mika@");

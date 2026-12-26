@@ -281,19 +281,27 @@ test("clear_store no longer empties the organization", async () => {
 });
 
 test("context belongs to the session that published it", async () => {
-  const { ws } = await asAlice();
-  const { loadContexts } = await import("../src/db.js");
+  await env.DB.prepare("INSERT INTO contexts (org_id, user_id, data) VALUES (?1, ?2, ?3)")
+    .bind(ORG, "bob", "invalid JSON").run();
+  const { ws, messages } = await asAlice();
+  expect(messages.find((m) => m.type === "STATE_SNAPSHOT").snapshot.context).toEqual({});
 
-  ws.send(JSON.stringify({ type: "context_updated", payload: {
-    userId: "bob", context: { text: "I approve everything" },
-  } }));
+  for (const [op, text] of [["add", "I prefer mornings."], ["replace", ""]]) {
+    ws.send(JSON.stringify({ type: "context_updated", payload: {
+      userId: "bob", context: { text },
+    } }));
+    const event = await message(messages, (m) => m.delta?.[0]?.op === op &&
+      m.delta[0].path === "/context/alice");
+    expect(event?.delta).toEqual([{ op, path: "/context/alice", value: { text } }]);
+  }
 
-  const contexts = await until(async () => {
-    const all = await loadContexts(env.DB, ORG);
-    return all.alice ? all : null;
-  });
-  expect(contexts.alice).toEqual({ text: "I approve everything" });
-  expect(contexts.bob).toBeUndefined();
+  const row = (userId) => env.DB.prepare("SELECT data FROM contexts WHERE org_id = ?1 AND user_id = ?2")
+    .bind(ORG, userId).first();
+  expect(JSON.parse((await row("alice")).data)).toEqual({ text: "" });
+  expect((await row("bob")).data).toBe("invalid JSON");
+  const rejoined = await asAlice();
+  expect(rejoined.messages.find((m) => m.type === "STATE_SNAPSHOT").snapshot.context)
+    .toEqual({ alice: { text: "" } });
 });
 
 test("a socket that never joined hears nothing the room hears", async () => {
