@@ -958,18 +958,37 @@ export async function channelActivity(db, orgId, viewerLogin, members) {
 
 // ---- Reading: where each person is up to, what is new for them ----
 
-/// Read up to `at` (now, if not given). Never moves backwards.
-export async function markRead(db, orgId, login, key, at, versioned = false) {
+function prepareRead(db, orgId, login, key, at) {
   const parsed = at ? Date.parse(at) : NaN;
   // A clock ahead of the server must not mark a message read that has not
   // been written yet. A clock behind keeps the earlier moment the person saw.
   const when = Number.isNaN(parsed) ? new Date().toISOString() : new Date(Math.min(parsed, Date.now())).toISOString();
-  const state = await db.prepare(
+  return db.prepare(
     `INSERT INTO channel_reads (org_id, login, channel, last_read_at, read_version) VALUES (?1, ?2, ?3, ?4, 1)
      ON CONFLICT (org_id, login, channel) DO UPDATE SET last_read_at = MAX(last_read_at, excluded.last_read_at), read_version = read_version + 1
      RETURNING last_read_at AS lastReadAt, read_version AS readVersion`
-  ).bind(orgId, login, key, when).first();
+  ).bind(orgId, login, key, when);
+}
+
+/// Read up to `at` (now, if not given). Never moves backwards.
+export async function markRead(db, orgId, login, key, at, versioned = false) {
+  const state = await prepareRead(db, orgId, login, key, at).first();
   return versioned ? state : state.lastReadAt;
+}
+
+export async function markThreadsRead(db, orgId, login, threads) {
+  if (!threads.length) return [];
+  if (threads.length === 1) {
+    const [{ thread, at }] = threads;
+    return [{ thread, ...await markRead(db, orgId, login, `t:${thread}`, at, true) }];
+  }
+  const results = await db.batch(threads.map(({ thread, at }) => prepareRead(db, orgId, login, `t:${thread}`, at)));
+  // D1 returns each statement's rows in batch order.
+  return threads.map(({ thread }, index) => {
+    const state = results[index]?.results?.[0];
+    if (!state) throw new Error("Missing thread read state");
+    return { thread, ...state };
+  });
 }
 
 /// An Activity item's name, the same on every device: `m:<message>` for a
@@ -1000,18 +1019,14 @@ export async function markActivitySeen(db, orgId, login, keys) {
 export async function readThreadsSeenInActivity(db, orgId, login, keys) {
   const ids = [...new Set(keys.filter((k) => k.startsWith("m:")).map((k) => k.slice(2)))];
   if (!ids.length) return [];
-  // Only replies this person can read: a name sent here moves nothing else.
-  const marks = ids.map((_, i) => `?${i + 3}`).join(", ");
+  // Bind all IDs together to stay within D1's limit, then look up only those messages.
   const { results } = await db.prepare(
-    `SELECT m.parent_id AS parent_id, MAX(m.created_at) AS at FROM channel_messages m
-      WHERE m.org_id = ?1 AND ${VISIBLE} AND m.id IN (${marks}) AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL GROUP BY m.parent_id`
-  ).bind(orgId, login, ...ids).all();
-  const out = [];
-  for (const r of results || []) {
-    const state = await markRead(db, orgId, login, `t:${r.parent_id}`, r.at, true);
-    out.push({ thread: r.parent_id, ...state });
-  }
-  return out;
+    `SELECT m.parent_id AS parent_id, MAX(m.created_at) AS at
+       FROM json_each(?3) AS item CROSS JOIN channel_messages m ON m.id = item.value AND m.org_id = ?1
+      WHERE ${VISIBLE} AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL
+      GROUP BY m.parent_id ORDER BY m.parent_id`
+  ).bind(orgId, login, JSON.stringify(ids)).all();
+  return markThreadsRead(db, orgId, login, (results || []).map(({ parent_id, at }) => ({ thread: parent_id, at })));
 }
 
 /// "Mark unread from here": read only up to just before this message,
