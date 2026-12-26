@@ -45,7 +45,7 @@ test('typing reuses sidebar member lookups, and a refreshed member list replaces
   const former: DecisionCard = {
     id: 'former-decision', senderUserID: 'former@example.test', recipientUserID: 'reader',
     requestedBy: { name: 'Former teammate' }, type: 'approval', title: 'A decision', summary: '',
-    context: '', status: 'pending', priority: 'normal', createdAt: '2026-12-18T12:00:00Z',
+    context: '', status: 'pending', priority: 'medium', createdAt: '2026-12-18T12:00:00Z',
   }
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     const { pathname } = new URL(url)
