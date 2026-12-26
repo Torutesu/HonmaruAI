@@ -214,13 +214,20 @@ export async function removeMember(db, { orgId, key, login }) {
 export async function groupFor(db, { orgId, logins, createdBy }) {
   const set = [...new Set(logins)].sort();
   if (set.length < 3 || set.length > MAX_GROUP) return null;
-  const { results } = await db.prepare(
-    `SELECT channel FROM conversation_members WHERE org_id = ?1 AND channel LIKE 'g:%' AND login = ?2`
-  ).bind(orgId, createdBy).all();
-  for (const r of results || []) {
-    const have = (await membersOf(db, orgId, r.channel)).sort();
-    if (have.length === set.length && have.every((l, i) => l === set[i])) return r.channel;
-  }
+  // Keep the caller's candidate scan so duplicates follow the existing lookup order.
+  // The primary key makes the total count and requested-member count sufficient.
+  const match = await db.prepare(`
+    SELECT c.channel FROM conversation_members c
+    WHERE c.org_id = ?1 AND c.channel LIKE 'g:%' AND c.login = ?2
+      AND (
+        SELECT COUNT(*) = ?4
+          AND COUNT(*) FILTER (WHERE m.login IN (SELECT value FROM json_each(?3) WHERE type = 'text')) = ?4
+        FROM conversation_members m
+        WHERE m.org_id = ?1 AND m.channel = c.channel
+      )
+    LIMIT 1
+  `).bind(orgId, createdBy, JSON.stringify(set), set.length).first();
+  if (match) return match.channel;
   const key = `g:${[...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
   await addMembers(db, { orgId, key, logins: set, addedBy: createdBy });
   return key;
