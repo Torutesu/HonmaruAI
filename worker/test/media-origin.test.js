@@ -104,6 +104,20 @@ test("a picture sent is shown from the media origin, by an address good for ten 
   expect(part.headers.get("content-range")).toBe(`bytes 0-3/${PNG.byteLength}`);
 });
 
+test("a signed PDF range carries the exact stored bytes and browser-readable headers", async () => {
+  const id = "f_111111111111111111111111";
+  const bytes = enc("%PDF-1.7");
+  const now = Date.now();
+  const { url } = await signFileUrl(ON, { orgId: ORG, id, type: "application/pdf", name: "preview.pdf" }, now);
+  const stored = await ON.MEDIA.put(`org/${encodeURIComponent(ORG)}/files/${id}`, bytes);
+  const res = await fetchMedia(url, { headers: { range: "bytes=2-5" } }, now);
+  expect(res.status).toBe(206);
+  expect(res.headers.get("access-control-expose-headers")).toBe("Content-Range, ETag");
+  expect(res.headers.get("content-range")).toBe(`bytes 2-5/${bytes.length}`);
+  expect(res.headers.get("etag")).toBe(stored.httpEtag);
+  expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes.slice(2, 6));
+});
+
 test("an address altered, from another key, or out of its window opens nothing", async () => {
   const up = await (await upload(mika, "b:cafe")).json();
   const good = new URL(up.file.url);

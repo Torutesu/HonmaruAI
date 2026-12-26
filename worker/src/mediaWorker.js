@@ -31,6 +31,8 @@ export async function serveMedia(request, env, now = Date.now()) {
   if (!head) return notFound();
   const size = head.size;
   const shown = isShown(file.type);
+  const mime = file.type.split(";")[0].trim().toLowerCase();
+  const pdf = mime === "application/pdf" || (mime === "application/octet-stream" && /\.pdf$/i.test(file.name));
   const saving = url.searchParams.get("download") === "1";
   const encoded = encodeURIComponent(file.name || "file").replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
   const headers = {
@@ -41,6 +43,7 @@ export async function serveMedia(request, env, now = Date.now()) {
     "cross-origin-resource-policy": "cross-origin",
     "access-control-allow-origin": "*",
     "accept-ranges": "bytes",
+    ...(pdf ? { "access-control-expose-headers": "Content-Range, ETag" } : {}),
     etag: head.httpEtag,
     // Kept by whoever fetched it until its address runs out, never by a
     // cache in between (§5.5).
@@ -58,6 +61,12 @@ export async function serveMedia(request, env, now = Date.now()) {
   if (request.method === "HEAD") return new Response(null, { status: range ? 206 : 200, headers: out });
   const obj = await env.MEDIA.get(head.key, range ? { range } : undefined);
   if (!obj) return notFound();
+  // A PDF reader joins spans by ETag. The body and its range headers must
+  // describe the same R2 version even if the object changed after HEAD.
+  if (pdf && range && (!obj.version || obj.version !== head.version)) {
+    await obj.body.cancel().catch(() => {});
+    return notFound();
+  }
   return new Response(obj.body, { status: range ? 206 : 200, headers: out });
 }
 

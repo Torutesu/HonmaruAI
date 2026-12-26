@@ -1,17 +1,22 @@
-import React,{useEffect,useRef,useState} from 'react'
+import React,{useEffect,useLayoutEffect,useRef,useState} from 'react'
 import type {PDFDocumentProxy,RenderTask,TextLayer} from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import type {FileRef} from '../types/card'
 import {Dialog} from './Dialog'
 import {Icon} from './Icon'
 import {FileConversationButton} from './FileConversationButton'
-import {documentBytes,documentKind,csvRows,documentMatches,pdfTextRuns} from '../utils/documentPreview'
+import {documentBytes,documentKind,csvRows,documentMatches,pdfTextRuns,PREVIEW_UNAVAILABLE} from '../utils/documentPreview'
+import type {FilePreviewAccess} from '../utils/mediaUrls'
+import {canRangePdf,pdfAttachmentSource,PDF_PREVIEW_LIMIT,PDF_RANGE_CHUNK} from '../utils/pdfAttachment'
 import {downloadUrl} from '../utils/media'
 import './DocumentPreview.css'
 
-export default function DocumentPreview({file,href,onClose}:{file:FileRef;href:string;onClose:()=>void}){
+export default function DocumentPreview({file,href,access,onClose}:{file:FileRef;href:string;access?:FilePreviewAccess;onClose:()=>void}){
  const kind=documentKind(file.type,file.name)
  const scope=`${file.id}:${href}`
+ const reader=useRef(access?.reader)
+ const ranged=kind==='pdf'&&access&&canRangePdf(href,file.size)
+ const currentUrl=access&&reader.current===access.reader?access.currentUrl:undefined
  const [loaded,setLoaded]=useState<{scope:string;bytes:Uint8Array}|null>(null),[error,setError]=useState(''),[attempt,setAttempt]=useState(0)
  useEffect(()=>{
   const key=(event:KeyboardEvent)=>{
@@ -23,17 +28,19 @@ export default function DocumentPreview({file,href,onClose}:{file:FileRef;href:s
   document.addEventListener('keydown',key,true);return()=>document.removeEventListener('keydown',key,true)
  },[])
  useEffect(()=>{
+  if(ranged)return
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000);let live=true
   setLoaded(null);setError('')
-  void documentBytes(href,kind==='pdf'?25*1024*1024:2*1024*1024,controller.signal)
+  void documentBytes(href,kind==='pdf'?PDF_PREVIEW_LIMIT:2*1024*1024,controller.signal)
    .then(value=>{if(live)setLoaded({scope,bytes:value})},reason=>{if(live)setError(controller.signal.aborted?'読み込みがタイムアウトしました。再試行してください。':reason.message||'ファイルを読み込めませんでした。')})
    .finally(()=>clearTimeout(timer))
   return()=>{live=false;controller.abort();clearTimeout(timer)}
- },[scope,kind,attempt])
+ },[scope,kind,attempt,ranged])
  const bytes=loaded?.scope===scope?loaded.bytes:null
  return <Dialog title={file.name} className="document-preview" onClose={onClose}
   footer={<><FileConversationButton fileId={file.id} onOpen={onClose}/><a href={downloadUrl(href)} target="_blank" rel="noopener noreferrer"><Icon name="download" size={16}/>ダウンロード</a></>}>
-  {error?<p role="alert">{error}<button type="button" onClick={()=>setAttempt(n=>n+1)}>再試行</button></p>
+  {ranged?(currentUrl?.()?<PdfDocument key={`${file.id}:${attempt}`} size={file.size} currentUrl={currentUrl} onRetry={()=>setAttempt(n=>n+1)}/>:<p role="alert">{PREVIEW_UNAVAILABLE}</p>)
+   :error?<p role="alert">{error}<button type="button" onClick={()=>setAttempt(n=>n+1)}>再試行</button></p>
    :bytes?kind==='pdf'?<PdfDocument key={`${scope}:${attempt}`} bytes={bytes}/>:<TextDocument bytes={bytes} csv={kind==='csv'}/>
    :<p role="status">ファイルを読み込んでいます…</p>}
  </Dialog>
@@ -77,7 +84,11 @@ function TextDocument({bytes,csv}:{bytes:Uint8Array;csv:boolean}){
   </div>
  </>
 }
-function PdfDocument({bytes,fit=false}:{bytes:Uint8Array;fit?:boolean}){
+type PdfInput={bytes:Uint8Array;fit?:boolean;size?:never;currentUrl?:never;onRetry?:never}|
+ {size:number;currentUrl:()=>string|undefined;onRetry:()=>void;bytes?:never;fit?:never}
+function PdfDocument({bytes,fit=false,size,currentUrl,onRetry}:PdfInput){
+ const lease=useRef(currentUrl)
+ useLayoutEffect(()=>{lease.current=currentUrl},[currentUrl])
  const [pdf,setPdf]=useState<PDFDocumentProxy|null>(null),[error,setError]=useState('')
  const [page,setPage]=useState(1),[zoom,setZoom]=useState<number|'fit'>(fit?'fit':1),[query,setQuery]=useState('')
  const [hits,setHits]=useState<number[]>([]),[searching,setSearching]=useState(false),[searched,setSearched]=useState(false),[partial,setPartial]=useState(false)
@@ -93,17 +104,40 @@ function PdfDocument({bytes,fit=false}:{bytes:Uint8Array;fit?:boolean}){
  useEffect(()=>{
   setPdf(null);setError('');setPage(1)
   let live=true,task:ReturnType<typeof import('pdfjs-dist')['getDocument']>|undefined
-  void import('pdfjs-dist').then(lib=>{
-   if(!live)return
+  const controller=new AbortController()
+  const stop=()=>{
+   controller.abort()
+   if(task){void task.destroy().catch(()=>{});task=undefined}
+  }
+  const fail=(message:string)=>{if(live&&!controller.signal.aborted){setError(message);stop()}}
+  // Fetch the first chunk while PDF.js loads. Keep one task as the signed URL renews.
+  const input=size===undefined?{data:bytes.slice()}:pdfAttachmentSource(()=>lease.current?.(),size,controller.signal)
+  void Promise.all([import('pdfjs-dist'),input]).then(([lib,source])=>{
+   if(!live||controller.signal.aborted)return
+   if(size!==undefined&&!lease.current?.()){fail(PREVIEW_UNAVAILABLE);return}
    lib.GlobalWorkerOptions.workerSrc=pdfWorkerUrl
-   task=lib.getDocument({data:bytes.slice(),cMapUrl:new URL('/pdfjs/cmaps/',location.origin).href,cMapPacked:true,
+   let params:Parameters<typeof lib.getDocument>[0]
+   if('data'in source)params=source
+   else{
+    const {length,initial,readRange}=source
+    class AttachmentRange extends lib.PDFDataRangeTransport{
+     requestDataRange(begin:number,end:number){
+      void readRange(begin,end).then(chunk=>{
+       if(!controller.signal.aborted)this.onDataRange(begin,chunk)
+      }).catch(()=>fail(PREVIEW_UNAVAILABLE))
+     }
+    }
+    params={range:new AttachmentRange(length,initial,true),rangeChunkSize:PDF_RANGE_CHUNK,disableStream:true,disableAutoFetch:true}
+   }
+   task=lib.getDocument({...params,cMapUrl:new URL('/pdfjs/cmaps/',location.origin).href,cMapPacked:true,
     standardFontDataUrl:new URL('/pdfjs/standard_fonts/',location.origin).href,useWasm:false,maxImageSize:16_000_000,canvasMaxAreaInBytes:32_000_000})
    return task.promise
-  }).then(value=>{if(live&&value)setPdf(value)}).catch(reason=>{
-   if(live)setError(reason?.name==='PasswordException'?'パスワードで保護されたPDFです。ダウンロードして開いてください。':'PDFを表示できませんでした。ダウンロードして内容を確認してください。')
+  }).then(value=>{if(live&&!controller.signal.aborted&&value)setPdf(value)}).catch(reason=>{
+   fail(reason?.name==='PasswordException'?'パスワードで保護されたPDFです。ダウンロードして開いてください。':
+    reason?.message===PREVIEW_UNAVAILABLE?PREVIEW_UNAVAILABLE:'PDFを表示できませんでした。ダウンロードして内容を確認してください。')
   })
-  return()=>{live=false;searchSequence.current++;void task?.destroy()}
- },[bytes])
+  return()=>{live=false;searchSequence.current++;stop()}
+ },[bytes,size])
  const search=async(event:React.FormEvent)=>{
   event.preventDefault();if(!pdf)return
   const ticket=++searchSequence.current,needle=query.trim()
@@ -121,7 +155,7 @@ function PdfDocument({bytes,fit=false}:{bytes:Uint8Array;fit?:boolean}){
   }catch{if(ticket===searchSequence.current){setPartial(true);setHits(found);setSearched(true)}}
   finally{if(ticket===searchSequence.current)setSearching(false)}
  }
- if(error)return <p role="alert">{error}</p>
+ if(error)return <p role="alert">{error}{onRetry&&<button type="button" onClick={onRetry}>再試行</button>}</p>
  if(!pdf)return <p role="status">PDFを準備しています…</p>
  return <>
   <div className="document-tools">
