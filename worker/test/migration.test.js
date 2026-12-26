@@ -1,3 +1,4 @@
+import { sqlBatches } from "./sqlBatches.js";
 import { env } from "cloudflare:test";
 import { expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
@@ -430,4 +431,19 @@ test('a deploy creates Workflow-scoped Remote MCP tool grants with generation fe
   expect(statements).toHaveLength(2);
   expect(statements[0]).toMatch(/^CREATE TABLE IF NOT EXISTS hx_workflow_remote_mcp_tool_grants /);
   expect(statements[1]).toMatch(/^CREATE INDEX IF NOT EXISTS hx_workflow_remote_mcp_tool_grants_lookup /);
+});
+
+test("fixture batches keep triggers intact and execute statements in order across the size limit", async () => {
+  const batches = sqlBatches([
+    "CREATE TABLE batch_test(value TEXT);",
+    "CREATE TRIGGER fill_test AFTER INSERT ON batch_test BEGIN UPDATE batch_test SET value='a;b'; END;",
+    `INSERT INTO batch_test VALUES ('${"x".repeat(47_900)}');`,
+    "UPDATE batch_test SET value = value || '!'",
+  ]);
+  expect(batches).toHaveLength(2);
+  for (const batch of batches) {
+    expect(batch.length).toBeLessThanOrEqual(48_000);
+    await env.DB.exec(batch);
+  }
+  expect(await env.DB.prepare("SELECT value FROM batch_test").first("value")).toBe("a;b!");
 });
