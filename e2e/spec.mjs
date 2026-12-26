@@ -1157,10 +1157,8 @@ await step('the inbox says what today looks like and narrows by a chip', async (
 await step('the app opens offline', async () => {
   const d = desk.pages()[0]
   await d.evaluate(() => { location.hash = '#/feed' })
-  await d.waitForFunction(async () => {
-    const reg = await navigator.serviceWorker.getRegistration('/')
-    return Boolean(reg && reg.active) && Boolean(await caches.match('/'))
-  }, null, { timeout: 20000 }).catch(() => { throw new Error('the service worker did not take the shell') })
+  await d.waitForFunction(() => navigator.serviceWorker.controller?.state === 'activated', null, { timeout: 20000 })
+    .catch(() => { throw new Error('the service worker did not activate') })
   await desk.setOffline(true)
   try {
     await d.reload({ waitUntil: 'load' })
@@ -1178,8 +1176,8 @@ await step('the app opens offline', async () => {
     await d.screenshot({ path: `${SHOTS}/20d-offline.png` })
   } finally {
     await desk.setOffline(false)
+    await d.reload({ waitUntil: 'load' })
   }
-  await d.reload({ waitUntil: 'load' })
   await d.waitForSelector('.workbench .card-title, .page-empty', { timeout: 25000 })
 })
 

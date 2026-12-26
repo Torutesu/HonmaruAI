@@ -75,14 +75,17 @@ async function shellAssets(document) {
   const html = await document.clone().text()
   if (!isAppShell(html)) return null
   const assets = new Set()
+  let hasEntry = false
   for (const [, tag, attributes] of html.matchAll(/<(script|link)\b([^>]*)>/g)) {
     if (tag === 'link' && !/\srel="(?:stylesheet|modulepreload)"/.test(attributes)) continue
-    const path = attributes.match(/\s(?:src|href)="([^"]+)"/)?.[1]
+    const path = attributes.match(tag === 'script' ? /\ssrc="([^"]+)"/ : /\shref="([^"]+)"/)?.[1]
     if (tag === 'script' && !path && !/\ssrc\s*=/.test(attributes)) continue
-    if (!/^\/(?:assets\/[\w.-]+|startup-v\d+)\.(?:js|mjs|css)$/.test(path || '')) return null
+    if (!/^\/(?:assets\/[\w.-]+-[\w-]+|startup-v\d+)\.(?:js|mjs|css)$/.test(path || '')) return null
+    // Vite can rename its entry when a build adds another HTML input.
+    if (tag === 'script' && /\stype="module"/.test(attributes) && /^\/assets\/.*\.m?js$/.test(path)) hasEntry = true
     assets.add(path)
   }
-  return [...assets].some(path => /^\/assets\/index-[\w-]+\.js$/.test(path)) ? [...assets] : null
+  return hasEntry ? [...assets] : null
 }
 
 function isShellAsset(path, response) {

@@ -302,18 +302,32 @@ describe('the offline shell', () => {
     return page(html, path)
   }
 
-  it('opens offline after the first install without a controlled online navigation', async () => {
+  it.each([entry, '/assets/app-fixture.js'])('opens %s offline after the first install', async module => {
+    const html = built.replace(entry, module)
     const fetch = vi.fn(async (req: { url: string }) => {
       const path = new URL(req.url).pathname
-      return path === '/' ? page(built) : assets[path].clone()
+      return path === '/' ? page(html) : assets[path === module ? entry : path].clone()
     })
     const w = worker({ fetch })
     await w.fire('install', {})
+    const requested = fetch.mock.calls.map(([req]) => new URL(req.url).pathname)
+    fetch.mockRejectedValue(new Error('offline'))
+    const reopened = await w.startNavigation('/deep-link?lang=en').response
+    expect(reopened.status).toBe(200)
+    expect(await reopened.text()).toBe(html)
     expect(fetch.mock.calls[0]?.[0]).toMatchObject({ url: 'https://app.example/', credentials: 'omit' })
     expect(fetch.mock.calls[1]?.[0]).toMatchObject({ cache: 'force-cache' })
-    expect(fetch.mock.calls.map(([req]) => new URL(req.url).pathname).sort()).toEqual(['/', ...Object.keys(assets)].sort())
-    fetch.mockRejectedValue(new Error('offline'))
-    expect(await (await w.startNavigation('/deep-link?lang=en').response).text()).toBe(built)
+    expect(requested.sort()).toEqual(['/', ...Object.keys(assets).map(path => path === entry ? module : path)].sort())
+  })
+
+  it('requires an executable module entry instead of a preload alone', async () => {
+    const html = built.replace(`<script type="module" src="${entry}"></script>`, `<link rel="modulepreload" href="${entry}">`)
+    const w = worker({ fetch: async req => {
+      const path = new URL(req.url).pathname
+      return path === '/' ? page(html) : assets[path].clone()
+    } })
+    await w.fire('install', {})
+    expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
   })
 
   it('keeps a complete app already on disk when installing', async () => {
