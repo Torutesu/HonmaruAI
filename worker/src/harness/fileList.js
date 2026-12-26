@@ -19,6 +19,14 @@ export async function listWorkspaceFiles(db,{orgId,userId,scope,query='',directo
  if(cursor!==null&&(!text(cursor.path)||!text(cursor.id)||!cursor.id))throw new FileVersionInputError('Invalid file cursor.');
  if(directOnly&&directory)directory=workspaceFilePath(directory.replace(/\/$/,''))+'/';
  if(order==='recent'&&cursor&&(!text(cursor.updatedAt)||!/^\d{4}-\d{2}-\d{2}T/.test(cursor.updatedAt)||!Number.isFinite(Date.parse(cursor.updatedAt))))throw new FileVersionInputError('Invalid recent file cursor.');
+ // Unfiltered Recent Files can walk the scope's index in page order. Keep
+ // filtered reads eligible for their existing plans, since matches may be rare.
+ const scopedRecent=order==='recent'&&scope!==null&&!query&&!directory&&!directOnly
+  &&type===null&&createdBy===null&&since===null&&until===null&&origin===null&&exactFileId===null;
+ // A denied scope becomes NULL before SQLite seeks into the index.
+ const recentScopeFilter=scopedRecent
+  ?`AND f.scope=(SELECT ?3 WHERE ${fileScopeAuthority('?1','?3','?2')}) AND f.current_version>0`:'';
+ const recentBoundary=cursor?'(f.updated_at,f.id)<(?10,?11)':'?10 IS NULL AND ?11 IS NULL';
  const now=Date.now();since=date(since,now);until=date(until,now);
  if(since&&until&&since>until)throw new FileVersionInputError('Invalid file date range.');
  const {results}=await db.prepare(`SELECT f.id,f.scope,f.path,COALESCE(o.source,'unknown') AS origin,CASE WHEN EXISTS(SELECT 1 FROM users author WHERE author.github_id=f.created_by) THEN f.created_by ELSE 'deleted-user' END AS created_by,f.created_at,f.updated_at,f.current_version,v.kind,v.content_type,v.size
@@ -29,7 +37,8 @@ export async function listWorkspaceFiles(db,{orgId,userId,scope,query='',directo
    AND (?13=0 OR instr(substr(f.path,length(?5)+1),'/')=0)
    AND (?6 IS NULL OR f.created_by=?6) AND (?7 IS NULL OR f.created_at>=?7) AND (?8 IS NULL OR f.created_at<=?8)
    AND (?9=1 OR v.kind='content') AND NOT EXISTS(SELECT 1 FROM hx_workspace_file_purges p WHERE p.org_id=v.org_id AND p.file_id=v.file_id AND p.version=v.version)
-   AND ${order==='recent'?"(?10 IS NULL OR f.updated_at<?10 OR (f.updated_at=?10 AND f.id<?11))":"(?10 IS NULL OR f.path>?10 OR (f.path=?10 AND f.id>?11))"}
+   ${recentScopeFilter}
+   AND ${order==='recent'?recentBoundary:'(?10 IS NULL OR f.path>?10 OR (f.path=?10 AND f.id>?11))'}
    ${type===null?'':`AND ${types[type]}`} ORDER BY ${order==='recent'?'f.updated_at DESC,f.id DESC':'f.path,f.id'} LIMIT ?12`)
   .bind(orgId,userId,scope,query,directory,createdBy,since,until,includeDeleted?1:0,(order==='recent'?cursor?.updatedAt:cursor?.path)??null,cursor?.id??null,limit+1,directOnly?1:0,origin,exactFileId).all();
  const rows=results.slice(0,limit),last=rows.at(-1);
