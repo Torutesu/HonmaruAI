@@ -112,10 +112,12 @@ test('a workspace ACP teammate queues prompts for a node without sending host la
  expect(progressResponse.status).toBe(200);
  await watchTeammateRuns({...env,ORG_RELAY:relay},{ids:[run.id],deadline:Date.now()});
  expect(progressEvents.some(event=>event.name==='channel_ai_progress'&&event.value?.step==='agent_progress'&&event.value?.activity?.title==='Run focused checks')).toBe(true);
- const finished=await worker.fetch(new Request(`https://example.com/gateways/jobs/${job.id}/finish`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({lease:claimed.lease,status:'succeeded',stdout:JSON.stringify({text:'Reviewed the local repository.',sessionId:'acp-session-1',stopReason:'end_turn'}),stderr:'',exitCode:0})}),env,ctx);
- expect(finished.status).toBe(200);
- await watchTeammateRuns(env,{ids:[run.id],deadline:Date.now()});
- expect((await thread(toru,message.id)).map(reply=>reply.body).slice(-1)).toEqual(['Reviewed the local repository.']);
+ const finish=()=>worker.fetch(new Request(`https://example.com/gateways/jobs/${job.id}/finish`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({lease:claimed.lease,status:'succeeded',stdout:JSON.stringify({text:'Reviewed the local repository.',sessionId:'acp-session-1',stopReason:'end_turn'}),stderr:'',exitCode:0})}),env,ctx);
+ const responses=await Promise.all([finish(),finish()]);
+ expect(responses.map(response=>response.status).sort()).toEqual([200,409]);
+ expect(await responses.find(response=>response.status===409).json()).toMatchObject({code:'already_finished'});
+ await settle();
+ expect((await thread(toru,message.id)).map(reply=>reply.body)).toEqual(['Reviewed the local repository.']);
  expect(await env.DB.prepare('SELECT status,remote_turn FROM ai_teammate_runs WHERE id=?').bind(run.id).first()).toEqual({status:'idle',remote_turn:'acp-session-1'});
  expect(message.body).toContain(teammate.handle);
 
@@ -126,6 +128,87 @@ test('a workspace ACP teammate queues prompts for a node without sending host la
  expect((await enabled.json()).teammate.workspaceTools).toBe(true);
  const saved=await env.DB.prepare("SELECT remote FROM ai_teammates WHERE org_id=?1 AND provider='acp'").bind(ORG).first();
  expect(JSON.parse(saved.remote).workspaceTools).toBe(true);
+});
+
+test.each([
+ 'scoped success', 'direct chat', 'racing poll', 'missed callback', 'finish before run registration', 'cancelled job',
+ 'revoked node', 'revoked requester', 'deleted source', 'runtime fallback', 'other provider', 'assignment',
+])('ACP finish keeps scoped delivery with %s',async scenario=>{
+ const {handleHarness}=await import('../src/harness/routes.js');
+ const {gateway,token}=await (await send('POST','/gateways',toru,{orgId:ORG,name:'Local test node'})).json();
+ const nodeRequest=(path,body)=>new Request(`https://example.com/gateways${path}`,{
+   method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(body),
+ });
+ const claim=()=>worker.fetch(nodeRequest('/claim',{capabilities:['acp-v1'],acpAgents:['fixture']}),env,ctx);
+ await claim();
+ expect((await send('PUT','/teammates',toru,{orgId:ORG,provider:'acp',enabled:true,gatewayId:gateway.id,agentKey:'fixture'})).status).toBe(200);
+ const agent=await env.DB.prepare("SELECT agent_id FROM ai_teammates WHERE org_id=?1 AND provider='acp'").bind(ORG).first();
+ const direct=scenario==='direct chat';
+ const {message}=await (await send('POST','/channels/messages',toru,{orgId:ORG,channel:direct?`ag:${agent.agent_id}`:'b:cafe',body:'@acp-agent test local completion'},{TEAMMATE_WATCH_MS:'0'})).json();
+ const run=await env.DB.prepare("SELECT * FROM ai_teammate_runs WHERE org_id=?1 AND source_message_id=?2").bind(ORG,message.id).first();
+ const {job}=await (await claim()).json();
+ expect(job.id).toBe(run.remote_id);
+ if(scenario==='cancelled job') {
+   expect((await send('POST',`/gateways/jobs/${job.id}/cancel`,toru,{orgId:ORG})).ok).toBe(true);
+ }
+ if(scenario==='finish before run registration') {
+   await env.DB.prepare("UPDATE ai_teammate_runs SET status='starting', remote_id='' WHERE org_id=?1 AND id=?2").bind(ORG,run.id).run();
+ }
+ if(scenario==='other provider') {
+   await env.DB.prepare("UPDATE ai_teammate_runs SET provider='claude' WHERE org_id=?1 AND id=?2").bind(ORG,run.id).run();
+ }
+ if(scenario==='assignment') {
+   await env.DB.prepare("UPDATE ai_teammate_runs SET assignment_id='fixture-assignment' WHERE org_id=?1 AND id=?2").bind(ORG,run.id).run();
+ }
+ const unrelated='personal:unrelated';
+ await env.DB.prepare(`INSERT INTO ai_teammate_result_dispatch
+   (id,org_id,run_id,turn_version,agent_id,payload,updated_at) VALUES('foreign-reply',?1,?2,0,'fixture','{}','now')`)
+   .bind(unrelated,'foreign-run').run();
+ if(scenario==='scoped success') {
+   await env.DB.prepare(`INSERT INTO ai_teammate_result_dispatch
+     (id,org_id,run_id,turn_version,agent_id,payload,updated_at) VALUES('other-turn',?1,?2,1,'fixture','{}','now')`)
+     .bind(ORG,run.id).run();
+ }
+ const reply='Reply from settled gateway job';
+ const input=scenario==='runtime fallback'
+   ? {lease:job.lease,status:'failed',exitCode:1,fallbackReason:'signed_out'}
+   : {lease:job.lease,status:'succeeded',exitCode:0,stdout:JSON.stringify({text:reply}),
+      orgId:unrelated,channel:'b:other',runId:'foreign-run'};
+ const finish=nodeRequest(`/jobs/${job.id}/finish`,input);
+ const callbacks=[];
+ const response=await handleHarness(finish,env,new URL(finish.url),{after:work=>callbacks.push(work)});
+ expect(response.status).toBe(scenario==='cancelled job'?409:200);
+ expect(callbacks).toHaveLength(['cancelled job','runtime fallback'].includes(scenario)?0:1);
+ if(scenario==='revoked node') {
+   await env.DB.prepare('UPDATE hx_gateways SET revoked_at=?1 WHERE org_id=?2 AND id=?3').bind(Date.now(),ORG,gateway.id).run();
+ }
+ if(scenario==='deleted source') {
+   await env.DB.prepare('UPDATE channel_messages SET deleted_at=?1 WHERE org_id=?2 AND id=?3').bind(new Date().toISOString(),ORG,message.id).run();
+ }
+ if(scenario==='revoked requester') {
+   await env.DB.prepare("DELETE FROM memberships WHERE org_id=?1 AND user_github_id='9701'").bind(ORG).run();
+ }
+ const readReplies=async()=>(await env.DB.prepare("SELECT body FROM channel_messages WHERE org_id=?1 AND channel=?2 AND parent_id IS ?3 AND kind='agent'")
+   .bind(ORG,run.channel,direct?null:message.id).all()).results;
+ const poll=()=>watchTeammateRuns(env,{ids:[run.id],deadline:0});
+ if(scenario==='racing poll') {
+   await Promise.all([callbacks[0](),poll()]);
+   expect(await readReplies()).toEqual([{body:reply}]);
+ } else {
+   if(scenario!=='missed callback') for(const callback of callbacks)await callback();
+   expect(await readReplies()).toEqual(scenario==='scoped success'||direct?[{body:reply}]:[]);
+   if(scenario==='scoped success') {
+     expect(await env.DB.prepare("SELECT attempts FROM ai_teammate_result_dispatch WHERE org_id=?1 AND id='other-turn'").bind(ORG).first()).toEqual({attempts:0});
+   }
+   if(scenario==='finish before run registration') {
+     await env.DB.prepare("UPDATE ai_teammate_runs SET status='running', remote_id=?3 WHERE org_id=?1 AND id=?2").bind(ORG,run.id,job.id).run();
+   }
+   if(scenario==='finish before run registration'||scenario==='missed callback') {
+     await poll();
+     expect(await readReplies()).toEqual([{body:reply}]);
+   }
+ }
+ expect(await env.DB.prepare("SELECT attempts FROM ai_teammate_result_dispatch WHERE org_id=?1 AND id='foreign-reply'").bind(unrelated).first()).toEqual({attempts:0});
 });
 
 test('local ACP fallback defaults to owner approval and supports explicit ask, allow, and never policies',async()=>{

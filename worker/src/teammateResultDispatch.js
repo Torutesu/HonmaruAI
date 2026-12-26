@@ -1,10 +1,13 @@
 // Retry local reply delivery, never the completed remote execution. The
 // publisher must deduplicate by the persisted delivery ID.
-export async function drainTeammateResults(env,publish,{now=Date.now(),limit=20,runId=null}={}) {
+export async function drainTeammateResults(env,publish,{now=Date.now(),limit=20,runId=null,turn=null}={}) {
   const cap=Number.isSafeInteger(limit)?Math.max(1,Math.min(50,limit)):20;
-  const {results}=await env.DB.prepare(`SELECT id,org_id,run_id,agent_id,payload,attempts FROM ai_teammate_result_dispatch
-    WHERE status='pending' AND next_attempt<=?1 AND lease_until<=?1 AND (?3 IS NULL OR run_id=?3)
-    ORDER BY next_attempt,id LIMIT ?2`).bind(now,cap,runId).all();
+  const pending = `SELECT id,org_id,run_id,agent_id,payload,attempts FROM ai_teammate_result_dispatch
+    WHERE status='pending' AND next_attempt<=?1 AND lease_until<=?1`;
+  const query = turn
+    ? env.DB.prepare(`${pending} AND org_id=?2 AND run_id=?3 AND turn_version=?4`).bind(now,turn.org_id,turn.id,turn.turn_version)
+    : env.DB.prepare(`${pending} AND (?3 IS NULL OR run_id=?3) ORDER BY next_attempt,id LIMIT ?2`).bind(now,cap,runId);
+  const {results}=await query.all();
   const counts={published:0,cancelled:0,retried:0};
   await Promise.all(results.map(async row=>{
     const lease=crypto.randomUUID();
