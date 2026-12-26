@@ -31,6 +31,8 @@ jobs:
   # the gate and the connectors behave the way they will in production — not the
   # way a mock was told to.
   worker_shards:
+    needs: ios_changes
+    if: needs.ios_changes.outputs.worker != 'false'
     name: Worker shard ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
     strategy:
@@ -53,14 +55,24 @@ jobs:
 
   worker:
     name: Worker
-    needs: worker_shards
+    needs: [ios_changes, worker_shards]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require all Worker shards to pass
+      - name: Require all applicable Worker shards to pass
         env:
+          FILTER_RESULT: ${{ needs.ios_changes.result }}
+          REQUIRED: ${{ needs.ios_changes.outputs.worker }}
           SHARD_RESULT: ${{ needs.worker_shards.result }}
         run: |
+          if [ "$FILTER_RESULT" != "success" ]; then
+            echo "Could not determine Worker impact"
+            exit 1
+          fi
+          if [ "$REQUIRED" = "false" ] && [ "$SHARD_RESULT" = "skipped" ]; then
+            echo "No Worker inputs changed"
+            exit 0
+          fi
           if [ "$SHARD_RESULT" != "success" ]; then
             echo "Worker shards completed with result: $SHARD_RESULT"
             exit 1
@@ -164,6 +176,8 @@ jobs:
   # nothing ran it — not here, and not from a clean clone either, because the
   # browser driver it imports was in nobody's package.json.
   e2e:
+    needs: ios_changes
+    if: needs.ios_changes.outputs.browser != 'false'
     name: End to end
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -196,8 +210,9 @@ jobs:
   # Japanese conversion, Ctrl shortcuts, a 1366×768 screen (e2e/windows.mjs).
   # Windows minutes cost double, so like iOS it runs on pull requests only.
   windows:
+    needs: ios_changes
     name: Windows (Edge)
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.ios_changes.outputs.browser != 'false')
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -241,22 +256,32 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       required: ${{ steps.filter.outputs.required }}
+      worker: ${{ steps.filter.outputs.worker }}
+      browser: ${{ steps.filter.outputs.browser }}
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-      - name: Decide whether the simulator suite applies
+          fetch-depth: 2
+          sparse-checkout: .github/scripts
+      - name: Select simulator, Worker and browser suites
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          node --test .github/scripts/ios-impact.test.cjs
+          set -eo pipefail
+          node --test .github/scripts/ios-impact.test.cjs .github/scripts/pr-impact.test.cjs
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "required=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "pull_request" ]; then
-            git diff --name-only "$BASE_SHA...$HEAD_SHA" | node .github/scripts/ios-impact.cjs >> "$GITHUB_OUTPUT"
+            # Compare the tested merge to its base. An unexpected checkout
+            # runs everything instead of making a decision from a partial diff.
+            if [ "$(git rev-parse HEAD^1)" != "$BASE_SHA" ]; then
+              echo "required=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # Include both sides of moves, even when a file leaves the Worker.
+            git diff --no-renames --name-only -z "$BASE_SHA" HEAD | node .github/scripts/pr-impact.cjs >> "$GITHUB_OUTPUT"
           else
             echo "required=false" >> "$GITHUB_OUTPUT"
           fi
