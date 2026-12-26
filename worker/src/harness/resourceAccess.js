@@ -45,15 +45,22 @@ export async function hasExplicitAppPermission(db, orgId, appId, userId) {
     .bind(orgId,appId,String(userId)).first());
 }
 
-async function appPermission(db, orgId, appId, userId) {
-  const row = await db.prepare(`SELECT app.created_by AS ownerId, COALESCE(a.visibility,'workspace') AS visibility, a.room_channel,
-      m.role, p.permission
+const nonGuest = "LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'";
+const appPermissionRows = `SELECT app.id AS appId, app.created_by AS ownerId,
+      COALESCE(a.visibility,'workspace') AS visibility, a.room_channel, m.role, p.permission
     FROM hx_apps app
     JOIN memberships m ON m.org_id=app.org_id AND m.user_github_id=?3
     LEFT JOIN hx_app_access a ON a.org_id=app.org_id AND a.app_id=app.id
     LEFT JOIN hx_app_person_access p ON p.org_id=app.org_id AND p.app_id=app.id AND p.user_github_id=?3
-    WHERE app.org_id=?1 AND app.id=?2 AND app.deleted_at IS NULL AND LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'`)
+    WHERE app.org_id=?1 AND app.deleted_at IS NULL AND ${nonGuest}`;
+
+async function appPermission(db, orgId, appId, userId) {
+  const row = await db.prepare(`${appPermissionRows} AND app.id=?2`)
     .bind(orgId, appId, String(userId)).first();
+  return permissionForAppRow(db, orgId, userId, row);
+}
+
+async function permissionForAppRow(db, orgId, userId, row) {
   if (!row) return 'none';
   if (row.ownerId === String(userId)) return 'edit';
   if (row.permission) return row.permission;
@@ -85,13 +92,45 @@ export async function appPeopleAccess(db, orgId, appId) {
 
 export async function mayUseTable(db, orgId, tableId, userId) {
   if (!userId) return false;
-  const member = await db.prepare("SELECT 1 FROM memberships WHERE org_id = ?1 AND user_github_id = ?2 AND LOWER(TRIM(COALESCE(role,'guest'))) != 'guest'").bind(orgId, String(userId)).first();
+  const member = await db.prepare(`SELECT 1 FROM memberships m WHERE org_id = ?1 AND user_github_id = ?2 AND ${nonGuest}`).bind(orgId, String(userId)).first();
   if (!member) return false;
   const table = await db.prepare('SELECT id FROM hx_tables WHERE org_id = ?1 AND id = ?2').bind(orgId, tableId).first();
   if (!table) return false;
   const { results } = await db.prepare('SELECT id FROM hx_apps WHERE org_id = ?1 AND table_id = ?2 UNION SELECT app_id AS id FROM hx_app_entities WHERE org_id = ?1 AND table_id = ?2').bind(orgId, tableId).all();
-  for (const app of results || []) if (!(await mayUseApp(db, orgId, app.id, userId))) return false;
+  return allTableAppsVisible(results || [], app => mayUseApp(db, orgId, app.id, userId));
+}
+
+async function allTableAppsVisible(apps, mayUse) {
+  for (const app of apps) if (!(await mayUse(app))) return false;
   return true;
+}
+
+export async function visibleTables(db, orgId, tables, userId) {
+  if (!userId || !tables.length) return [];
+  // An archived or missing App still blocks its linked table. Keep its link
+  // even when the live permission lookup yields no row.
+  const { results = [] } = await db.prepare(`WITH linked_apps AS (
+      SELECT table_id, id AS app_id FROM hx_apps WHERE org_id=?1
+      UNION SELECT table_id, app_id FROM hx_app_entities WHERE org_id=?1
+    ), permissions AS (${appPermissionRows})
+    SELECT t.id AS tableId, linked.table_id IS NOT NULL AS linked, permissions.*
+    FROM hx_tables t
+    JOIN memberships m ON m.org_id=t.org_id AND m.user_github_id=?3 AND ${nonGuest}
+    LEFT JOIN linked_apps linked ON linked.table_id=t.id
+    LEFT JOIN permissions ON permissions.appId=linked.app_id
+    WHERE t.org_id=?1 AND t.id IN (SELECT value FROM json_each(?2))
+    ORDER BY linked.app_id`).bind(orgId, JSON.stringify(tables.map(table => table.id)), String(userId)).all();
+
+  const appsByTable = new Map();
+  for (const row of results) {
+    if (!appsByTable.has(row.tableId)) appsByTable.set(row.tableId, []);
+    if (row.linked) appsByTable.get(row.tableId).push(row.appId === null ? null : row);
+  }
+  // Preserve list order and check Room membership through the scalar policy.
+  return visibleResources(tables, table => {
+    const apps = appsByTable.get(table.id);
+    return apps && allTableAppsVisible(apps, async row => (await permissionForAppRow(db, orgId, userId, row)) !== 'none');
+  });
 }
 
 // A named view grant is read-only. Tables without a person-specific app
