@@ -625,15 +625,16 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
       const source=table.columns.find(item=>item.id===column.id)
       return source?displayCellText(source,row.values[source.id]):''
     }
-    // The serializers read system fields from the Row object before calling
-    // formatCell. Give enabled fields the same display values as the table.
+    // The serializers read timestamps from the Row object before calling
+    // formatCell. Give visible timestamps the same display values as the table.
+    let exportDateFormatter: Intl.DateTimeFormat | undefined
     const rowsWithDisplayedSystemColumns=exportRows.map(row=>{
       const displayed={...row}
       for(const column of displayColumns){
-        if(!isSystemColumn(column.id))continue
-        const value=systemCellText(row,column.id)
-        if(column.id==='$row.id')displayed.id=value
-        else if(column.id==='$row.createdAt')displayed.createdAt=value
+        if(!isSystemColumn(column.id)||column.id==='$row.id')continue
+        exportDateFormatter??=systemDateFormatter()
+        const value=systemCellText(row,column.id,exportDateFormatter)
+        if(column.id==='$row.createdAt')displayed.createdAt=value
         else if(column.id==='$row.updatedAt')displayed.updatedAt=value
       }
       return displayed
