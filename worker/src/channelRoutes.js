@@ -1620,14 +1620,27 @@ export async function handleChannels(request, env, url, { route, after }) {
         // The existing activity query can return tied timestamps for one
         // conversation; the sidebar's object map keeps the last row.
         const latestByView = new Map(activity.map((item) => [item.channel, item]));
+        const login = who.user.login;
+        const viewerMembers = members.filter((person) => person.login === login);
+        const mentionOptions = { here: false };
+        const viewerEnd = members.lastIndexOf(viewerMembers.at(-1)) + 1;
+        const namedByText = new Map();
+        let mentionMembers;
         const unread = [...latestByView.values()].reduce((n, item) => {
           if (item.lastBy === "me" || item.lastAt <= (reads[item.channel] || "")) return n;
           const level = prefs[item.channel];
-          const direct = item.channel.startsWith("dm:") || item.channel.startsWith("g:") || item.channel.startsWith("ag:");
-          const named = (level === "mute" || level === "mentions")
-            && resolveMentions(item._row?.body || item.preview || "", members, { here: false }).some((person) => person.login === who.user.login);
-          const relevant = level === "mute" ? named : level === "mentions" ? named || direct : true;
-          return relevant ? n + 1 : n;
+          if (level !== "mute" && level !== "mentions") return n + 1;
+          if (level === "mentions" && /^(dm:|g:|ag:)/.test(item.channel)) return n + 1;
+          const text = item._row?.body || item.preview || "";
+          if (!resolveMentions(text, viewerMembers, mentionOptions).length) return n;
+          if (viewerEnd === viewerMembers.length) return n + 1;
+          // An earlier member can win a shared name. Members after the last
+          // entry for the viewer can only add their own logins to the result.
+          if (!namedByText.has(text)) {
+            mentionMembers ??= members.slice(0, viewerEnd);
+            namedByText.set(text, resolveMentions(text, mentionMembers, mentionOptions).some((person) => person.login === login));
+          }
+          return namedByText.get(text) ? n + 1 : n;
         }, 0);
         return [orgId, unread];
       }));
