@@ -371,6 +371,9 @@ await step('telling your AI something produces a decision', async () => {
   // The keyword router has no teammates in a one-person org, so the card comes
   // back to the person who asked. Either way a card must appear.
   await page.waitForSelector('.card-title', { timeout: 25000 })
+  const visibility = await page.locator('.feed > .page:has(.card-title)').first()
+    .evaluate((el) => getComputedStyle(el).contentVisibility)
+  if (visibility !== 'auto') throw new Error('the phone feed lays out every card before it is needed')
   await shot('09-card')
 })
 
@@ -908,6 +911,9 @@ await step('a laptop shows the inbox beside the card, and the URL says where you
     .catch(() => { throw new Error('no card is selected in the inbox') })
   const cardId = await selected.getAttribute('data-card')
   if (!(await d.$('.workbench .card-title'))) throw new Error('the selected card is not open beside the inbox')
+  const visibility = await d.locator('.workbench .feed > .page:has(.card-title)').first()
+    .evaluate((el) => getComputedStyle(el).contentVisibility)
+  if (visibility !== 'visible') throw new Error('the desktop workbench must lay out the whole selected card')
   await d.waitForSelector('.thread', { timeout: 10000 })
     .catch(() => { throw new Error('the card has no thread under it') })
   await d.waitForFunction(() => /Created|作成/.test(document.querySelector('.thread')?.textContent || ''), null, { timeout: 10000 })
@@ -1426,6 +1432,22 @@ await step('an automation is made from one sentence and runs into the feed as a 
   await d.waitForFunction(() => /^#\/feed\/routine-/.test(location.hash), null, { timeout: 20000 })
     .catch(() => { throw new Error('Run now did not open the card it delivered') })
   await d.waitForSelector('.report-doc', { timeout: 20000 }).catch(() => { throw new Error('the report card does not show its report') })
+  if (await d.$('.report-doc .report-print-title')) throw new Error('a report has a duplicate print heading in the feed')
+  const printedTitle = await d.locator('.report-actions button').nth(1).evaluate((button) => {
+    let title
+    const originalPrint = window.print
+    window.print = () => { title = document.querySelector('.print-root h1')?.textContent }
+    try {
+      button.click()
+    } finally {
+      window.print = originalPrint
+      window.dispatchEvent(new Event('afterprint'))
+    }
+    return title
+  })
+  if (!printedTitle || printedTitle !== await d.locator('.workbench .card-title').textContent()) {
+    throw new Error('the printed report lost its heading')
+  }
   const doc = await d.$eval('.report-doc', (el) => el.innerText)
   // No model on this deployment: the digest, honestly labelled.
   if (!/Waiting on you/.test(doc) || !/Decided/.test(doc)) throw new Error(`the report is not the digest: ${doc.slice(0, 160)}`)
