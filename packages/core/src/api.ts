@@ -46,15 +46,31 @@ export class Api {
     this.doFetch = options.fetch || ((...args) => fetch(...args))
   }
 
-  async request<T>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string | number | undefined | null> } = {}): Promise<T> {
+  async request<T>(path: string, init: {
+    method?: string
+    body?: unknown
+    query?: Record<string, string | number | undefined | null>
+    signal?: AbortSignal
+  } = {}): Promise<T> {
+    const checkAbort = () => {
+      if (init.signal?.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' })
+    }
+    checkAbort()
     const q = Object.entries(init.query || {}).filter(([, v]) => v !== undefined && v !== null)
     const url = `${this.base}${path}${q.length ? `?${new URLSearchParams(q.map(([k, v]) => [k, String(v)])).toString()}` : ''}`
     const headers: Record<string, string> = {}
     if (init.body !== undefined) headers['content-type'] = 'application/json'
     const token = this.token()
     if (token) headers['x-session-token'] = token
-    const res = await this.doFetch(url, { method: init.method || 'GET', headers, body: init.body === undefined ? undefined : JSON.stringify(init.body) })
+    const res = await this.doFetch(url, {
+      method: init.method || 'GET',
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      ...(init.signal ? { signal: init.signal } : {}),
+    })
+    checkAbort()
     const text = await res.text()
+    checkAbort()
     let data: unknown = null
     try { data = text ? JSON.parse(text) : null } catch { data = null }
     if (!res.ok) {
@@ -74,7 +90,7 @@ export class Api {
   signInWithApple(body: AppleSignIn) { return this.request<SignedIn>('/auth/apple', { method: 'POST', body }) }
   peekInvite(code: string) { return this.request<InvitePeek>('/invites/peek', { query: { code } }) }
   acceptInvite(code: string) { return this.request<InviteAccepted>('/invites/accept', { method: 'POST', body: { code } }) }
-  me() { return this.request<Me>('/me') }
+  me(signal?: AbortSignal) { return this.request<Me>('/me', { signal }) }
   businesses(orgId: string) { return this.request<{ businesses: Business[] }>('/businesses', { query: { orgId } }) }
   workspaceMode(orgId: string) { return this.request<WorkspaceModeSnapshot>('/orgs/mode', { query: { orgId } }) }
   setSimpleOnly(orgId: string, simpleOnly: boolean, expectedRevision: number) {

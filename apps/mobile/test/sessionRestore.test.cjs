@@ -1,0 +1,401 @@
+const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
+const { readFileSync } = require('node:fs')
+const { createRequire } = require('node:module')
+const { resolve } = require('node:path')
+const { setImmediate: flush, setTimeout: wait } = require('node:timers/promises')
+const { test } = require('node:test')
+const root = resolve(__dirname, '../../..')
+const ts = createRequire(resolve(root, 'packages/core/package.json'))('typescript')
+function compile(path, dependencies, revision) {
+  const source = revision
+    ? execFileSync('git', ['-C', root, 'show', revision + ':' + path], { encoding: 'utf8' })
+    : readFileSync(resolve(root, path), 'utf8')
+  const { outputText } = ts.transpileModule(source, {
+    fileName: path,
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  })
+  const exports = {}
+  const requireModule = (name) => {
+    assert.ok(Object.hasOwn(dependencies, name), name)
+    return dependencies[name]
+  }
+  new Function('exports', 'require', outputText)(exports, requireModule)
+  return exports
+}
+
+const tokenKey = 'honmaru.session'
+const orgKey = 'honmaru.org'
+const pushKey = 'honmaru.pushToken'
+const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
+const ok = (userId) => Response.json(profile(userId))
+const denied = (status) => Response.json({}, { status })
+
+function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active', beforeStoreWrite, unregisterDevice = async () => Response.json({ ok: true }) }) {
+  const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, 'old-device']])
+  const calls = []
+  const removals = []
+  const push = []
+  const state = []
+  const effects = []
+  let listener
+  let hook = 0
+  let value
+  let confirmed
+  const confirmation = new Promise(resolve => { confirmed = resolve })
+  const core = compile('packages/core/src/api.ts', {
+    '../../protocol/src/v2': compile('packages/protocol/src/v2.ts', {}, revision),
+  }, revision)
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === 'https://synthetic.invalid/devices' && init.method === 'DELETE') {
+      removals.push({ token: init.headers['x-session-token'], signal: init.signal })
+      return unregisterDevice()
+    }
+    assert.equal(url, 'https://synthetic.invalid/me')
+    calls.push({ token: init.headers['x-session-token'], signal: init.signal })
+    return fetchPlan(calls.length, init)
+  })
+  const secureStore = {
+    getItemAsync: async (key) => {
+      if (readDelay) await wait(readDelay)
+      return store.get(key) ?? null
+    },
+    setItemAsync: async (key, entry) => {
+      if (beforeStoreWrite) await beforeStoreWrite(key, entry)
+      store.set(key, entry)
+    },
+    deleteItemAsync: async (key) => { store.delete(key) },
+  }
+  const { unregisterPush } = compile('apps/mobile/src/lib/push.ts', {
+    '@honmaru/core': core,
+    'expo-device': {},
+    'expo-notifications': { setNotificationHandler() {} },
+    'expo-secure-store': secureStore,
+    'react-native': {},
+    'expo-application': {},
+  }, revision)
+  const { SessionProvider } = compile('apps/mobile/src/lib/session.tsx', {
+    '@honmaru/core': core,
+    'react': {
+      createContext: () => ({ Provider: 'provider' }),
+      useCallback: (fn) => fn,
+      useEffect: (effect) => { if (!value) effects.push(effect) },
+      useRef: (current) => state[hook++] ??= { current },
+      useState: (initial) => {
+        const index = hook++
+        if (!(index in state)) state[index] = typeof initial === 'function' ? initial() : initial
+        return [state[index], (next) => {
+          state[index] = typeof next === 'function' ? next(state[index]) : next
+          render()
+        }]
+      },
+    },
+    'react/jsx-runtime': { jsx: (_, props) => { value = props.value; if (value.me) confirmed(value.me) } },
+    'react-native': {
+      AppState: {
+        currentState: initialState,
+        addEventListener: (_, handle) => { listener = handle; return { remove: () => { listener = null } } },
+      },
+    },
+    'expo-constants': { default: { expoConfig: { extra: { apiBase: 'https://synthetic.invalid' } } } },
+    'expo-secure-store': secureStore,
+    './push': {
+      registerForPush: async () => {
+        push.push(value.me.userId)
+        store.set(pushKey, 'device-' + value.me.userId)
+      },
+      unregisterPush,
+      watchPushToken: () => {},
+    },
+    './drafts': { clearDrafts: async () => {} },
+  }, revision)
+  function render() {
+    hook = 0
+    SessionProvider({ children: null })
+  }
+  render()
+  const cleanups = effects.map(effect => effect())
+  t.after(() => cleanups.forEach(cleanup => cleanup?.()))
+  return {
+    calls, removals, store, push, confirmation,
+    get value() { return value },
+    emit: (...states) => states.forEach(next => listener?.(next)),
+  }
+}
+
+test('foreground replaces a stalled /me once and drops its late denial', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let finishOld
+  const oldBody = new Promise(resolve => { finishOld = resolve })
+  const app = mount(t, {
+    fetchPlan: n => n === 1 ? { ok: false, status: 401, headers: new Headers(), text: () => oldBody } : ok('A'),
+  })
+  await flush()
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  app.emit('active', 'inactive', 'active')
+  assert.equal(app.calls.length, 1)
+  app.emit('background', 'inactive', 'active', 'active', 'background', 'active')
+  await flush()
+  assert.equal(app.calls.length, 2)
+  assert.equal(app.calls[0].signal?.aborted, true)
+  assert.equal(app.calls[1].token, 'A')
+  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.value.orgId, 'A')
+  finishOld('{}')
+  await flush()
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.deepEqual(app.push, ['A'])
+})
+
+test('current 401 and 409 win over a superseded success', async (t) => {
+  for (const status of [401, 409]) {
+    await t.test(String(status), async (t) => {
+      let finish
+      const old = new Promise(resolve => { finish = resolve })
+      const app = mount(t, { fetchPlan: n => n === 1 ? old : denied(status) })
+      await flush()
+      app.emit('background', 'active')
+      await flush()
+      finish(ok('A'))
+      await flush()
+      assert.equal(app.value.token, null)
+      assert.equal(app.value.me, null)
+      assert.equal(app.value.orgId, null)
+      assert.equal(app.store.has(tokenKey), false)
+      assert.deepEqual(app.push, [])
+    })
+  }
+})
+
+test('a slow request survives inactive/active and a confirmed session stays confirmed', async (t) => {
+  let finish
+  const pending = new Promise(resolve => { finish = resolve })
+  const app = mount(t, { fetchPlan: () => pending })
+  await flush()
+  app.emit('active', 'inactive', 'active')
+  finish(ok('A'))
+  await flush()
+  app.emit('inactive', 'background', 'inactive', 'active', 'active')
+  assert.equal(app.calls.length, 1)
+  assert.equal(app.value.me.userId, 'A')
+  assert.deepEqual(app.push, ['A'])
+})
+
+test('foreground accelerates pending backoff once; repeated toggles keep the next delay', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const app = mount(t, { fetchPlan: async n => {
+    if (n <= 2) throw new TypeError('offline')
+    return ok('A')
+  } })
+  await flush()
+  app.emit('inactive', 'active')
+  await flush()
+  assert.equal(app.calls.length, 1)
+  app.emit('background', 'active')
+  await flush()
+  for (let i = 0; i < 5; i++) app.emit('background', 'active')
+  await flush()
+  assert.equal(app.value.token, 'A')
+  assert.equal(app.value.orgId, null)
+  assert.equal(app.calls.length, 2)
+  t.mock.timers.tick(9_999)
+  await flush()
+  assert.equal(app.calls.length, 2)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.equal(app.calls.length, 3)
+  assert.equal(app.value.me.userId, 'A')
+})
+
+test('an unresponsive request still times out and retries without a foreground event', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const app = mount(t, { fetchPlan: n => n === 1 ? new Promise(() => {}) : ok('A') })
+  await flush()
+  t.mock.timers.tick(15_000)
+  await flush()
+  assert.equal(app.calls[0].signal?.aborted, true)
+  assert.equal(app.value.token, 'A')
+  t.mock.timers.tick(2_999)
+  await flush()
+  assert.equal(app.calls.length, 1)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.equal(app.calls.length, 2)
+  assert.equal(app.value.me.userId, 'A')
+})
+
+test('sign-out fences /me while push removal still has the departing session', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let finishOld, finishSignOut
+  const pending = new Promise(resolve => { finishOld = resolve })
+  const unregistering = new Promise(resolve => { finishSignOut = resolve })
+  const app = mount(t, {
+    fetchPlan: n => n === 1 ? pending : ok('A'),
+    unregisterDevice: () => unregistering,
+  })
+  await flush()
+  const leaving = app.value.signOut()
+  const signingIn = app.value.signIn('A', 'A')
+  await flush()
+  t.mock.timers.tick(30_000)
+  finishOld(denied(401))
+  app.emit('background', 'active')
+  await flush()
+  assert.equal(app.value.token, 'A')
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.equal(app.store.get(pushKey), 'old-device')
+  assert.equal(app.calls.length, 1)
+  assert.equal(app.calls[0].signal?.aborted, true)
+  assert.equal(app.removals.length, 1)
+  assert.equal(app.removals[0].token, 'A')
+  assert.deepEqual(app.push, [])
+
+  finishSignOut(Response.json({ ok: true }))
+  await Promise.all([leaving, signingIn])
+  assert.deepEqual(app.calls.map(call => call.token), ['A', 'A'])
+  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.equal(app.store.get(pushKey), 'device-A')
+  assert.deepEqual(app.push, ['A'])
+})
+
+test('a confirmed user stays in the signed-in shell until push removal settles', async (t) => {
+  let finishSignOut
+  const unregistering = new Promise(resolve => { finishSignOut = resolve })
+  const app = mount(t, { fetchPlan: () => ok('A'), unregisterDevice: () => unregistering })
+  await app.confirmation
+  const leaving = app.value.signOut()
+  app.emit('background', 'active')
+  await flush()
+  assert.equal(app.value.token, 'A')
+  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.value.orgId, 'A')
+  assert.equal(app.calls.length, 1)
+
+  finishSignOut(Response.json({ ok: true }))
+  await leaving
+  assert.equal(app.value.token, null)
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  assert.equal(app.store.has(tokenKey), false)
+  assert.equal(app.store.has(pushKey), false)
+})
+
+test('reusing a saved token still fences off the previous confirmation', async (t) => {
+  let finish
+  const pending = new Promise(resolve => { finish = resolve })
+  const app = mount(t, { fetchPlan: n => n === 1 ? pending : ok('A') })
+  await flush()
+  await app.value.signIn('A', 'A')
+  finish(denied(401))
+  await flush()
+  assert.deepEqual(app.calls.map(call => call.token), ['A', 'A'])
+  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.deepEqual(app.push, ['A'])
+})
+
+test('a canceled response body cannot return a user or a session denial through Api.me', async (t) => {
+  const app = mount(t, { fetchPlan: () => ok('A') })
+  await app.confirmation
+  for (const status of [200, 401]) {
+    let finish
+    const body = new Promise(resolve => { finish = resolve })
+    t.mock.method(globalThis, 'fetch', async () => ({
+      ok: status === 200, status, headers: new Headers(), text: () => body,
+    }))
+    const controller = new AbortController()
+    const response = app.value.api.me(controller.signal)
+    await flush()
+    controller.abort()
+    finish(JSON.stringify(profile('old')))
+    await assert.rejects(response, { name: 'AbortError' })
+  }
+  assert.equal(app.value.token, 'A')
+})
+
+test('a pending account switch fences a late network failure until the new profile confirms', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let breakOld, releaseStorage, confirmNew
+  const old = new Promise((_, reject) => { breakOld = reject })
+  const storage = new Promise(resolve => { releaseStorage = resolve })
+  const next = new Promise(resolve => { confirmNew = resolve })
+  const app = mount(t, {
+    fetchPlan: n => n === 1 ? old : next,
+    beforeStoreWrite: (key, entry) => key === tokenKey && entry === 'B' ? storage : undefined,
+  })
+  await flush()
+  const switching = app.value.signIn('B', 'B')
+  await flush()
+  breakOld(new TypeError('offline'))
+  app.emit('background', 'active')
+  t.mock.timers.tick(60_000)
+  await flush()
+  assert.deepEqual(app.calls.map(x => x.token), ['A'])
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.deepEqual(app.push, [])
+
+  releaseStorage()
+  await flush()
+  assert.deepEqual(app.calls.map(x => x.token), ['A', 'B'])
+  assert.equal(app.value.token, 'B')
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.orgId, null)
+  confirmNew(ok('B'))
+  await switching
+  assert.equal(app.value.me.userId, 'B')
+  assert.equal(app.value.orgId, 'B')
+  assert.deepEqual(app.push, ['B'])
+})
+
+test('a failed pending account switch resumes confirmation of the saved session', async (t) => {
+  for (const failedKey of [tokenKey, orgKey]) {
+    await t.test(failedKey, async (t) => {
+      let breakOld, breakStorage
+      const old = new Promise((_, reject) => { breakOld = reject })
+      const storage = new Promise((_, reject) => { breakStorage = reject })
+      const app = mount(t, {
+        fetchPlan: n => n === 1 ? old : ok('A'),
+        beforeStoreWrite: (key, entry) => key === failedKey && entry === 'B' ? storage : undefined,
+      })
+      await flush()
+      const switching = assert.rejects(app.value.signIn('B', 'B'), /storage unavailable/)
+      await flush()
+      breakOld(new TypeError('offline'))
+      await flush()
+      breakStorage(new Error('storage unavailable'))
+      await switching
+      await flush()
+      app.emit('background', 'active')
+      await flush()
+      assert.deepEqual(app.calls.map(x => x.token), ['A', 'A'])
+      assert.equal(app.value.me.userId, 'A')
+      assert.equal(app.value.orgId, 'A')
+      assert.equal(app.store.get(tokenKey), 'A')
+      assert.equal(app.store.get(orgKey), 'A')
+    })
+  }
+})
+
+test('simulated stalled restore with production timers', { skip: !process.env.HONMARU_SESSION_BENCH_BASE }, async (t) => {
+  for (const revision of [process.env.HONMARU_SESSION_BENCH_BASE, undefined]) {
+    await t.test(revision ?? 'current source', async (t) => {
+      const app = mount(t, {
+        revision, readDelay: 5,
+        fetchPlan: n => n === 1 ? new Promise(() => {}) : wait(120).then(() => ok('A')),
+      })
+      await wait(75)
+      app.emit('background')
+      await wait(100)
+      const resumed = performance.now()
+      app.emit('active')
+      assert.equal((await app.confirmation).userId, 'A')
+      t.diagnostic(`foreground to profile: ${Math.round(performance.now() - resumed)} ms; /me requests: ${app.calls.length}`)
+    })
+  }
+})
