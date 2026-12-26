@@ -12,12 +12,30 @@ import type {AppMessage, HarnessApi} from '../utils/harness'
 import {enterKey, formatCombo, isMacPlatform} from '../utils/keys'
 import {useT} from '../utils/i18n'
 import {getLocale} from '../utils/locale'
+import {useCustomEmoji} from '../utils/customEmoji'
 
 export function mergeMessages(previous:AppMessage[], incoming:AppMessage[]) {
  return [...new Map([...previous,...incoming].map(m=>[m.id,m])).values()].sort((a,b)=>a.id-b.id)
 }
+
+const ConversationMessage = React.memo(function ConversationMessage({api,body,createdAt,authorName,avatar,isAI,locale}:{
+ api:HarnessApi;body:string;createdAt:string;authorName:string;avatar:string|undefined;isAI:boolean;locale:string
+}) {
+ // The rich formatter reads the workspace emoji store while rendering.
+ useCustomEmoji()
+ return <article>
+  <div className="hx-chat-avatar" aria-hidden="true">{isAI?<Icon name="sparkle" size={14}/>:avatar}</div>
+  <div className="hx-chat-message">
+   <div><strong>{authorName}</strong><time dateTime={createdAt}>{new Date(createdAt).toLocaleString(locale)}</time></div>
+   <div className="hx-chat-body">{renderRich(body,()=>'slk-mention')}</div>
+   <MessageAppCards text={body} api={api}/>
+  </div>
+ </article>
+})
+
 export function AppConversationPanel({api,appId,tableId,rowId,title,context,onClose,initialDraft,onInitialDraftConsumed,annotationDraft,onAnnotationDraftConsumed,onAnnotationsChange}:{api:HarnessApi;appId:string;tableId?:string;rowId?:string;title:string;context?:string;initialDraft?:string;onInitialDraftConsumed?:()=>void;annotationDraft?:{id:string;text:string;marker:AppAnnotationMeta}|null;onAnnotationDraftConsumed?:(id:string)=>void;onAnnotationsChange?:(annotations:AppAnnotation[])=>void;onClose?:()=>void}) {
  const t=useT()
+ const locale=getLocale(),memberLabel=t('Member')
  const [messages,setMessages]=useState<AppMessage[]>([]),[draft,setDraft]=useState(''),[error,setError]=useState(''),[loading,setLoading]=useState(true),[sending,setSending]=useState(false),[hasMore,setHasMore]=useState(false),[older,setOlder]=useState(false)
  const [suggestedDraft,setSuggestedDraft]=useState('')
  const [annotationMeta,setAnnotationMeta]=useState<AppAnnotationMeta|null>(null)
@@ -35,11 +53,12 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  const findSources=async()=>{if(sources){setSources(null);return}const generation=epoch.current;try{const result=await api.conversationSources(appId);if(generation===epoch.current)setSources(result.candidates)}catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}}
  const stickToBottom=useRef(true),scrollAnchor=useRef<{height:number;top:number}|null>(null)
  const historyLoaded=useRef(false),readVersion=useRef(0),epoch=useRef(0),pending=useRef(false),request=useRef<{body:string;id:string}|null>(null),list=useRef<HTMLDivElement>(null)
+ const historyVersion=useRef(0)
  useLayoutEffect(()=>{const element=list.current;if(!element)return;if(scrollAnchor.current){element.scrollTop=scrollAnchor.current.top+element.scrollHeight-scrollAnchor.current.height;scrollAnchor.current=null}else if(stickToBottom.current)element.scrollTop=element.scrollHeight},[messages,source])
  const refresh=useCallback(async(generation:number)=>{
   const read=++readVersion.current;
   try {const data=await api.conversation(appId,{tableId,rowId});if(generation!==epoch.current||read!==readVersion.current)return;setMessages(previous=>mergeMessages(previous,data.messages));setSource(data.source||null);setAIReplies(data.aiReplies||[]);setProposals(data.proposals||[]);setCanEditRecord(Boolean(data.canEditRecord));annotationsChanged.current?.(data.annotations||[]);if(!historyLoaded.current)setHasMore(data.hasMore);setError('')}
-  catch(e){if(generation===epoch.current&&read===readVersion.current){historyLoaded.current=false;setMessages([]);setSource(null);setSources(null);setAIReplies([]);setProposals([]);setCanEditRecord(false);annotationsChanged.current?.([]);setError(e instanceof Error?e.message:String(e))}}
+  catch(e){if(generation===epoch.current&&read===readVersion.current){historyVersion.current++;historyLoaded.current=false;setHasMore(false);setMessages([]);setSource(null);setSources(null);setAIReplies([]);setProposals([]);setCanEditRecord(false);annotationsChanged.current?.([]);setError(e instanceof Error?e.message:String(e))}}
   finally {if(generation===epoch.current)setLoading(false)}
  },[api,appId,tableId,rowId])
  const reviewProposal=async(id:string,action:'approve'|'reject'|'undo')=>{if(!api.reviewRecordProposal)return;const generation=epoch.current;setReviewing(id);setError('');try{await api.reviewRecordProposal(appId,id,action);if(generation===epoch.current)await refresh(generation)}catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}finally{if(generation===epoch.current)setReviewing('')}}
@@ -89,15 +108,32 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   setSuggestedDraft('')
   onInitialDraftConsumed?.()
  }
- const loadOlder=async()=>{if(older||!messages.length)return;const generation=epoch.current;setOlder(true);try{const data=await api.conversation(appId,{tableId,rowId},messages[0].id);if(generation===epoch.current){if(list.current)scrollAnchor.current={height:list.current.scrollHeight,top:list.current.scrollTop};stickToBottom.current=false;setMessages(previous=>mergeMessages(previous,data.messages));historyLoaded.current=true;setHasMore(data.hasMore);setError('')}}catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}finally{if(generation===epoch.current)setOlder(false)}}
+ const loadOlder=async()=>{
+  if(older||!messages.length)return
+  const generation=epoch.current,version=historyVersion.current
+  // A failed refresh clears the visible history, including pages requested before it.
+  const isCurrent=()=>generation===epoch.current&&version===historyVersion.current
+  setOlder(true)
+  try {
+   const data=await api.conversation(appId,{tableId,rowId},messages[0].id)
+   if(!isCurrent())return
+   if(list.current)scrollAnchor.current={height:list.current.scrollHeight,top:list.current.scrollTop}
+   stickToBottom.current=false;setMessages(previous=>mergeMessages(previous,data.messages));historyLoaded.current=true;setHasMore(data.hasMore);setError('')
+  }catch(e){if(isCurrent())setError(e instanceof Error?e.message:String(e))}
+  finally{if(generation===epoch.current)setOlder(false)}
+ }
  return <section className="hx-object-chat" aria-label={rowId?t('Record conversation'):t('App conversation')}>
   <header><Icon name="message" size={16}/><strong>{title}</strong><button type="button" className="hx-app-icon-button" aria-label={t('Refresh conversation')} onClick={()=>void refresh(epoch.current)}><Icon name="refresh" size={14}/></button>{onClose&&<button type="button" className="hx-app-icon-button" aria-label={t('Close chat')} onClick={onClose}><Icon name="x" size={16}/></button>}</header>
   <div className="hx-object-messages" ref={list} onScroll={e=>{const element=e.currentTarget;stickToBottom.current=element.scrollHeight-element.scrollTop-element.clientHeight<80}} role="log" aria-label={t('Conversation messages')} aria-live="polite">
    {hasMore&&<button type="button" className="pill-btn quiet" disabled={older} onClick={()=>void loadOlder()}>{older?t('Loading…'):t('Earlier messages')}</button>}
    {loading?<p className="hx-chat-empty">{t('Loading…')}</p>:!messages.length&&!source&&!error?<div className="hx-chat-empty"><Icon name="message" size={28}/><strong>{rowId?t('Start a conversation about this record'):t('Start a conversation about this app')}</strong><span>{rowId?t('Conversation is saved with this record.'):t('Conversation is saved with this app.')}</span></div>:null}
-   {source&&<><a className="hx-chat-origin" href={hashForAppSource(appId,api.orgId)} aria-label={t('Open source thread')}><Icon name="link" size={14}/>{t('Source thread')} · {source.channel.startsWith('b:')?'#'+source.channel.slice(2):t('Original conversation')}</a>{source.messages.map(message=><article key={message.id}><div className="hx-chat-avatar" aria-hidden="true">{message.kind==='ai'?<Icon name="sparkle" size={14}/>:(message.authorName||t('Member')).slice(0,1)}</div><div className="hx-chat-message"><div><strong>{message.authorName||(message.kind==='ai'?'AI':t('Member'))}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString(getLocale())}</time></div><div className="hx-chat-body">{renderRich(message.body,()=>'slk-mention')}</div><MessageAppCards text={message.body} api={api}/></div></article>)}</>}
+   {source&&<><a className="hx-chat-origin" href={hashForAppSource(appId,api.orgId)} aria-label={t('Open source thread')}><Icon name="link" size={14}/>{t('Source thread')} · {source.channel.startsWith('b:')?'#'+source.channel.slice(2):t('Original conversation')}</a>
+    {source.messages.map(message=><ConversationMessage key={message.id} api={api} locale={locale} body={message.body} createdAt={message.createdAt}
+     authorName={message.authorName||(message.kind==='ai'?'AI':memberLabel)} avatar={(message.authorName||memberLabel).slice(0,1)} isAI={message.kind==='ai'}/>)}
+   </>}
    {source&&messages.length>0&&<div className="hx-chat-origin">{t('Earlier app conversation')}</div>}
-   {messages.map(message=><article key={message.id}><div className="hx-chat-avatar" aria-hidden="true">{message.authorId==='__app_ai'?<Icon name="sparkle" size={14}/>:Array.from(message.authorName)[0]}</div><div className="hx-chat-message"><div><strong>{message.authorName}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString(getLocale())}</time></div><div className="hx-chat-body">{renderRich(message.body,()=>'slk-mention')}</div><MessageAppCards text={message.body} api={api}/></div></article>)}
+   {messages.map(message=><ConversationMessage key={message.id} api={api} locale={locale} body={message.body} createdAt={message.createdAt}
+    authorName={message.authorName} avatar={Array.from(message.authorName)[0]} isAI={message.authorId==='__app_ai'}/>)}
   </div>
   {aiReplies.some(r=>r.status==='running')&&<div className="hx-chat-context" role="status">{t('AI is preparing a reply…')}</div>}
   {aiReplies[0]?.status==='failed'&&<div className="hx-chat-error" role="status">{aiReplies[0].error}</div>}
