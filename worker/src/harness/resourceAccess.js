@@ -119,38 +119,60 @@ export async function mayWriteTableRecords(db, orgId, tableId, userId) {
   return true;
 }
 
-// Recheck a rendered App and one of its tables after reading rows. The table
-// must be its primary table or an explicitly linked entity, and all Apps
-// linked to that table must remain visible under the same query snapshot.
-export async function mayReadAppRows(db, orgId, appId, tableId, userId) {
-  if (!userId || !tableId) return false;
-  const roomAllowed = policy => `EXISTS(SELECT 1 FROM businesses rb WHERE rb.org_id=?1 AND 'b:'||rb.slug=${policy}.room_channel AND (rb.private=0 OR EXISTS(SELECT 1 FROM conversation_members cm JOIN users cu ON cu.login=cm.login WHERE cm.org_id=?1 AND cm.channel=${policy}.room_channel AND cu.github_id=?4)))`;
-  const row = await db.prepare(`SELECT 1 AS allowed FROM hx_apps target
-    JOIN hx_tables t ON t.org_id=target.org_id AND t.id=?3
-    JOIN memberships m ON m.org_id=target.org_id AND m.user_github_id=?4
+// The table must be the App's primary table or an explicitly linked entity,
+// and every App linked to that table must be visible in the same snapshot.
+function appRowPermissionQuery(appId, tableId, userId) {
+  const roomAllowed = policy => `EXISTS(SELECT 1 FROM businesses rb WHERE rb.org_id=?1 AND 'b:'||rb.slug=${policy}.room_channel AND (rb.private=0 OR EXISTS(SELECT 1 FROM conversation_members cm JOIN users cu ON cu.login=cm.login WHERE cm.org_id=?1 AND cm.channel=${policy}.room_channel AND cu.github_id=${userId})))`;
+  return `SELECT 1 AS allowed FROM hx_apps target
+    JOIN hx_tables t ON t.org_id=target.org_id AND t.id=${tableId}
+    JOIN memberships m ON m.org_id=target.org_id AND m.user_github_id=${userId}
     LEFT JOIN hx_app_access policy ON policy.org_id=target.org_id AND policy.app_id=target.id
-    LEFT JOIN hx_app_person_access personal ON personal.org_id=target.org_id AND personal.app_id=target.id AND personal.user_github_id=?4
-    WHERE target.org_id=?1 AND target.id=?2 AND target.deleted_at IS NULL
-      AND (target.table_id=?3 OR EXISTS(SELECT 1 FROM hx_app_entities entity WHERE entity.org_id=target.org_id AND entity.app_id=target.id AND entity.table_id=?3))
+    LEFT JOIN hx_app_person_access personal ON personal.org_id=target.org_id AND personal.app_id=target.id AND personal.user_github_id=${userId}
+    WHERE target.org_id=?1 AND target.id=${appId} AND target.deleted_at IS NULL
+      AND (target.table_id=${tableId} OR EXISTS(SELECT 1 FROM hx_app_entities entity WHERE entity.org_id=target.org_id AND entity.app_id=target.id AND entity.table_id=${tableId}))
       AND LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'
       AND NOT EXISTS(SELECT 1 FROM workspace_deletions d WHERE d.org_id=?1 AND d.purge_started_at IS NOT NULL)
       AND NOT EXISTS(SELECT 1 FROM workspace_tombstones d WHERE d.org_id=?1)
-      AND (target.created_by=?4 OR personal.permission IN ('view','edit')
+      AND (target.created_by=${userId} OR personal.permission IN ('view','edit')
         OR (personal.permission IS NULL AND (COALESCE(policy.visibility,'workspace')='workspace' OR (policy.room_channel IS NOT NULL AND ${roomAllowed('policy')}))))
       AND NOT EXISTS(SELECT 1 FROM hx_apps linked
         LEFT JOIN hx_app_access p ON p.org_id=linked.org_id AND p.app_id=linked.id
-        WHERE linked.org_id=?1 AND (linked.table_id=?3 OR EXISTS(
-          SELECT 1 FROM hx_app_entities e WHERE e.org_id=linked.org_id AND e.app_id=linked.id AND e.table_id=?3))
-        AND (EXISTS(SELECT 1 FROM hx_app_person_access denied WHERE denied.org_id=linked.org_id AND denied.app_id=linked.id AND denied.user_github_id=?4 AND denied.permission='none')
-          OR (COALESCE(p.visibility,'workspace')!='workspace' AND (p.room_channel IS NULL OR NOT ${roomAllowed('p')}) AND linked.created_by IS NOT ?4
-            AND NOT EXISTS(SELECT 1 FROM hx_app_person_access granted WHERE granted.org_id=linked.org_id AND granted.app_id=linked.id AND granted.user_github_id=?4 AND granted.permission IN ('view','edit'))))
+        WHERE linked.org_id=?1 AND (linked.table_id=${tableId} OR EXISTS(
+          SELECT 1 FROM hx_app_entities e WHERE e.org_id=linked.org_id AND e.app_id=linked.id AND e.table_id=${tableId}))
+        AND (EXISTS(SELECT 1 FROM hx_app_person_access denied WHERE denied.org_id=linked.org_id AND denied.app_id=linked.id AND denied.user_github_id=${userId} AND denied.permission='none')
+          OR (COALESCE(p.visibility,'workspace')!='workspace' AND (p.room_channel IS NULL OR NOT ${roomAllowed('p')}) AND linked.created_by IS NOT ${userId}
+            AND NOT EXISTS(SELECT 1 FROM hx_app_person_access granted WHERE granted.org_id=linked.org_id AND granted.app_id=linked.id AND granted.user_github_id=${userId} AND granted.permission IN ('view','edit'))))
         )
-      AND NOT EXISTS(SELECT 1 FROM hx_app_person_access denied WHERE denied.org_id=target.org_id AND denied.app_id=target.id AND denied.user_github_id=?4 AND denied.permission='none'
-        AND target.created_by IS NOT ?4)
-      AND NOT EXISTS(SELECT 1 FROM hx_app_entities e WHERE e.org_id=?1 AND e.table_id=?3
-        AND NOT EXISTS(SELECT 1 FROM hx_apps linked WHERE linked.org_id=e.org_id AND linked.id=e.app_id))`)
+      AND NOT EXISTS(SELECT 1 FROM hx_app_person_access denied WHERE denied.org_id=target.org_id AND denied.app_id=target.id AND denied.user_github_id=${userId} AND denied.permission='none'
+        AND target.created_by IS NOT ${userId})
+      AND NOT EXISTS(SELECT 1 FROM hx_app_entities e WHERE e.org_id=?1 AND e.table_id=${tableId}
+        AND NOT EXISTS(SELECT 1 FROM hx_apps linked WHERE linked.org_id=e.org_id AND linked.id=e.app_id))`;
+}
+
+export async function mayReadAppRows(db, orgId, appId, tableId, userId) {
+  if (!userId || !tableId) return false;
+  const row = await db.prepare(appRowPermissionQuery('?2', '?3', '?4'))
     .bind(orgId, appId, tableId, String(userId)).first();
   return Boolean(row);
+}
+
+const APP_ROW_PERMISSION_BATCH_SIZE = 50;
+
+export async function filterReadableAppRows(db, orgId, userId, candidates) {
+  const allowed = [];
+  if (!userId) return allowed;
+  // Keep each read bounded while preserving input order and the exact
+  // App/table pairing used by the single-App authorization check.
+  for (let offset = 0; offset < candidates.length; offset += APP_ROW_PERMISSION_BATCH_SIZE) {
+    const batch = candidates.slice(offset, offset + APP_ROW_PERMISSION_BATCH_SIZE).filter(app => app.table_id);
+    if (!batch.length) continue;
+    const pairs = batch.map(app => [app.app_id, app.table_id]);
+    const { results = [] } = await db.prepare(`SELECT candidate.key AS position FROM json_each(?3) candidate
+      WHERE EXISTS (${appRowPermissionQuery("json_extract(candidate.value,'$[0]')", "json_extract(candidate.value,'$[1]')", "?2")})
+      ORDER BY candidate.key`).bind(orgId, String(userId), JSON.stringify(pairs)).all();
+    allowed.push(...results.map(({ position }) => batch[position]));
+  }
+  return allowed;
 }
 
 export async function setAppAccess(db, orgId, appId, userId, input) {

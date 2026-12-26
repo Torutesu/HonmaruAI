@@ -1,7 +1,7 @@
 import { parseQuery } from '../channels.js';
 import { fileScopeAuthority } from './fileAuthority.js';
 import { downloadFileVersion } from './fileDownload.js';
-import { mayReadAppRows } from './resourceAccess.js';
+import { filterReadableAppRows, mayReadAppRows } from './resourceAccess.js';
 
 // The palette asks for a small, bounded set of content matches. The existing
 // message search remains its own API and its response is deliberately untouched.
@@ -115,33 +115,41 @@ async function searchRecords(db, orgId, userId, needle, cursorRaw, roomChannel =
     FROM hx_apps a JOIN hx_tables t ON t.org_id=a.org_id AND t.id=a.table_id
     WHERE a.org_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM hx_app_links l WHERE l.org_id=a.org_id AND l.app_id=a.id AND l.channel=?2))
     ORDER BY a.id ASC`).bind(orgId, roomChannel).all();
-  const allowed = [];
-  for (const app of listed) if (await mayReadAppRows(db, orgId, app.app_id, app.table_id, userId)) allowed.push(app);
-  const apps = allowed;
+  const apps = await filterReadableAppRows(db, orgId, userId, listed);
   const pattern = escapeLike(needle);
-  const found = new Map();
-  let rowsTruncated = false;
-  let lastCandidate = null;
+  const laterCandidate = (candidate, current) =>
+    !current || candidate.updatedAt < current.updatedAt || (candidate.updatedAt === current.updatedAt
+      && (candidate.appId > current.appId || (candidate.appId === current.appId && candidate.rowId > current.rowId)));
+  const scanned = [];
   for (const app of apps) {
     const { results: rows = [] } = await db.prepare(`SELECT id,data,updated_at FROM hx_rows
       WHERE org_id=?1 AND table_id=?2 AND lower(data) LIKE lower(?3) ESCAPE '\\'
        AND (?4 IS NULL OR updated_at<?4 OR (updated_at=?4 AND (?5>?6 OR (?5=?6 AND id>?7))))
       ORDER BY updated_at DESC,id ASC LIMIT ${ROWS_PER_APP + 1}`).bind(orgId, app.table_id, pattern, cursor?.updatedAt ?? null, app.app_id, cursor?.appId ?? null, cursor?.rowId ?? null).all();
-    if (rows.length > ROWS_PER_APP) rowsTruncated = true;
+    if (!rows.length) continue;
     const columns = (() => { try { return JSON.parse(app.columns || '[]'); } catch { return []; } })();
+    const hits = [];
+    let lastScanned = null;
     for (const row of rows.slice(0, ROWS_PER_APP)) {
       const candidate = { updatedAt: row.updated_at, appId: app.app_id, rowId: row.id };
-      if (!lastCandidate || candidate.updatedAt < lastCandidate.updatedAt || (candidate.updatedAt === lastCandidate.updatedAt && (candidate.appId > lastCandidate.appId || (candidate.appId === lastCandidate.appId && candidate.rowId > lastCandidate.rowId)))) lastCandidate = candidate;
+      if (laterCandidate(candidate, lastScanned)) lastScanned = candidate;
       let data;
       try { data = JSON.parse(row.data); } catch { continue; }
       const matches = recordMatches(data, columns, needle);
       if (!matches.length) continue;
-      // Recheck app/table policy after the bounded SQL scan before exposing
-      // even the row id, app name, or a value snippet.
-      if (!(await mayReadAppRows(db, orgId, app.app_id, app.table_id, userId))) continue;
-      const item = { id: row.id, appId: app.app_id, appName: app.app_name, tableId: app.table_id, tableName: app.table_name, rowId: row.id, updatedAt: row.updated_at, snippet: safeSnippet(matches[0], needle) };
-      found.set(row.id, item);
+      hits.push({ id: row.id, appId: app.app_id, appName: app.app_name, tableId: app.table_id, tableName: app.table_name, rowId: row.id, updatedAt: row.updated_at, snippet: safeSnippet(matches[0], needle) });
     }
+    scanned.push({ app_id: app.app_id, table_id: app.table_id, hits, lastScanned, truncated: rows.length > ROWS_PER_APP });
+  }
+  // Recheck every nonempty scan after the row reads, including windows with
+  // no matching values that could still supply a pagination cursor.
+  const found = new Map();
+  let rowsTruncated = false;
+  let lastCandidate = null;
+  for (const scan of await filterReadableAppRows(db, orgId, userId, scanned)) {
+    rowsTruncated ||= scan.truncated;
+    if (laterCandidate(scan.lastScanned, lastCandidate)) lastCandidate = scan.lastScanned;
+    for (const item of scan.hits) found.set(item.id, item);
   }
   const records = [...found.values()].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)) || a.appId.localeCompare(b.appId) || a.rowId.localeCompare(b.rowId));
   const page = records.slice(0, RECORD_RESULTS);
