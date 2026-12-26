@@ -27,11 +27,23 @@ function fixture({onPut,turn=false}={}) {
     delete:async key=>entries.delete(key),
     transaction:async fn=>fn(storage),
   };
-  const relay={db:env.DB,env:turn?{...env,CF_TURN_KEY_ID:'fixture',CF_TURN_API_TOKEN:'fixture'}:env,
+  const relay={constructor:OrgRelay,db:env.DB,env:turn?{...env,CF_TURN_KEY_ID:'fixture',CF_TURN_API_TOKEN:'fixture'}:env,
     state:{storage,getWebSockets:()=>[ws],waitUntil:()=>{}},broadcast:()=>{},sendTo:()=>{}};
   return {relay,ws,events,entries};
 }
 const remove=()=>removeBusiness(env.DB,org,'board',{actorId:'4101',createdAt,wasPrivate:true});
+
+function listenAsBob(relay) {
+  const events=[];
+  const ws={
+    deserializeAttachment:()=>({orgId:org,userId:'bob',authed:true}),
+    send:value=>events.push(JSON.parse(value)),
+  };
+  const getWebSockets=relay.state.getWebSockets;
+  relay.state.getWebSockets=()=>[...getWebSockets(),ws];
+  relay.sendTo=OrgRelay.prototype.sendTo;
+  return events;
+}
 
 test.each(['deleted','removed','made-public','replaced'])('%s before attachment cannot revive a stale Jam join',async change=>{
   let changed=false;
@@ -393,13 +405,13 @@ test('a reaction still loading members is not broadcast after its sender is evic
      }}}};
    };
  }});
- const sent=[];f.relay.sendTo=(...args)=>sent.push(args);
+ const sent=listenAsBob(f.relay);
  const pending=handleJamMessage(f.relay,f.ws,f.ws.deserializeAttachment(),'jam_react',{emoji:'👍'});
  await waiting;
  await env.DB.prepare("DELETE FROM conversation_members WHERE org_id=? AND channel=? AND login='alice'").bind(org,channel).run();
  f.ws.serializeAttachment({...f.ws.deserializeAttachment(),jam:null});
  release();await pending;
- expect(sent.some(([,recipient,event])=>recipient==='bob'&&event.name==='jam_reaction')).toBe(false);
+ expect(sent.some(event=>event.name==='jam_reaction')).toBe(false);
 });
 
 test.each(['jam_react','jam_transcript'])('%s is not broadcast after eviction during audience lookup',async type=>{
@@ -420,14 +432,14 @@ test.each(['jam_react','jam_transcript'])('%s is not broadcast after eviction du
      }}}};
    };
  }});
- const sent=[];f.relay.sendTo=(...args)=>sent.push(args);
+ const sent=listenAsBob(f.relay);
  const payload=type==='jam_react'?{emoji:'👍'}:{text:'hello',final:false};
  const pending=handleJamMessage(f.relay,f.ws,f.ws.deserializeAttachment(),type,payload);
  await waiting;
  await env.DB.prepare("DELETE FROM conversation_members WHERE org_id=? AND channel=? AND login='alice'").bind(org,channel).run();
  f.ws.serializeAttachment({...f.ws.deserializeAttachment(),jam:null});
  release();await pending;
- expect(sent.some(([,recipient,event])=>recipient==='bob'&&(event.name==='jam_reaction'||event.name==='jam_transcript'))).toBe(false);
+ expect(sent.some(event=>event.name==='jam_reaction'||event.name==='jam_transcript')).toBe(false);
 });
 
 test('a final transcript is not stored after eviction during storage lookup',async()=>{
@@ -567,8 +579,7 @@ test('a revoked newly joined peer is not announced after a slow audience lookup'
  await upsertUser(env.DB,{githubId:'4102',login:'bob',name:'Bob'});
  await upsertMembership(env.DB,org,'4102','member');
  await env.DB.prepare('INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?,?,?,?)').bind(org,channel,'bob',createdAt).run();
- const f=fixture(),sent=[];
- f.relay.sendTo=(...args)=>sent.push(args);
+ const f=fixture(),sent=listenAsBob(f.relay);
  let release,started,count=0;
  const waiting=new Promise(resolve=>{started=resolve;});
  f.relay.db=new Proxy(env.DB,{get(db,key){
@@ -589,7 +600,7 @@ test('a revoked newly joined peer is not announced after a slow audience lookup'
  const eviction=OrgRelay.prototype.fetch.call(f.relay,request);
  await errorSent;
  release();await Promise.all([join,eviction]);
- expect(sent.some(([,recipient,event])=>recipient==='bob'&&event.name==='jam_state'&&event.value.active)).toBe(false);
+ expect(sent.some(event=>event.name==='jam_state'&&event.value.active)).toBe(false);
  expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM channel_messages WHERE org_id=?').bind(org).first('n')).toBe(0);
 });
 
