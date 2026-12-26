@@ -1096,6 +1096,27 @@ export async function replyInboxDeliveries(db, orgId, row, members, logins) {
   }));
 }
 
+function mentionMatcherFor(members, login) {
+  const viewer = members.filter(member => member.login === login);
+  const matches = new Map();
+  return (body, roomLogins) => {
+    if (!body || !viewer.length) return false;
+    const options = { online: NOBODY, roomLogins };
+    if (!resolveMentions(body, viewer, options).length) return false;
+
+    // Room mentions depend on the audience of each message.
+    const tokens = mentionTokens(body);
+    const token = tokens.length === 1 && !isRoomMention(tokens[0]) ? tokens[0] : null;
+    const cached = token === null ? undefined : matches.get(token);
+    if (cached !== undefined) return cached;
+
+    // Another member can win a name match by appearing earlier in the roster.
+    const matched = resolveMentions(body, members, options).some(member => member.login === login);
+    if (token !== null && matches.size < 64) matches.set(token, matched);
+    return matched;
+  };
+}
+
 /// The Activity inbox: messages that name you, replies in threads you
 /// started or answered in or inline to what you wrote, and your keywords
 /// said anywhere you can read — the last 30 days, newest first.
@@ -1124,6 +1145,7 @@ export async function activityFeed(db, orgId, login, members, { days = 30, limit
   const leftThreads = new Set((left.results || []).map((r) => r.message_id));
   const keywords = parseKeywords(kw?.notify_keywords);
   const access = await accessFor(db, orgId, login);
+  const mentionsViewer = mentionMatcherFor(members, login);
   // "@here" was for whoever was at the app then — a push, not a later
   // entry in Activity; "@channel" is for everyone.
   const names = new Map();
@@ -1132,7 +1154,7 @@ export async function activityFeed(db, orgId, login, members, { days = 30, limit
     const hasRoomMention = String(row.channel || '').startsWith('b:') && mentionTokens(row.body).some(isRoomMention);
     const isCurrentPerson = hasRoomMention && (members || []).some(member => member.login === login && !String(member.login).startsWith('agent:'));
     const roomLogins = isCurrentPerson && mayRead(row.channel, access) ? new Set([login]) : undefined;
-    names.set(row.id, resolveMentions(row.body, members, { online: NOBODY, roomLogins }).some((m) => m.login === login));
+    names.set(row.id, mentionsViewer(row.body, roomLogins));
   }
   // Named in a thread — in its first message or in a reply — is being in
   // it, as Threads has it: the replies after that are yours here too. Left
@@ -1285,7 +1307,8 @@ export async function threadsFor(db, orgId, login, members, { days = 30, limit =
   const { results: leftRows = [] } = await db.prepare("SELECT message_id FROM channel_thread_leaves WHERE org_id=?1 AND login=?2")
     .bind(orgId, login).all();
   const leftThreads = new Set(leftRows.map((row) => row.message_id));
-  const named = (row) => Boolean(row.body) && resolveMentions(row.body, members, { online: NOBODY }).some((m) => m.login === login);
+  const mentionsViewer = mentionMatcherFor(members, login);
+  const named = (row) => mentionsViewer(row.body);
   // Replies by thread, newest first, in the order their newest reply came.
   const byParent = new Map();
   for (const r of recent.results || []) {
