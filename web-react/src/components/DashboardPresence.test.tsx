@@ -92,7 +92,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-test('batches socket tasks into a fixed window and applies each person’s latest status', async () => {
+test('shows the first status immediately and batches later socket tasks', async () => {
   vi.useFakeTimers()
   const ui = await mount()
   const initialRenders = ui.renders()
@@ -103,12 +103,12 @@ test('batches socket tasks into a fixed window and applies each person’s lates
 
   for (let i = 0; i < 9; i++) act(() => vi.advanceTimersByTime(3))
   act(() => vi.advanceTimersByTime(2))
-  expect(ui.presence()).toEqual({})
-  expect(ui.renders()).toBe(initialRenders)
+  expect(ui.presence()).toEqual({ 'person-0': 'online' })
+  expect(ui.renders()).toBe(initialRenders + 1)
   act(() => vi.advanceTimersByTime(5))
   expect(Object.keys(ui.presence())).toHaveLength(10)
   expect(ui.presence()['person-0']).toBe('offline')
-  expect(ui.renders()).toBe(initialRenders + 1)
+  expect(ui.renders()).toBe(initialRenders + 2)
 
   const firstBatch = ui.presence()
   act(() => ui.socket.receive('person-1'))
@@ -116,11 +116,36 @@ test('batches socket tasks into a fixed window and applies each person’s lates
   expect(ui.presence()).toBe(firstBatch)
 })
 
+test('keeps batching across windows and shows a new idle burst immediately', async () => {
+  vi.useFakeTimers()
+  const ui = await mount()
+  act(() => ui.socket.receive('first'))
+  expect(ui.presence()).toEqual({ first: 'online' })
+  const renders = ui.renders()
+
+  act(() => vi.advanceTimersByTime(20))
+  act(() => ui.socket.receive('second'))
+  expect(ui.renders()).toBe(renders)
+  act(() => vi.advanceTimersByTime(13))
+  expect(ui.presence()).toEqual({ first: 'online', second: 'online' })
+
+  act(() => ui.socket.receive('third'))
+  act(() => vi.advanceTimersByTime(20))
+  act(() => ui.socket.receive('fourth'))
+  expect(ui.renders()).toBe(renders + 1)
+  act(() => vi.advanceTimersByTime(11))
+  expect(ui.presence()).toEqual({ first: 'online', second: 'online', third: 'online', fourth: 'online' })
+  expect(ui.renders()).toBe(renders + 2)
+
+  act(() => vi.advanceTimersByTime(32))
+  act(() => ui.socket.receive('after-idle'))
+  expect(ui.presence()['after-idle']).toBe('online')
+})
+
 test('drop clears displayed and queued presence before the next join', async () => {
   vi.useFakeTimers()
   const ui = await mount()
   act(() => ui.socket.receive('before-drop'))
-  act(() => vi.advanceTimersByTime(32))
   expect(ui.presence()).toEqual({ 'before-drop': 'online' })
 
   act(() => ui.socket.receive('pending-at-drop'))
@@ -135,22 +160,20 @@ test('drop clears displayed and queued presence before the next join', async () 
   expect(next).not.toBe(ui.socket)
   act(() => next.open())
   act(() => next.receive('after-reconnect'))
-  act(() => vi.advanceTimersByTime(32))
   expect(ui.presence()).toEqual({ 'after-reconnect': 'online' })
 })
 
 test('workspace, account, and token changes discard pending presence', async () => {
   vi.useFakeTimers()
   const ui = await mount()
-  act(() => ui.socket.receive('old-workspace'))
+  act(() => { ui.socket.receive('initial'); ui.socket.receive('old-workspace') })
   const workspace = await ui.render('two')
-  act(() => workspace.receive('old-account'))
+  act(() => { workspace.receive('initial'); workspace.receive('old-account') })
   const account = await ui.render('two', 'other-reader')
-  act(() => account.receive('old-session'))
+  act(() => { account.receive('initial'); account.receive('old-session') })
   const session = await ui.render('two', 'other-reader', 'new-session')
   act(() => ui.socket.receive('old-socket'))
   act(() => session.receive('new-session'))
-  act(() => vi.advanceTimersByTime(32))
   expect(ui.presence()).toEqual({ 'new-session': 'online' })
   act(() => session.receive('pending-at-unmount'))
   act(() => tree?.unmount())

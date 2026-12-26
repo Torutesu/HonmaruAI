@@ -411,11 +411,13 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     const flushPresence = () => {
       const batch = takePresenceBatch()
       if (ignore || !batch) return
+      // Keep collecting after every flush. An empty window ends the burst.
+      presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS)
       setPresence((prev) => Object.keys(batch).some((who) => prev[who] !== batch[who]) ? { ...prev, ...batch } : prev)
     }
     const flushVisiblePresence = () => {
       // Background timers can be throttled. Show the latest dots on return.
-      if (document.visibilityState === 'visible') flushPresence()
+      if (document.visibilityState === 'visible' && pendingPresence) flushPresence()
     }
     document.addEventListener('visibilitychange', flushVisiblePresence)
     let previousCards: AppState['cardsById'] | null = null
@@ -474,9 +476,11 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       addDebugLog(`Presence: ${who} → ${status}`)
       const batch = pendingPresence ??= Object.create(null)
       batch[who] = status === 'online' ? 'online' : 'offline'
-      // A join sends one frame per peer. Start the clock on the first frame
-      // so a busy workspace cannot keep pushing the next paint back.
-      presenceTimer ??= setTimeout(flushPresence, PRESENCE_BATCH_MS)
+      // A join sends one frame per peer. Show the first status as soon as
+      // it arrives in a visible tab, then collect frames in fixed windows.
+      if (presenceTimer !== null) return
+      if (document.visibilityState === 'visible') flushPresence()
+      else presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS)
     }
     // A comment or a reaction: the thread under the open card listens for
     // its own card; the counts ride in on the card update that follows.
