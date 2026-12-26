@@ -2,6 +2,7 @@ import {env} from 'cloudflare:test';
 import {beforeEach,test,expect} from 'vitest';
 import worker from '../src/index.js';
 import {conversationFile,workspaceFileConversation} from '../src/harness/fileConversation.js';
+import {handleFileReads} from '../src/harness/fileReadRoutes.js';
 import sql from '../workspace-files.sql?raw';
 import {createSession,upsertUser,upsertMembership} from '../src/db.js';
 const orgId='personal:file-http';let token,guest;
@@ -78,6 +79,53 @@ test('folder listing is hierarchical paginated and excludes inaccessible content
  expect((await call('/hx/files?scope=workspace&directOnly=invalid')).status).toBe(400);
  expect((await call('/hx/files/folders?scope=all')).status).toBe(400);
  expect((await call('/hx/files/folders?scope=workspace&directory=..')).status).toBe(400);
+});
+
+test.each([
+ '/hx/files?scope=workspace&directory=reports&directOnly=true',
+ '/hx/files?scope=all&directory=reports%2F',
+ '/hx/files/folders?scope=workspace&directory=reports',
+])('subfolder read seeks to both path bounds for %s',async path=>{
+ const plans=[];
+ const DB={
+  prepare:sql=>({
+   bind:(...args)=>({
+    async all(){
+     const {results}=await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(...args).all();
+     plans.push(...results.map(row=>row.detail));
+     return env.DB.prepare(sql).bind(...args).all();
+    },
+   }),
+  }),
+ };
+ const request=new Request(`https://example.test${path}`);
+ const response=await handleFileReads(request,{DB},new URL(request.url),{orgId,userId:'file-human'});
+ expect(response.status).toBe(200);
+ expect(plans).toContainEqual(expect.stringMatching(/SEARCH f USING .*\bpath>\? AND path<\?/));
+});
+
+test('subfolder bounds preserve literal paths, normalization, and pagination',async()=>{
+ const folder="Café 🗂_%['";
+ const decomposed=folder.normalize('NFD');
+ const paths=[`${folder}/a.txt`,`${folder}/b.txt`,`${folder}/β/one.txt`,`${folder}/🗂/two.txt`,`${folder}0/outside.txt`,`${folder.toLowerCase()}/other.txt`];
+ for(const path of paths){
+  const response=await call('/hx/files','POST',{scope:'workspace',path});
+  expect(response.status).toBe(201);
+  const {id}=await response.json();
+  expect((await call(`/hx/files/${id}/content?expectedVersion=0&size=1`,'PUT','x',token,true)).status).toBe(200);
+ }
+ const files=`/hx/files?scope=workspace&directory=${encodeURIComponent(decomposed)}&directOnly=true&limit=1`;
+ const first=await (await call(files)).json();
+ expect(first.files.map(file=>file.path)).toEqual([paths[0]]);
+ const second=await (await call(`${files}&cursor=${encodeURIComponent(JSON.stringify(first.next))}`)).json();
+ expect(second.files.map(file=>file.path)).toEqual([paths[1]]);
+ expect(second.next).toBeNull();
+ const folders=`/hx/files/folders?scope=workspace&directory=${encodeURIComponent(`${decomposed}/`)}&limit=1`;
+ expect(await (await call(folders)).json()).toEqual({folders:[{name:'β',path:`${folder}/β/`}],next:'β'});
+ expect(await (await call(`${folders}&cursor=${encodeURIComponent('β')}`)).json()).toEqual({folders:[{name:'🗂',path:`${folder}/🗂/`}],next:null});
+ const prefix=`/hx/files?scope=workspace&directory=${encodeURIComponent(folder)}`;
+ expect((await (await call(prefix)).json()).files.map(file=>file.path)).toEqual(paths.slice(0,5));
+ expect((await (await call(`${prefix}%2F&query=ONE.TXT`)).json()).files.map(file=>file.path)).toEqual([paths[2]]);
 });
 
 test('file sidebar pins are personal, idempotent, and never bypass current file access',async()=>{
