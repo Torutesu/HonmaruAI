@@ -281,7 +281,7 @@ describe('the offline shell', () => {
   const stylesheet = '/assets/index-old.css'
   const built = indexHtml.replace('/src/main.tsx', entry)
     .replace('</head>', `<link rel="modulepreload" href="${preload}"><link rel="stylesheet" href="${stylesheet}"></head>`)
-  const assets = {
+  const assets: Record<string, Response> = {
     [entry]: new Response('', { headers: { 'content-type': 'text/javascript' } }),
     [preload]: new Response('', { headers: { 'content-type': 'text/javascript' } }),
     [stylesheet]: new Response('', { headers: { 'content-type': 'text/css' } }),
@@ -301,6 +301,40 @@ describe('the offline shell', () => {
     if (html === undefined) throw new Error('offline')
     return page(html, path)
   }
+
+  it('opens offline after the first install without a controlled online navigation', async () => {
+    const fetch = vi.fn(async (req: { url: string }) => {
+      const path = new URL(req.url).pathname
+      return path === '/' ? page(built) : assets[path].clone()
+    })
+    const w = worker({ fetch })
+    await w.fire('install', {})
+    expect(fetch.mock.calls[0]?.[0]).toMatchObject({ url: 'https://app.example/', credentials: 'omit' })
+    expect(fetch.mock.calls[1]?.[0]).toMatchObject({ cache: 'force-cache' })
+    expect(fetch.mock.calls.map(([req]) => new URL(req.url).pathname).sort()).toEqual(['/', ...Object.keys(assets)].sort())
+    fetch.mockRejectedValue(new Error('offline'))
+    expect(await (await w.startNavigation('/deep-link?lang=en').response).text()).toBe(built)
+  })
+
+  it('keeps a complete app already on disk when installing', async () => {
+    const fetch = vi.fn()
+    const w = worker({ cached: warmed(), fetch })
+    await w.fire('install', {})
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await (await w.cachedResponse('/'))?.clone().text()).toBe(built)
+  })
+
+  it.each(['private HTML', 'a broken entry'])('does not publish %s on install', async failure => {
+    const shell = page(built)
+    if (failure === 'private HTML') shell.headers.set('cache-control', 'private, no-store')
+    const w = worker({ fetch: async req => {
+      const path = new URL(req.url).pathname
+      if (path === '/') return shell
+      return path === entry ? page('<html>Missing chunk</html>') : assets[path].clone()
+    } })
+    await w.fire('install', {})
+    expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+  })
 
   it('opens the complete warm shell after a short grace period and keeps refreshing', async () => {
     vi.useFakeTimers()

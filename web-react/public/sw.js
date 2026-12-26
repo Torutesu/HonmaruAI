@@ -23,7 +23,9 @@ const DOCUMENT_GRACE_MS = 180
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(SHELL).then((cache) => cache.addAll(PRECACHE)).catch(() => {}).then(() => self.skipWaiting())
+    caches.open(SHELL)
+      .then(cache => Promise.allSettled([cache.addAll(PRECACHE), seedFreshInstallation(cache)]))
+      .catch(() => {}).then(() => self.skipWaiting())
   )
 })
 
@@ -92,9 +94,9 @@ async function missingShellAssets(cache, assets) {
   return missing.filter(Boolean)
 }
 
-async function fillShellAssets(cache, missing, signal) {
+async function fillShellAssets(cache, missing, signal, requestOptions = { cache: 'reload' }) {
   const fetched = await Promise.allSettled(missing.map(async path => {
-    const asset = await fetch(new Request(new URL(path, self.location.origin), { cache: 'reload', signal }))
+    const asset = await fetch(new Request(new URL(path, self.location.origin), { ...requestOptions, signal }))
     if (!isShellAsset(path, asset)) throw new Error('Shell asset unavailable')
     await cache.put(path, asset)
   }))
@@ -118,11 +120,11 @@ let nextNavigation = 0
 let latestOriginResponse = 0
 let shellWrite = Promise.resolve()
 
-async function refreshShell(cache, document, version, signal) {
+async function refreshShell(cache, document, version, signal, assetOptions) {
   const assets = await shellAssets(document)
   if (!assets || version < latestOriginResponse) return
   const missing = await missingShellAssets(cache, assets)
-  if (missing.length && !await fillShellAssets(cache, missing, signal)) return
+  if (missing.length && !await fillShellAssets(cache, missing, signal, assetOptions)) return
   // Publish only after every startup file is present. A slow request in
   // another tab must not overwrite a document we fetched more recently.
   const write = shellWrite.then(async () => {
@@ -134,6 +136,23 @@ async function refreshShell(cache, document, version, signal) {
   })
   shellWrite = write.catch(() => {})
   await write
+}
+
+async function seedFreshInstallation(cache) {
+  // The first page was loaded without a worker. Use the public root even
+  // when that page was opened with a query or at a different path.
+  if (self.registration.active || await cachedAppDocument(cache)) return
+  const request = new Request(new URL('/', self.location.origin), {
+    credentials: 'omit', cache: 'no-store', redirect: 'error', headers: { accept: 'text/html' },
+  })
+  const { signal, stop } = requestDeadline(request, 2500)
+  try {
+    const document = await fetch(request, { signal })
+    // The first page may already have downloaded the versioned assets.
+    await refreshShell(cache, document, 0, signal, { cache: 'force-cache', credentials: 'omit' })
+  } finally {
+    stop()
+  }
 }
 
 function isInfoAddress(url) {
