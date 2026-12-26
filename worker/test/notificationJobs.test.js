@@ -133,7 +133,7 @@ test('a retry claim only reads the earlier part of a tied queue', async () => {
   expect(rowsRead).toBeLessThan(50);
 });
 
-test('a full tied batch resumes after an older live claim expires', async () => {
+test('an unrelated retry passes a full batch blocked by an older live claim', async () => {
   const now = Date.now();
   const tied = [];
   for (let index = 0; index < 25; index++) {
@@ -147,12 +147,12 @@ test('a full tied batch resumes after an older live claim expires', async () => 
     .bind(leased, MAX_ATTEMPTS, new Date(expires).toISOString()).run();
   const send = vi.fn().mockResolvedValue({sent: 1});
   await drainCardNotifications(env, send, now);
-  expect(send).not.toHaveBeenCalled();
+  expect(send.mock.calls.map(([, input]) => input.deliveryJobId)).toEqual([unrelated]);
   expect(await job(tied[0])).toMatchObject({attempts: 0, lease_until: null});
+  expect(await job(leased)).toMatchObject({state: 'pending', lease_until: new Date(expires).toISOString()});
   await drainCardNotifications(env, send, expires);
-  expect(send.mock.calls.map(([, input]) => input.deliveryJobId)).toEqual(tied);
+  expect(send.mock.calls.map(([, input]) => input.deliveryJobId)).toEqual([unrelated, ...tied]);
   expect(await job(leased)).toMatchObject({state: 'failed', lease_until: null, attempts: MAX_ATTEMPTS});
-  await drainCardNotifications(env, send, expires + 60_000);
   expect(await job(unrelated)).toMatchObject({state: 'sent', attempts: 1});
 });
 

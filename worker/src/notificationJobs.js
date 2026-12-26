@@ -5,6 +5,7 @@ import { getCard, getUserByLogin } from './db.js';
 import { accessFor, mayReadCard } from './access.js';
 
 export const MAX_ATTEMPTS = 5;
+const DRAIN_BATCH_SIZE = 25;
 export const retryDelay = (attempt) => [60, 300, 900, 3600][Math.min(Math.max(attempt - 1, 0), 3)] * 1000;
 export const retryable = (result) => !result.ok && !result.skipped && (!result.status || result.status === 408 || result.status === 429 || result.status >= 500);
 export async function digest(value) {
@@ -61,7 +62,7 @@ export async function runCardNotification(env, id, send, now = Date.now(), queue
   const claim = await env.DB.prepare(`UPDATE notification_jobs SET lease_until = ?2, attempts = attempts + 1, updated_at = ?3
     WHERE id = ?1 AND state = 'pending' AND due_at <= ?3 AND (lease_until IS NULL OR lease_until <= ?3) AND attempts < ?4 ${order}`)
     .bind(id, lease, at, MAX_ATTEMPTS, ...(queued ? [queued.attempts, queued.due_at] : [])).run();
-  if (!claim.meta?.changes) return {sent:0, skipped:'already claimed or complete'};
+  if (!claim.meta?.changes) return queued ? null : {sent:0, skipped:'already claimed or complete'};
   const job = await env.DB.prepare('SELECT * FROM notification_jobs WHERE id = ?1').bind(id).first();
   let result;
   try {
@@ -108,34 +109,53 @@ export async function drainCardNotifications(env, send, now = Date.now()) {
   // Finish expired or exhausted jobs without disturbing a live claim.
   await env.DB.prepare("UPDATE notification_jobs SET state = 'failed', payload = '{}', lease_until = NULL, last_error = 'retry limit or expiry' WHERE state = 'pending' AND (created_at < ?1 OR attempts >= ?2) AND (lease_until IS NULL OR lease_until <= ?3)")
     .bind(new Date(now - 86400000).toISOString(), MAX_ATTEMPTS, at).run();
-  const {results} = await env.DB.prepare("SELECT id, login, attempts, due_at FROM notification_jobs WHERE state = 'pending' AND due_at <= ?1 AND (lease_until IS NULL OR lease_until <= ?1) AND attempts < ?2 ORDER BY due_at, rowid LIMIT 25").bind(at, MAX_ATTEMPTS).all();
-  const pending = [...(results || [])];
-  const activeLogins = new Set();
-  let stopped = false;
-  async function drainSlot() {
-    while (!stopped) {
-      // Devices belong to a login across workspaces. Leave that login's
-      // next card in place while a slot is still handling its earlier card.
-      const next = pending.findIndex(job => !activeLogins.has(job.login));
-      if (next === -1) return;
-      const [job] = pending.splice(next, 1);
-      activeLogins.add(job.login);
-      try {
-        await runCardNotification(env, job.id, send, now, job);
-      } catch (error) {
-        stopped = true;
-        throw error;
-      } finally {
-        activeLogins.delete(job.login);
+  async function selectJobs(limit) {
+    const {results} = await env.DB.prepare(`SELECT id, login, attempts, due_at FROM notification_jobs
+      WHERE state = 'pending' AND due_at <= ?1 AND (lease_until IS NULL OR lease_until <= ?1) AND attempts < ?2
+      ORDER BY due_at, rowid LIMIT ?3`).bind(at, MAX_ATTEMPTS, limit).all();
+    return results || [];
+  }
+  async function drainBatch(jobs) {
+    const pending = [...jobs];
+    const activeLogins = new Set();
+    let stopped = false;
+    let claimed = false;
+    async function drainSlot() {
+      while (!stopped) {
+        // Devices belong to a login across workspaces. Leave that login's
+        // next card in place while a slot is still handling its earlier card.
+        const next = pending.findIndex(job => !activeLogins.has(job.login));
+        if (next === -1) return;
+        const [job] = pending.splice(next, 1);
+        activeLogins.add(job.login);
+        try {
+          const result = await runCardNotification(env, job.id, send, now, job);
+          if (result !== null) claimed = true;
+        } catch (error) {
+          stopped = true;
+          throw error;
+        } finally {
+          activeLogins.delete(job.login);
+        }
       }
     }
+    const outcomes = await Promise.allSettled([drainSlot(), drainSlot()]);
+    const failure = outcomes.find(outcome => outcome.status === 'rejected');
+    if (failure) throw failure.reason;
+    return claimed;
   }
-  const outcomes = await Promise.allSettled([drainSlot(), drainSlot()]);
-  const failure = outcomes.find(outcome => outcome.status === 'rejected');
-  if (failure) throw failure.reason;
+  const jobs = await selectJobs(DRAIN_BATCH_SIZE);
+  const claimed = await drainBatch(jobs);
+  // An older live claim can block every card in a full batch. Give the same
+  // budget to other recipients within one extra page of due work.
+  if (!claimed && jobs.length === DRAIN_BATCH_SIZE) {
+    const blockedLogins = new Set(jobs.map(job => job.login));
+    const lookahead = await selectJobs(2 * DRAIN_BATCH_SIZE);
+    await drainBatch(lookahead.filter(job => !blockedLogins.has(job.login)).slice(0, DRAIN_BATCH_SIZE));
+  }
   // Finished jobs and their deliveries past a week are trimmed by the daily
   // pruneGrowth (retention.js). Here, every minute, the same two deletes
   // read both tables end to end 1,440 times a day, against D1's daily row
   // reads.
-  return {processed:results?.length || 0};
+  return {processed:jobs.length};
 }
