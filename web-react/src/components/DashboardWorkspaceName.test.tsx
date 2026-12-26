@@ -51,7 +51,7 @@ async function mount() {
   return {
     render,
     profile: () => requests.filter(({ url }) => url.pathname === '/me'),
-    roster: () => requests.filter(({ url }) => url.pathname === '/members'),
+    header: () => requests.filter(({ url }) => url.pathname === '/members'),
     label: () => tree!.root.findByProps({ className: 'ws ws-header' }).findByProps({ className: 'ws-name' }).children.join(''),
     classicName: () => tree!.root.findAll(node => node.type === 'div' && 'data-classic-name' in node.props)[0].props['data-classic-name'],
     refresh: () => act(async () => { window.dispatchEvent(new Event('honmaru:workspace')) }),
@@ -66,9 +66,10 @@ afterEach(() => {
 
 const workspace = (name: string | null, id = 'team:one') => ({ id, name, role: 'member', mine: true })
 
-test('uses the active profile name without asking for a roster, including after rename', async () => {
+test('uses the active profile name and refreshes it without another header request', async () => {
   const ui = await mount()
-  expect(ui.roster()).toHaveLength(0)
+  expect(ui.header()).toHaveLength(1)
+  expect(ui.header()[0].url.searchParams.get('view')).toBe('header')
   await act(async () => ui.profile()[0].respond({ orgs: [workspace('Other', 'team:two'), workspace('One')] }))
   expect(ui.label()).toBe('One')
   expect(ui.classicName()).toBe('One')
@@ -78,8 +79,19 @@ test('uses the active profile name without asking for a roster, including after 
   await act(async () => ui.profile()[2].respond({ orgs: [workspace('Renamed')] }))
   await act(async () => ui.profile()[1].respond({ orgs: [workspace('Outdated')] }))
   expect(ui.label()).toBe('Renamed')
+  await act(async () => ui.header()[0].respond({ name: 'Old header' }))
   expect(ui.classicName()).toBe('Renamed')
-  expect(ui.roster()).toHaveLength(0)
+  expect(ui.header()).toHaveLength(1)
+})
+
+test('shows the header name while the profile is pending and after it drops', async () => {
+  const ui = await mount()
+  await act(async () => ui.header()[0].respond({ name: 'Header name' }))
+  expect(ui.label()).toBe('Header name')
+  expect(ui.classicName()).toBe('Header name')
+  await act(async () => ui.profile()[0].drop(new Error('connection dropped')))
+  expect(ui.classicName()).toBe('Header name')
+  expect(ui.header()).toHaveLength(1)
 })
 
 test('preserves unnamed personal and repository labels from the profile', async () => {
@@ -90,22 +102,22 @@ test('preserves unnamed personal and repository labels from the profile', async 
   await ui.render('owner/repo')
   await act(async () => ui.profile()[1].respond({ orgs: [workspace(null, 'owner/repo')] }))
   expect(ui.label()).toBe('owner/repo')
-  expect(ui.roster()).toHaveLength(0)
+  expect(ui.header()).toHaveLength(2)
 })
 
-test('falls back after a dropped profile and ignores a late roster on workspace switch', async () => {
+test('ignores a late header on workspace switch', async () => {
   const ui = await mount()
   await act(async () => ui.profile()[0].drop(new Error('connection dropped')))
-  expect(ui.roster()).toHaveLength(1)
-  expect(ui.roster()[0].url.searchParams.get('orgId')).toBe('team:one')
+  expect(ui.header()).toHaveLength(1)
+  expect(ui.header()[0].url.searchParams.get('orgId')).toBe('team:one')
 
   await ui.render('team:two')
-  expect(ui.roster()[0].signal?.aborted).toBe(true)
-  await act(async () => ui.roster()[0].respond({ name: 'Previous' }))
+  expect(ui.header()[0].signal?.aborted).toBe(true)
+  await act(async () => ui.header()[0].respond({ name: 'Previous' }))
   expect(ui.classicName()).toBe('')
   await act(async () => ui.profile()[1].respond({ orgs: [workspace('Two', 'team:two')] }))
   expect(ui.classicName()).toBe('Two')
-  expect(ui.roster()).toHaveLength(1)
+  expect(ui.header()).toHaveLength(2)
 })
 
 test.each([
@@ -115,15 +127,15 @@ test.each([
 ])('uses the fallback label when the profile has no active name (%j)', async (profile) => {
   const ui = await mount()
   await act(async () => ui.profile()[0].respond(profile))
-  expect(ui.roster()).toHaveLength(1)
-  await act(async () => ui.roster()[0].respond({ name: 'Fallback' }))
+  expect(ui.header()).toHaveLength(1)
+  await act(async () => ui.header()[0].respond({ name: 'Fallback' }))
   expect(ui.label()).toBe('Fallback')
   expect(ui.classicName()).toBe('Fallback')
   await ui.refresh()
   await act(async () => ui.profile()[1].respond({ orgs: [workspace('Current')] }))
   expect(ui.label()).toBe('Current')
   expect(ui.classicName()).toBe('Current')
-  expect(ui.roster()).toHaveLength(1)
+  expect(ui.header()).toHaveLength(1)
 })
 
 test('ignores the previous session profile and stays generic when both reads fail', async () => {
@@ -131,9 +143,11 @@ test('ignores the previous session profile and stays generic when both reads fai
   await ui.render('team:one', 'session-two')
   await act(async () => ui.profile()[0].respond({ orgs: [workspace('Old session')] }))
   expect(ui.classicName()).toBe('')
-  expect(ui.roster()).toHaveLength(0)
+  expect(ui.header()[0].signal?.aborted).toBe(true)
+  await act(async () => ui.header()[0].respond({ name: 'Old header' }))
+  expect(ui.classicName()).toBe('')
   await act(async () => ui.profile()[1].respond({}, 503))
-  await act(async () => ui.roster()[0].respond({}, 403))
+  await act(async () => ui.header()[1].respond({}, 403))
   expect(ui.classicName()).toBe('')
   expect(ui.label()).toBe('A team you joined')
 })

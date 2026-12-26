@@ -75,6 +75,25 @@ test("a workspace from before owners gets one — its longest-standing admin —
   expect((await actions()).filter((a) => a === "owner.assigned")).toHaveLength(1);
 });
 
+test("the header keeps the roster authorization and legacy owner assignment, without the roster", async () => {
+  const path = `/members?orgId=${ORG}&view=header`;
+  expect((await call(path)).status).toBe(401);
+  const { createSession } = await import("../src/db.js");
+  const outsider = await createSession(env.DB, "outsider", "x");
+  expect((await call(path, outsider)).status).toBe(403);
+  expect((await call("/me", aya)).status).toBe(200);
+  expect(await roleOf("7301")).toBe("admin");
+  expect(await actions()).not.toContain("owner.assigned");
+
+  const res = await call(path, aya);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ name: "Owners Inc" });
+  expect(await roleOf("7301")).toBe("owner");
+  expect(await roleOf("7302")).toBe("admin");
+  expect((await call(path, aya)).status).toBe(200);
+  expect((await actions()).filter((a) => a === "owner.assigned")).toHaveLength(1);
+});
+
 test("admins are the owners' to make and unmake; an admin runs everyone below", async () => {
   await ensureOwner(env.DB, ORG);
   const aRef = await memberRef(ORG, "7303");

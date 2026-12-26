@@ -654,10 +654,11 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   const workspaces = currentProfile?.workspaces ?? emptyWorkspaces
   const currentWorkspace = workspaces.find((workspace) => workspace?.id === orgId)
   const profileName = currentWorkspace?.name
-  // A null name is the server's answer for an unnamed workspace.
-  const needsRosterName = currentProfile !== null && profileName !== null && typeof profileName !== 'string'
-  const [rosterName, setRosterName] = useState<{ scope: symbol; name: string } | null>(null)
-  const fallbackName = needsRosterName && rosterName?.scope === workspaceScope ? rosterName.name : ''
+  const [headerName, setHeaderName] = useState<{ scope: symbol; name: string } | null>(null)
+  // An explicit null from the profile clears any earlier name.
+  const fallbackName = profileName !== null && typeof profileName !== 'string' && headerName?.scope === workspaceScope
+    ? headerName.name
+    : ''
   const orgName = typeof profileName === 'string' ? profileName : fallbackName
   // Your own name and photo, for the rail.
   const [myFace, setMyFace] = useState<{ name: string; url: string | null }>({ name: '', url: null })
@@ -756,23 +757,22 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     }
   }, [relayHttpUrl, orgId, sessionToken, t])
   useEffect(() => {
-    // The profile already carries the name. Read the roster only when that
-    // request finishes without a name field for the active workspace.
-    if (!needsRosterName) return
+    // The header can show a name while the workspace profile is loading.
+    // This view keeps the roster's owner setup without loading its rows.
     const controller = new AbortController()
-    fetch(`${relayHttpUrl}/members?orgId=${encodeURIComponent(orgId)}`, {
+    fetch(`${relayHttpUrl}/members?orgId=${encodeURIComponent(orgId)}&view=header`, {
       headers: { 'x-session-token': sessionToken },
       signal: controller.signal,
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!controller.signal.aborted && typeof data?.name === 'string') {
-          setRosterName({ scope: workspaceScope, name: data.name })
+          setHeaderName({ scope: workspaceScope, name: data.name })
         }
       })
       .catch(() => { /* the header falls back to a generic name */ })
     return () => controller.abort()
-  }, [needsRosterName, relayHttpUrl, orgId, sessionToken, workspaceScope])
+  }, [relayHttpUrl, orgId, sessionToken, workspaceScope])
   useEffect(() => {
     const known = new Set(businesses.map((b) => b.slug))
     if (Object.values(state.cardsById || {}).some((c) => c.business && !known.has(c.business))) loadBusinesses()
