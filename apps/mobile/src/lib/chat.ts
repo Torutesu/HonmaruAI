@@ -39,10 +39,17 @@ export async function forward(m: ChatMessage, org: string, target: string, note:
 }
 
 export function destinations(rooms: { slug: string; name: string }[], directory: Directory) {
+  const memberNames = new Map<string, string>()
+  if (directory.groups.length) {
+    for (const { ref, name } of directory.members) {
+      // Keep the first directory match, even when its name is blank.
+      if (!memberNames.has(ref)) memberNames.set(ref, name)
+    }
+  }
   return [
     ...rooms.map(r => ({ channel: 'b:' + r.slug, name: '# ' + r.name })),
     ...directory.members.filter(m => !m.mine).map(m => ({ channel: 'dm:' + m.ref, name: m.name })),
-    ...directory.groups.map(g => ({ channel: g.view, name: g.refs.map(ref => directory.members.find(m => m.ref === ref)?.name).filter(Boolean).join(', ') || 'Group' })),
+    ...directory.groups.map(g => ({ channel: g.view, name: g.refs.map(ref => memberNames.get(ref)).filter(Boolean).join(', ') || 'Group' })),
   ]
 }
 
