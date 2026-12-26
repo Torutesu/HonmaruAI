@@ -210,6 +210,12 @@ test("a guest hears typing only in the channels they were let into", async () =>
   r.sent.length = 0;
   await handleTyping(r, as("toru", "3001", GUESTS), "typing", { channel: "b:launch" });
   expect(r.sent.map((s) => s.to).sort()).toEqual(["kenji", "mika"]);
+
+  r.sent.length = 0;
+  await handleTyping(r, as("kenji", "3003", GUESTS), "typing", { channel: "b:general" });
+  expect(r.sent).toEqual([]);
+  await handleTyping(r, as("kenji", "3003", GUESTS), "typing", { channel: "b:launch" });
+  expect(r.sent.map((s) => s.to).sort()).toEqual(["mika", "toru"]);
 });
 
 test("a public channel's typing goes to everyone who joined but the typist, never to a socket that did not", async () => {
@@ -217,6 +223,69 @@ test("a public channel's typing goes to everyone who joined but the typist, neve
   await handleTyping(r, as("toru", "3001"), "typing", { channel: "b:general", parentId: "m-1" });
   expect(r.sent.map((s) => s.to)).toEqual(["mika", "kenji"]);
   expect(r.sent[0].value).toMatchObject({ channel: "b:general", parentId: "m-1", who: { name: "Toru" } });
+});
+
+test("a public channel without guests reads only the typist's profile and falls back to their login", async () => {
+  await env.DB.prepare("UPDATE users SET name = NULL WHERE github_id = '3001'").run();
+  const r = recorder();
+  const prepare = vi.fn((sql) => env.DB.prepare(sql));
+  r.db = { prepare };
+
+  await handleTyping(r, as("toru", "3001"), "typing", { channel: "b:general" });
+
+  expect(r.sent.map((s) => s.to)).toEqual(["mika", "kenji"]);
+  expect(r.sent[0].value.who).toEqual({ ref: await memberRef(ORG, "3001"), name: "toru" });
+  const profileReads = prepare.mock.calls.filter(([sql]) => /\bJOIN users\b/.test(sql));
+  expect(profileReads).toHaveLength(1);
+  expect(profileReads[0][0]).toMatch(/\buser_github_id\s*=\s*\?2/);
+});
+
+test("an old socket cannot type under a login now held by another member", async () => {
+  await env.DB.prepare("UPDATE users SET login = 'toru-new' WHERE github_id = '3001'").run();
+  await env.DB.prepare("UPDATE users SET login = 'toru' WHERE github_id = '3003'").run();
+  const r = recorder();
+  for (const channel of ["b:general", "b:payroll"]) {
+    await handleTyping(r, as("toru", "3001"), "typing", { channel });
+  }
+  await handleTyping(r, as("Toru-new", "3001"), "typing", { channel: "b:general" });
+  expect(r.sent).toEqual([]);
+
+  await handleTyping(r, as("toru-new", "3001"), "typing", { channel: "b:general" });
+  expect(r.sent[0].value.who).toEqual({ ref: await memberRef(ORG, "3001"), name: "Toru" });
+});
+
+test("membership in another workspace cannot keep a removed typist in a room", async () => {
+  const { upsertMembership } = await import("../src/db.js");
+  await upsertMembership(env.DB, "typing-other-team", "3001", "member");
+  await env.DB.prepare("DELETE FROM memberships WHERE org_id = ?1 AND user_github_id = '3001'").bind(ORG).run();
+  const r = recorder();
+
+  for (const channel of ["b:general", "b:payroll"]) {
+    await handleTyping(r, as("toru", "3001"), "typing", { channel });
+  }
+
+  expect(r.sent).toEqual([]);
+});
+
+test("a failed typist lookup drops the signal and the next signal can be sent", async () => {
+  const r = recorder();
+  r.db = {
+    prepare(sql) {
+      if (/\bJOIN users\b/.test(sql)) throw new Error("D1_ERROR: overloaded");
+      return env.DB.prepare(sql);
+    },
+  };
+  const quiet = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await handleTyping(r, as("toru", "3001"), "typing", { channel: "b:general" });
+  } finally {
+    quiet.mockRestore();
+  }
+  expect(r.sent).toEqual([]);
+
+  r.db = env.DB;
+  await handleTyping(r, as("toru", "3001"), "typing", { channel: "b:general" });
+  expect(r.sent.map((s) => s.to)).toEqual(["mika", "kenji"]);
 });
 
 test("a thread named wrongly is dropped, not turned into the conversation", async () => {
