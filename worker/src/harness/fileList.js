@@ -21,11 +21,15 @@ export async function listWorkspaceFiles(db,{orgId,userId,scope,query='',directo
  if(order==='recent'&&cursor&&(!text(cursor.updatedAt)||!/^\d{4}-\d{2}-\d{2}T/.test(cursor.updatedAt)||!Number.isFinite(Date.parse(cursor.updatedAt))))throw new FileVersionInputError('Invalid recent file cursor.');
  const now=Date.now();since=date(since,now);until=date(until,now);
  if(since&&until&&since>until)throw new FileVersionInputError('Invalid file date range.');
+ const subfolder=directory.endsWith('/');
+ const scopeFilter=subfolder&&scope!==null?'f.scope=?3':'(?3 IS NULL OR f.scope=?3)';
+ // In the path index's binary order, '0' immediately follows '/'.
+ const pathFilter=subfolder?"f.path>=?5 AND f.path<(substr(?5,1,length(?5)-1)||'0')":'substr(f.path,1,length(?5))=?5';
  const {results}=await db.prepare(`SELECT f.id,f.scope,f.path,COALESCE(o.source,'unknown') AS origin,CASE WHEN EXISTS(SELECT 1 FROM users author WHERE author.github_id=f.created_by) THEN f.created_by ELSE 'deleted-user' END AS created_by,f.created_at,f.updated_at,f.current_version,v.kind,v.content_type,v.size
   FROM hx_workspace_files f JOIN hx_workspace_file_versions v ON v.org_id=f.org_id AND v.file_id=f.id AND v.version=f.current_version
   LEFT JOIN hx_workspace_file_origins o ON o.org_id=f.org_id AND o.file_id=f.id
   WHERE f.org_id=?1 AND (?15 IS NULL OR f.id=?15) AND (?14 IS NULL OR COALESCE(o.source,'unknown')=?14) AND ${fileScopeAuthority('f.org_id','f.scope','?2')}
-   AND (?3 IS NULL OR f.scope=?3) AND instr(lower(f.path),lower(?4))>0 AND substr(f.path,1,length(?5))=?5
+   AND ${scopeFilter} AND instr(lower(f.path),lower(?4))>0 AND ${pathFilter}
    AND (?13=0 OR instr(substr(f.path,length(?5)+1),'/')=0)
    AND (?6 IS NULL OR f.created_by=?6) AND (?7 IS NULL OR f.created_at>=?7) AND (?8 IS NULL OR f.created_at<=?8)
    AND (?9=1 OR v.kind='content') AND NOT EXISTS(SELECT 1 FROM hx_workspace_file_purges p WHERE p.org_id=v.org_id AND p.file_id=v.file_id AND p.version=v.version)
