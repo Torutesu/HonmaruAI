@@ -1,7 +1,7 @@
 import {env} from 'cloudflare:test';
 import {beforeEach, expect, test, vi} from 'vitest';
 import {enqueueCardNotification, runCardNotification, drainCardNotifications, deliverOnce, MAX_ATTEMPTS} from '../src/notificationJobs.js';
-import {upsertUser} from '../src/db.js';
+import {upsertMembership, upsertUser} from '../src/db.js';
 const input = {card:{id:'retry-card',createdAt:'2026-10-01T00:00:00Z',senderUserID:'sender',recipientUserID:'reader',status:'pending',title:'Test'}, kind:'created'};
 beforeEach(async()=>{ await upsertUser(env.DB,{githubId:'reader-id',login:'reader',name:'Reader',avatarUrl:null}); });
 const job = async(id)=>(await env.DB.prepare('SELECT * FROM notification_jobs WHERE id = ?1').bind(id).first());
@@ -16,12 +16,12 @@ test('503 survives an invocation and retry skips already accepted destinations',
  };
  await runCardNotification(env,id,send);
  expect((await job(id)).state).toBe('pending');
- await runCardNotification(env,id,send,Date.now()+61_000);
+ await drainCardNotifications(env,send,Date.now()+61_000);
  expect((await job(id)).state).toBe('sent');
  expect(a).toHaveBeenCalledTimes(1);expect(b).toHaveBeenCalledTimes(2);
  expect((await job(id)).payload).toBe('{}');
 });
-test('duplicate events and overlapping drains have one lease',async()=>{
+test('duplicate events and overlapping immediate sends have one lease',async()=>{
  const id=await enqueueCardNotification(env,input);
  expect(await enqueueCardNotification(env,input)).toBe(id);
  const send=vi.fn().mockResolvedValue({sent:1});
@@ -68,7 +68,7 @@ test('exhausted jobs without a claim are finished and cannot crowd out newer one
   VALUES (?1, NULL, 'reader', 'stuck', 'created', '{}', 'pending', ?2, ?3, ?3, ?3)`).bind(`stuck-${n}`,MAX_ATTEMPTS,old).run();
  // Out of attempts, but its claim is live: that invocation finishes it.
  await env.DB.prepare(`INSERT INTO notification_jobs (id, org_id, login, card_id, kind, payload, state, attempts, due_at, lease_until, created_at, updated_at)
-  VALUES ('leased', NULL, 'reader', 'leased', 'created', '{}', 'pending', ?1, ?2, ?3, ?2, ?2)`).bind(MAX_ATTEMPTS,old,new Date(Date.now()+60000).toISOString()).run();
+  VALUES ('leased', NULL, 'other', 'leased', 'created', '{}', 'pending', ?1, ?2, ?3, ?2, ?2)`).bind(MAX_ATTEMPTS,old,new Date(Date.now()+60000).toISOString()).run();
  const id=await enqueueCardNotification(env,input);
  const send=vi.fn().mockResolvedValue({sent:1});
  await drainCardNotifications(env,send);
@@ -98,4 +98,102 @@ test('the first delivery is held to the same access as a retry',async()=>{
  expect(send).toHaveBeenCalledOnce();expect((await job(kept)).state).toBe('sent');
  // The first try sends what it was given, not the stored copy.
  expect(send.mock.calls[0][1].card.title).toBe('Again');
+});
+
+async function queueDigest(id, login, due, orgId) {
+  if (login !== 'reader') await upsertUser(env.DB, {githubId: `${login}-id`, login, name: login, avatarUrl: null});
+  if (orgId) await upsertMembership(env.DB, orgId, `${login}-id`, 'member');
+  const jobId = await enqueueCardNotification(env, {kind: 'digest', toLogin: login, orgId, card: {id}});
+  await env.DB.prepare('UPDATE notification_jobs SET due_at = ?2 WHERE id = ?1').bind(jobId, new Date(due).toISOString()).run();
+  return jobId;
+}
+
+test('two retry slots keep unrelated cards moving and order one login across workspaces and drains', async () => {
+  const now = Date.now();
+  const first = await queueDigest('first', 'reader', now, 'workspace-a');
+  const later = await queueDigest('later', 'reader', now, 'workspace-b');
+  await queueDigest('second-slot', 'other', now);
+  await queueDigest('next-slot', 'another', now);
+  await env.DB.prepare('UPDATE notification_jobs SET created_at = ?2 WHERE id = ?1')
+    .bind(first, new Date(now - 86_400_000 + 30_000).toISOString()).run();
+  const releaseFirst = Promise.withResolvers();
+  const releaseSecond = Promise.withResolvers();
+  const started = [];
+  const send = async (_env, {card}) => {
+    started.push(card.id);
+    if (card.id === 'first') await releaseFirst.promise;
+    if (card.id === 'second-slot') await releaseSecond.promise;
+    return {sent: 1};
+  };
+  const draining = drainCardNotifications(env, send, now);
+  try {
+    await expect.poll(() => [...started].sort()).toEqual(['first', 'second-slot']);
+    expect(await job(first)).toMatchObject({attempts: 1, lease_until: expect.any(String)});
+    releaseSecond.resolve();
+    await expect.poll(() => started.includes('next-slot')).toBe(true);
+    // Even a later tick that does not select the leased row must respect it.
+    await drainCardNotifications(env, send, now + 60_000);
+    expect(started).toEqual(expect.arrayContaining(['first', 'second-slot', 'next-slot']));
+    expect(started).toHaveLength(3);
+    expect(await job(first)).toMatchObject({state: 'pending', attempts: 1, lease_until: expect.any(String)});
+    expect(await job(later)).toMatchObject({attempts: 0, lease_until: null});
+  } finally {
+    releaseFirst.resolve();
+    releaseSecond.resolve();
+    await draining;
+  }
+  expect(await draining).toEqual({processed: 4});
+  expect(started).toHaveLength(4);
+  expect(started.at(-1)).toBe('later');
+  expect(await job(first)).toMatchObject({state: 'sent', attempts: 1});
+  expect(await job(later)).toMatchObject({state: 'sent', attempts: 1});
+});
+
+test('a failed retry write leaves its lease and the drain waits for the other started job', async () => {
+  const now = Date.now();
+  const first = await queueDigest('first', 'reader', now);
+  const second = await queueDigest('second', 'other', now);
+  const third = await queueDigest('third', 'another', now);
+  const releaseFirst = Promise.withResolvers();
+  const releaseSecond = Promise.withResolvers();
+  const started = [];
+  const provider = vi.fn().mockResolvedValue({ok: true, status: 200});
+  const send = async (_env, {card, deliveryJobId}) => {
+    started.push(card.id);
+    if (card.id === 'first') await releaseFirst.promise;
+    if (card.id === 'second') await releaseSecond.promise;
+    const result = await deliverOnce(env.DB, deliveryJobId, 'apns', card.id, provider);
+    return {sent: Number(result.ok)};
+  };
+  const failure = new Error('fixture final write failed');
+  let failed = false;
+  let settled = false;
+  const DB = {
+    prepare(sql) {
+      if (!failed && sql.startsWith('UPDATE notification_jobs SET state = ?2,')) {
+        failed = true;
+        throw failure;
+      }
+      return env.DB.prepare(sql);
+    },
+  };
+  const draining = drainCardNotifications({...env, DB}, send, now).catch(error => error).finally(() => { settled = true; });
+  try {
+    await expect.poll(() => [...started].sort()).toEqual(['first', 'second']);
+    releaseFirst.resolve();
+    await expect.poll(() => failed).toBe(true);
+    expect(settled).toBe(false);
+  } finally {
+    releaseFirst.resolve();
+    releaseSecond.resolve();
+    await draining;
+  }
+  expect(await draining).toBe(failure);
+  expect(await job(first)).toMatchObject({state: 'pending', attempts: 1, lease_until: expect.any(String)});
+  expect(await job(second)).toMatchObject({state: 'sent', attempts: 1, lease_until: null});
+  expect(await job(third)).toMatchObject({state: 'pending', attempts: 0, lease_until: null});
+  await drainCardNotifications(env, send, now + 5 * 60_000);
+  expect(await job(first)).toMatchObject({state: 'sent', attempts: 2});
+  expect(await job(third)).toMatchObject({state: 'sent', attempts: 1});
+  expect(provider).toHaveBeenCalledTimes(3);
 });
