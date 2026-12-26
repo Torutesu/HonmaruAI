@@ -1,6 +1,6 @@
 import { sha256Hex } from './auth.js';
 import { getMessage, present, listThread, searchMessages, viewOf, VISIBLE, cleanEmoji, editMessage, deleteMessage, activityFeed, markActivitySeen, markRead, readThreadsSeenInActivity } from './channels.js';
-import { resolveMcpConversation, mcpConversationContext, mcpAudienceSql, messageLink } from './mcpConversation.js';
+import { resolveMcpConversation, mcpConversationContext, resolveListedMcpRooms, mcpAudienceSql, messageLink } from './mcpConversation.js';
 import { McpInputError, requireMcpScope, mcpResult, validateMcpInput } from './mcpSupport.js';
 import { prepareConversationMessage, acceptConversationMessage } from './conversationOperations.js';
 import { cancelScheduled, scheduleMessage } from './later.js';
@@ -247,13 +247,24 @@ export async function callChatTool(env, actor, name, args = {}, request = null, 
     ) SELECT m.* FROM conversations m WHERE ${VISIBLE} AND ${mcpAudienceSql(actor.scopes)}
       AND (?3='' OR lower(COALESCE(m.name,'')) LIKE ?4 ESCAPE '\\') AND (?5='' OR m.type=?5)
       ORDER BY m.channel LIMIT ?6 OFFSET ?7`).bind(actor.orgId, actor.login, query, `%${query.replace(/[\\%_]/g, c => `\\${c}`)}%`, args.type || '', size + 1, offset).all()).results || [];
-    const conversations = [];
-    for (const row of rows.slice(0, size)) {
+    const candidates = rows.slice(0, size).flatMap(row => {
       const view = viewOf(row.channel, actor.login, context.members, context.access);
-      if (!view) continue;
-      const current = await resolveMcpConversation(env, actor, view);
-      conversations.push({ id: view, name: row.name || (current.resolved.kind === 'dm' ? current.resolved.other.name : 'Group conversation'), type: row.type, private: Boolean(current.resolved.private) });
+      return view ? [{ row, view }] : [];
+    });
+    const roomChannels = candidates.filter(({ row }) => row.type === 'channel').map(({ view }) => view);
+    let rooms;
+    try {
+      for (const candidate of candidates) {
+        if (candidate.row.type !== 'channel') candidate.resolved = (await resolveMcpConversation(env, actor, candidate.view)).resolved;
+      }
+    } finally {
+      // Rooms sort before DMs and groups. Check them last for freshness, while
+      // still reporting a denied Room first if both checks fail.
+      rooms = await resolveListedMcpRooms(env, actor, roomChannels);
     }
+    const conversations = candidates.map(({ row, view, resolved = rooms.get(view) }) => ({
+      id: view, name: row.name || (resolved.kind === 'dm' ? resolved.other.name : 'Group conversation'), type: row.type, private: Boolean(resolved.private),
+    }));
     return mcpResult({ conversations, nextCursor: rows.length > size ? encode({ kind: name, offset: offset + size, query: args.query || '', type: args.type || '' }) : null });
   }
   if (name === 'discover_public_rooms') {
