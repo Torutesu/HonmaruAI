@@ -107,6 +107,12 @@ const DECIDED_WORD: Record<string, string> = {
 /// telling your AI something, what you sent, what you decided, the team —
 /// is a sheet over it that closes back to the feed.
 const HARNESS_SCREENS = new Set<Screen>(['home', 'harness', 'apps', 'workflows', 'approvals', 'skills', 'hxagents', 'gateways'])
+const PRESENCE_BATCH_MS = 32
+const PRESENCE_FIRST_FLUSH_MS = 8
+
+function debugEnabled() {
+  return import.meta.env.VITE_DEBUG === 'true' || (typeof location !== 'undefined' && location.search.includes('debug'))
+}
 
 export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionToken, onLogout, onAccountDeleted, onSwitchOrg, onLeft }) => {
   const t = useT()
@@ -202,7 +208,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   // read that carries it and is already membership-checked.
   const [orgName, setOrgName] = useState('')
   const [debugLog, setDebugLog] = useState<Array<{ timestamp: string; message: string }>>([])
-  const showDebug = import.meta.env.VITE_DEBUG === 'true' || (typeof location !== 'undefined' && location.search.includes('debug'))
+  const showDebug = debugEnabled()
   // Bumped when the language changes, so cards re-read their localized text.
   const [localeVersion, setLocaleVersion] = useState(0)
   // The language changed from elsewhere — another device, adopted on focus.
@@ -297,6 +303,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   if (wsClientRef.current === null) wsClientRef.current = new WebSocketClient()
 
   const addDebugLog = useCallback((message: string) => {
+    if (!debugEnabled()) return
     setDebugLog((logs) => [...logs.slice(-199), { timestamp: new Date().toLocaleTimeString(), message }])
   }, [])
 
@@ -392,6 +399,41 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   useEffect(() => {
     const wsClient = wsClientRef.current!
     let ignore = false
+    let presenceConnected = false
+    let pendingPresence: Presence | null = null
+    let presenceTimer: ReturnType<typeof setTimeout> | null = null
+    const clearPresenceTimer = () => {
+      if (presenceTimer !== null) clearTimeout(presenceTimer)
+      presenceTimer = null
+    }
+    const discardPresenceBatch = () => {
+      clearPresenceTimer()
+      pendingPresence = null
+    }
+    const publishPresence = () => {
+      const batch = pendingPresence
+      pendingPresence = null
+      if (ignore || !batch) return
+      setPresence((prev) => Object.keys(batch).some((who) => prev[who] !== batch[who]) ? { ...prev, ...batch } : prev)
+    }
+    const flushPresence = () => {
+      clearPresenceTimer()
+      if (ignore || !pendingPresence) return
+      // Keep collecting after every flush. An empty window ends the burst.
+      presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS)
+      publishPresence()
+    }
+    const flushFirstPresence = () => {
+      // Fast joins can finish early. Keep the rest of the first window open
+      // even when no peers arrived, so paced frames still share a batch.
+      presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS - PRESENCE_FIRST_FLUSH_MS)
+      publishPresence()
+    }
+    const flushVisiblePresence = () => {
+      // Background timers can be throttled. Show the latest dots on return.
+      if (document.visibilityState === 'visible' && pendingPresence) flushPresence()
+    }
+    document.addEventListener('visibilitychange', flushVisiblePresence)
     let previousCards: AppState['cardsById'] | null = null
     wsClient.onStateChange = (newState) => {
       if (ignore) return
@@ -444,9 +486,17 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       addDebugLog(`Card deleted: ${cardId}`)
     }
     wsClient.onPresence = (who, status) => {
-      if (ignore) return
+      if (ignore || !presenceConnected) return
       addDebugLog(`Presence: ${who} → ${status}`)
-      setPresence((prev) => ({ ...prev, [who]: status === 'online' ? 'online' : 'offline' }))
+      const batch = pendingPresence ??= Object.create(null)
+      batch[who] = status === 'online' ? 'online' : 'offline'
+      // A join sends one frame per peer. Show the first status as soon as
+      // it arrives in a visible tab, then collect frames in fixed windows.
+      if (presenceTimer !== null) return
+      if (document.visibilityState === 'visible') {
+        presenceTimer = setTimeout(flushFirstPresence, PRESENCE_FIRST_FLUSH_MS)
+        publishPresence()
+      } else presenceTimer = setTimeout(flushPresence, PRESENCE_BATCH_MS)
     }
     // A comment or a reaction: the thread under the open card listens for
     // its own card; the counts ride in on the card update that follows.
@@ -518,12 +568,16 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     const back = reconnectWatch()
     wsClient.onConnectionChange = (connected) => {
       if (ignore) return
+      presenceConnected = connected
       setIsConnected(connected)
       if (connected) setError(null)
       // Cut off, nobody is known to be here: presence only moves when
       // someone comes or goes, and whoever went while the socket was down
       // would stay green. The relay says who is here again on the next join.
-      else setPresence({})
+      else {
+        discardPresenceBatch()
+        setPresence({})
+      }
       // How long the relay could not be reached, and why, kept until it can
       // be sent (connectionFailures.ts). Every failed retry lands here too;
       // only the first opens the outage.
@@ -569,6 +623,8 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     window.addEventListener('honmaru:typing-send', typingSend)
     return () => {
       ignore = true
+      discardPresenceBatch()
+      document.removeEventListener('visibilitychange', flushVisiblePresence)
       connectionAbandoned('relay')
       window.removeEventListener('honmaru:jam-send', jamSend)
       window.removeEventListener('honmaru:desktop-join', desktopJoin)
