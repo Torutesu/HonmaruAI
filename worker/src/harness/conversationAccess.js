@@ -6,7 +6,8 @@ async function conversationFor(db, orgId, userId, channel, { aliases, requireSto
   const user = await db.prepare(`SELECT u.* FROM users u JOIN memberships m ON m.user_github_id = u.github_id
     WHERE m.org_id = ?1 AND u.github_id = ?2 AND LOWER(TRIM(COALESCE(m.role,'guest'))) != 'guest'`).bind(orgId, String(userId)).first();
   if (!user) return null;
-  const members = await listMembers(db, orgId, user.github_id);
+  // Business rooms resolve their audience from current room and guest access.
+  const members = channel.startsWith('b:') ? undefined : await listMembers(db, orgId, user.github_id);
   const storedView = viewOf(channel, user.login, members);
   if (!aliases && !storedView) return null;
   // Stored app links carry canonical DM/agent keys; request inputs may carry
