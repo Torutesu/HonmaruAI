@@ -381,16 +381,16 @@ export async function sendDuePushes(env, now = Date.now()) {
   const db = env.DB;
   const at = new Date(now).toISOString();
   const { results: due } = await db.prepare(
-    "SELECT * FROM push_queue WHERE sent_at IS NULL AND due_at <= ?1 AND (lease_until IS NULL OR lease_until <= ?1) AND attempts < 5 ORDER BY due_at LIMIT 100"
+    "SELECT * FROM push_queue WHERE sent_at IS NULL AND due_at <= ?1 AND (lease_until IS NULL OR lease_until <= ?1) AND attempts < 5 ORDER BY due_at, id LIMIT 100"
   ).bind(at).all();
   let sent = 0; let skipped = 0;
   const membersOf = new Map();
-  // A few at a time. One by one, each waiting on a translation and on
-  // Apple, an @channel to a hundred people took minutes to reach the last
-  // of them, and the queue behind it waited too.
   const one = async (job) => {
     const lease = new Date(now + 5 * 60_000).toISOString();
-    const claim = await db.prepare("UPDATE push_queue SET lease_until = ?2, attempts = attempts + 1 WHERE id = ?1 AND sent_at IS NULL AND (lease_until IS NULL OR lease_until <= ?3) AND attempts < 5").bind(job.id, lease, at).run();
+    // Another drain may have retried or held this job since we read it.
+    const claim = await db.prepare(
+      "UPDATE push_queue SET lease_until = ?2, attempts = attempts + 1 WHERE id = ?1 AND sent_at IS NULL AND (lease_until IS NULL OR lease_until <= ?3) AND attempts = ?4 AND due_at = ?5"
+    ).bind(job.id, lease, at, job.attempts, job.due_at).run();
     if (!(claim?.meta?.changes > 0)) return;
     let retry = false;
     let error = null;
@@ -421,9 +421,22 @@ export async function sendDuePushes(env, now = Date.now()) {
         .bind(job.id, again ? null : at, new Date(now + retryDelay(job.attempts + 1)).toISOString(), error, lease).run();
     }
   };
-  const list = due || [];
-  for (let i = 0; i < list.length; i += PUSH_CONCURRENCY) {
-    await Promise.all(list.slice(i, i + PUSH_CONCURRENCY).map((job) => one(job).catch((err) => console.error("push failed", err?.message || err))));
+  // Devices belong to a login across workspaces. Keep the old group order
+  // for that login, while letting unrelated work use each free slot.
+  const pending = (due || []).map((job, index) => ({ job, group: Math.floor(index / PUSH_CONCURRENCY) }));
+  const running = new Map();
+  while (pending.length || running.size) {
+    while (running.size < PUSH_CONCURRENCY) {
+      const next = pending.findIndex(({ job, group }) =>
+        [...running.keys()].every((active) => active.job.login !== job.login || active.group === group));
+      if (next === -1) break;
+      const [entry] = pending.splice(next, 1);
+      const finished = one(entry.job)
+        .catch((err) => console.error("push failed", err?.message || err))
+        .finally(() => running.delete(entry));
+      running.set(entry, finished);
+    }
+    if (running.size) await Promise.race(running.values());
   }
   // Kept a day for looking into, then gone; what Activity was looked at,
   // as long as Activity looks back.
