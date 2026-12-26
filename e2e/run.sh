@@ -64,28 +64,14 @@ cd worker
 [ -d node_modules ] || npm ci
 # The schema has to exist before anything signs in. --local keeps it on disk
 # under .wrangler, so this is the same database the dev server will open.
-npx -y wrangler@4 d1 execute tiktokforwork --local --file schema.sql --yes >/tmp/e2e-d1.log 2>&1
-npx -y wrangler@4 d1 execute tiktokforwork --local --file workflow-runtime.sql --yes >>/tmp/e2e-d1.log 2>&1
-npx -y wrangler@4 d1 execute tiktokforwork --local --file workflow-revisions.sql --yes >>/tmp/e2e-d1.log 2>&1
-# …and then the migrations, exactly the way the deploy applies them: statement
-# by statement, tolerating "duplicate column name" as the already-applied
-# signal. Without this the harness only ever built a database from schema.sql,
-# which on a second run is a no-op for a table that already exists — so a
-# column added by a migration was missing here and present in production, and
-# the suite that exists to catch that could not see it.
-while IFS= read -r stmt; do
-  [ -z "$stmt" ] && continue
-  if ! npx -y wrangler@4 d1 execute tiktokforwork --local --command "$stmt" --yes >>/tmp/e2e-d1.log 2>&1; then
-    grep -qi "duplicate column name" /tmp/e2e-d1.log || {
-      echo "migration failed: $stmt" >&2
-      tail -20 /tmp/e2e-d1.log >&2
-      exit 1
-    }
-  fi
-done < <(grep -E '^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|UPDATE )' migrations.sql)
+./node_modules/.bin/wrangler d1 execute tiktokforwork --local --file schema.sql --yes >/tmp/e2e-d1.log 2>&1
+./node_modules/.bin/wrangler d1 execute tiktokforwork --local --file workflow-runtime.sql --yes >>/tmp/e2e-d1.log 2>&1
+./node_modules/.bin/wrangler d1 execute tiktokforwork --local --file workflow-revisions.sql --yes >>/tmp/e2e-d1.log 2>&1
+# Replay all migrations through one local D1 connection, including on reruns.
+node ../e2e/migrate.mjs >>/tmp/e2e-d1.log 2>&1
 # --test-scheduled opens /__scheduled, so the spec can fire the cron the
 # way Cloudflare does and watch a due routine arrive in the feed.
-npx -y wrangler@4 dev --local --test-scheduled --port "$WORKER_PORT" \
+./node_modules/.bin/wrangler dev --local --test-scheduled --port "$WORKER_PORT" \
   --var RESEND_API_KEY:re_e2e \
   --var RATE_LIMIT_SCALE:20 \
   --var RESEND_API_BASE:http://127.0.0.1:9099 \
@@ -144,7 +130,7 @@ say "4. Clear the rate-limit window"
 # runs them several times from one address several times a day. Resetting the
 # local window is the harness getting out of its own way — production is
 # untouched, and a 429 during the run would look like a broken sign-in.
-(cd worker && npx -y wrangler@4 d1 execute tiktokforwork --local \
+(cd worker && ./node_modules/.bin/wrangler d1 execute tiktokforwork --local \
   --command "DELETE FROM rate_limits" --yes >/tmp/e2e-ratelimit.log 2>&1) || true
 
 say "5. Drive it"
