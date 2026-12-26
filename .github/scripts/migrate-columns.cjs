@@ -93,15 +93,20 @@ async function migrateColumns({ statements, execute, executeBatch, inspect, wait
   let batch = [];
   for (const statement of statements) {
     const column = addedColumn(statement);
+    const dropsIndex = statement.startsWith('DROP INDEX IF EXISTS ');
     if (column && columns?.has(column)) {
       log(`Already present: ${column}`);
       continue;
     }
-    // ALTERs stay ordered and single so a table created in this same migration
-    // can add a column without making a whole batch roll back on duplicates.
-    if (column) {
+    // ALTERs stay single for duplicate handling. Index retirement waits until
+    // all preceding replacements have succeeded, including after batch fallback.
+    if (column || dropsIndex) {
       await flushBatch(batch);
       batch = [];
+      if (dropsIndex && failed) {
+        log('Skipping index retirement after a migration failure.');
+        continue;
+      }
       if (!await executeIndividually(statement)) failed = true;
     } else {
       batch.push(statement);
@@ -118,7 +123,7 @@ if (require.main === module) {
   if (!database || !(flags.length === 0 || flags.length === 2 && flags[0] === '--env' && flags[1] === 'staging')) {
     console.error('Usage: node migrate-columns.cjs <database> [--env staging]'); process.exitCode = 1;
   } else {
-    const statements = readFileSync('migrations.sql', 'utf8').split(/\r?\n/).filter(line => /^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|UPDATE )/.test(line));
+    const statements = readFileSync('migrations.sql', 'utf8').split(/\r?\n/).filter(line => /^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|DROP INDEX IF EXISTS |UPDATE )/.test(line));
     const run = statement => spawnSync('npx', ['-y', 'wrangler@4', 'd1', 'execute', database, ...flags, '--remote', '--command', statement, '--yes'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 });
     migrateColumns({ statements, inspect: statement => spawnSync('npx', ['-y', 'wrangler@4', 'd1', 'execute', database, ...flags, '--remote', '--command', statement, '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 }), execute: run, executeBatch: createBatchExecutor({ database, flags, spawnSync }) })
       .then(code => { process.exitCode = code; }).catch(error => { console.error(error.message); process.exitCode = 1; });

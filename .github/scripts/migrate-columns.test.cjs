@@ -106,6 +106,24 @@ test('failed D1 import falls back to idempotent statements before continuing wit
   assert.deepEqual(singles, statements);
 });
 
+test('index retirement waits for replacement indexes even after a batch falls back', async () => {
+  const pending = 'CREATE INDEX IF NOT EXISTS pending_idx ON outbox(next_attempt);';
+  const done = 'CREATE INDEX IF NOT EXISTS expiry_idx ON outbox(completed_at);';
+  const drop = 'DROP INDEX IF EXISTS legacy_idx;';
+  for (const status of [0, 1]) {
+    const batches = [], singles = [];
+    const code = await migrateColumns({
+      statements: [pending, done, drop],
+      executeBatch: sql => { batches.push(sql); return { status: 1 }; },
+      execute: sql => { singles.push(sql); return { status: sql === done ? status : 0 }; },
+      log: () => {},
+    });
+    assert.equal(code, status);
+    assert.deepEqual(batches, [[pending, done].join('\n')]);
+    assert.deepEqual(singles, status === 0 ? [pending, done, drop] : [pending, done]);
+  }
+});
+
 test('batch executor uses one temporary SQL file and removes it afterward', () => {
   const fs = require('node:fs');
   const migration = require('./migrate-columns.cjs');

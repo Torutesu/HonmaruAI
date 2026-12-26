@@ -576,9 +576,10 @@ CREATE TABLE IF NOT EXISTS hx_agent_wake_grants (org_id TEXT NOT NULL,id TEXT NO
 CREATE INDEX IF NOT EXISTS idx_hx_agent_wake_grants_lookup ON hx_agent_wake_grants(org_id,requester_id,source_agent_id,target_agent_id,scope,expires_at) WHERE revoked_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS hx_workflow_row_event_outbox (id TEXT PRIMARY KEY,org_id TEXT NOT NULL,table_id TEXT NOT NULL,event_hash TEXT NOT NULL DEFAULT '',payload TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','done')),attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),next_attempt INTEGER NOT NULL DEFAULT 0,lease TEXT,lease_until INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,completed_at INTEGER,last_error TEXT);
-CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_due ON hx_workflow_row_event_outbox(status,next_attempt,lease_until,created_at);
+CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_pending_due ON hx_workflow_row_event_outbox(next_attempt,lease_until,created_at) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_org_pending ON hx_workflow_row_event_outbox(org_id) WHERE status='pending';
-CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_done_expiry ON hx_workflow_row_event_outbox(status,completed_at) WHERE status='done';
+CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_done_expiry ON hx_workflow_row_event_outbox(completed_at) WHERE status='done';
+DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_due;
 CREATE TRIGGER IF NOT EXISTS hx_workflow_row_event_outbox_capacity BEFORE INSERT ON hx_workflow_row_event_outbox WHEN NEW.status='pending' AND (SELECT COUNT(*) FROM hx_workflow_row_event_outbox WHERE org_id=NEW.org_id AND status='pending')>=100 BEGIN SELECT RAISE(ABORT, 'workflow row event queue is full'); END;
 
 ALTER TABLE hx_agent_assignments ADD COLUMN actor_membership TEXT;

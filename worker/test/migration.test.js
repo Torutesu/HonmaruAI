@@ -16,7 +16,7 @@ import migrationsSql from "../migrations.sql?raw";
 // rather than approximated, because a test that extracts statements its own way
 // can pass while the deploy silently skips one — which is the shape of the bug
 // this file exists to prevent.
-const DEPLOY_STATEMENT = /^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|UPDATE )/;
+const DEPLOY_STATEMENT = /^(ALTER TABLE|CREATE |INSERT OR IGNORE INTO|DROP TABLE|DROP INDEX IF EXISTS |UPDATE )/;
 
 function deployStatements(sql) {
   return sql.split("\n").filter((line) => DEPLOY_STATEMENT.test(line)).map((l) => l.trim());
@@ -121,19 +121,26 @@ test("a deploy creates row-trigger idempotency receipts", async () => {
   expect(index).toBeTruthy();
 });
 
-test("the outbox expiry migration adds the index on an existing database and can be replayed", async () => {
+test("outbox index migrations replace the legacy index and can be replayed", async () => {
   await env.DB.exec(schemaSql.replace(/\n/g, " "));
-  await env.DB.exec("DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_done_expiry");
+  await env.DB.exec("DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_done_expiry; DROP INDEX IF EXISTS idx_hx_workflow_row_event_outbox_pending_due;");
+  await env.DB.exec("CREATE INDEX IF NOT EXISTS idx_hx_workflow_row_event_outbox_due ON hx_workflow_row_event_outbox(status,next_attempt,lease_until,created_at)");
+  await env.DB.prepare(`INSERT INTO hx_workflow_row_event_outbox(id,org_id,table_id,event_hash,payload,status,created_at,completed_at)
+    VALUES ('old-done','legacy-outbox','table-1','test-hash','{}','done',100,100),
+           ('old-pending','legacy-outbox','table-1','test-hash','{}','pending',100,NULL)`).run();
   const statements = deployStatements(migrationsSql)
-    .filter(sql => sql.includes("idx_hx_workflow_row_event_outbox_done_expiry"));
-  expect(statements).toHaveLength(1);
-  await env.DB.exec(statements[0]);
-  await env.DB.exec(statements[0]);
+    .filter(sql => /idx_hx_workflow_row_event_outbox_(done_expiry|pending_due|due)\b/.test(sql));
+  expect(statements.map(sql => sql.split(" ").slice(0, 2).join(" ")))
+    .toEqual(["CREATE INDEX", "CREATE INDEX", "DROP INDEX"]);
+  for (const sql of [...statements, ...statements]) await env.DB.exec(sql);
   const { results } = await env.DB.prepare("PRAGMA index_list(hx_workflow_row_event_outbox)").all();
-  expect(results).toContainEqual(expect.objectContaining({
-    name: "idx_hx_workflow_row_event_outbox_done_expiry",
-    partial: 1,
-  }));
+  expect(results.map(({ name, partial }) => [name, partial])).toEqual(expect.arrayContaining([
+    ["idx_hx_workflow_row_event_outbox_done_expiry", 1],
+    ["idx_hx_workflow_row_event_outbox_pending_due", 1],
+  ]));
+  expect(results.map(row => row.name)).not.toContain("idx_hx_workflow_row_event_outbox_due");
+  const outbox = await env.DB.prepare("SELECT id FROM hx_workflow_row_event_outbox WHERE org_id=?1 ORDER BY id").bind("legacy-outbox").all();
+  expect(outbox.results).toEqual([{ id: "old-done" }, { id: "old-pending" }]);
 });
 
 test("a deploy normalizes the default General Room and keeps it assigned to workspace members", async () => {

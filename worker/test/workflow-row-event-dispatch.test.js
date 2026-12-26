@@ -68,7 +68,17 @@ test('a transient trigger-read failure releases its lease and is retried with ba
 test('outbox expiry uses a completion-time range search',async()=>{
  const {results}=await env.DB.prepare(`EXPLAIN QUERY PLAN DELETE FROM hx_workflow_row_event_outbox
   WHERE status='done' AND completed_at<=?1`).bind(1000).all();
- expect(results.map(row=>row.detail).join(' ')).toMatch(/USING INDEX idx_hx_workflow_row_event_outbox_done_expiry .*completed_at</);
+ expect(results.map(row=>row.detail).join(' ')).toContain('idx_hx_workflow_row_event_outbox_done_expiry (completed_at<');
+});
+
+test('pending outbox scans use the pending-only due index',async()=>{
+ const plan=env.DB.prepare(`EXPLAIN QUERY PLAN SELECT id FROM hx_workflow_row_event_outbox
+  WHERE status='pending' AND next_attempt<=?1 AND lease_until<=?1 AND (?3 IS NULL OR id=?3)
+  ORDER BY next_attempt,created_at,id LIMIT ?2`);
+ for(const eventId of [null,'event-1']){
+  const {results}=await plan.bind(1000,25,eventId).all();
+  expect(results.map(row=>row.detail).join(' ')).toContain('idx_hx_workflow_row_event_outbox_pending_due (next_attempt<');
+ }
 });
 
 test('a targeted drain expires only completed events at or before the retention cutoff',async()=>{
