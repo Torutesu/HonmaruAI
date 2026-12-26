@@ -9,7 +9,7 @@ specifics for the mobile app.
 | Directory | What it is | Check it with |
 | --- | --- | --- |
 | `worker/` | The backend: a Cloudflare Worker with D1, R2 and Durable Objects. Routes, relay, agents, Harness (`src/harness/`), MCP (`src/mcp*.js`). | `npm test` (whole suite ~45 min); `npx vitest run test/<file>.test.js` for one file |
-| `web-react/` | The web app (Vite + React), also loaded by the desktop shell | `npm run build && npx tsc --noEmit -p . && npm test` |
+| `web-react/` | The web app (Vite + React), also loaded by the desktop shell | `npm run build && npm test` (build includes type checking) |
 | `apps/desktop/` | The Electron shell around the hosted web app | `npm test` |
 | `apps/mobile/`, `packages/` | Expo app and shared core / protocol / CLI (npm workspaces at the root) | see `scripts/verify.sh` |
 | `TikTokForWork/` | The native iOS app (Xcode) | CI builds it on macOS |
