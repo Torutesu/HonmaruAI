@@ -1,77 +1,173 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Api, ApiError } from '@honmaru/core'
 import { useFocusEffect } from 'expo-router'
 import { Image, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { randomUUID } from 'expo-crypto'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { draftBox, sendDraft, type LocalFile } from '../lib/chat'
 import { pick, upload } from '../lib/chatFiles'
-import { loadDraft, saveDraft } from '../lib/drafts'
-import { useSession } from '../lib/session'
+import { clearSentChatDraft, loadDraft, saveDraft } from '../lib/drafts'
+import { API_BASE, useSession } from '../lib/session'
 
 interface Draft { text: string; files: LocalFile[]; both: boolean; id: string }
 const empty = (): Draft => ({ text: '', files: [], both: false, id: 'tmp-' + randomUUID() })
 
+// Unclaimed uploads are swept after a day. Keep a much shorter retry window.
+const RETRY_MS = 60 * 60 * 1000
+
+interface Scope {
+  token: string | null
+  userId: string | undefined
+  workspace: string | null
+  org: string
+  box: string
+}
+interface FocusedDraft {
+  scope: Scope
+  draft?: Draft
+  busy: boolean
+  retry?: { ids: string[]; expiresAt: number; timer: ReturnType<typeof setTimeout> }
+}
+
+function clearRetry(active: FocusedDraft) {
+  if (active.retry) clearTimeout(active.retry.timer)
+  active.retry = undefined
+}
+
+async function sendWithUploads(
+  active: FocusedDraft, draft: Draft, isCurrent: () => boolean,
+  { token, channel, thread }: { token: string; channel: string; thread: string | null },
+) {
+  const { org } = active.scope
+  // A prefix belongs to this exact draft object and its ordered local files.
+  // Consume it before posting: a failed response may hide a committed send.
+  const retry = active.retry
+  clearRetry(active)
+  let ids = retry && retry.expiresAt > Date.now() ? retry.ids : []
+  let expiresAt = retry?.expiresAt ?? 0
+  // Use the same credential for uploads and the message that claims them.
+  const api = new Api({ base: API_BASE, token: () => token })
+  for (let reused = ids.length > 0; ; reused = false) {
+    if (!reused) {
+      ids = []
+      expiresAt = Date.now() + RETRY_MS
+    }
+    try {
+      for (const file of draft.files.slice(ids.length)) {
+        ids.push(await upload(token, org, channel, file))
+        if (!isCurrent()) return false
+      }
+    } catch (e) {
+      const remaining = expiresAt - Date.now()
+      if (isCurrent() && ids.length && remaining > 0) {
+        const timer = setTimeout(() => { active.retry = undefined }, remaining)
+        active.retry = { ids, expiresAt, timer }
+      }
+      throw e
+    }
+    if (reused && Date.now() >= expiresAt) continue
+    try {
+      await api.request('/channels/messages', { method: 'POST', body: {
+        orgId: org, channel, ...sendDraft(draft.text, thread, draft.both, ids, draft.id),
+      } })
+      return true
+    } catch (e) {
+      if (!reused || !isCurrent() || !(e instanceof ApiError) || e.status !== 409 || e.code !== 'files_gone') throw e
+      // The Worker rejected the stale attachments. Re-upload once with
+      // the same client ID so a retry cannot create a second message.
+    }
+  }
+}
+
 export function ChatComposer({ org, channel, thread, sent }: {
   org: string; channel: string; thread: string | null; sent: () => void
 }) {
-  const { token, me, api } = useSession()
-  const box = draftBox(me!.userId, channel, thread)
+  const { token, me, orgId: workspace } = useSession()
+  const userId = me?.userId
+  const box = draftBox(userId ?? '', channel, thread)
+  const scope = useMemo(() => ({ token, userId, workspace, org, box }), [token, userId, workspace, org, box])
   const [draft, setDraft] = useState<Draft>()
   const [menu, setMenu] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const live = useRef(false)
+  const focus = useRef<FocusedDraft | null>(null)
   const bottom = useSafeAreaInsets().bottom
+
+  // Invalidate in-flight work at commit, before the navigation effect reloads.
+  useLayoutEffect(() => () => {
+    if (focus.current?.scope !== scope) return
+    clearRetry(focus.current)
+    focus.current = null
+  }, [scope])
+
   useFocusEffect(useCallback(() => {
-    live.current = true
-    let current = true
+    if (!scope.token || !scope.userId) return
+    const active: FocusedDraft = { scope, busy: false }
+    focus.current = active
+    setDraft(undefined)
     setBusy(false)
-    void loadDraft(org, box).then(value => {
-      if (current) setDraft(value ? JSON.parse(value) : empty())
-    }).catch(() => { if (current) setError('Cannot open draft.') })
-    return () => { current = false; live.current = false }
-  }, [org, box]))
+    setError('')
+    setMenu(false)
+    void loadDraft(scope.org, scope.box).then(value => {
+      if (focus.current !== active) return
+      active.draft = value ? JSON.parse(value) : empty()
+      setDraft(active.draft)
+    }).catch(() => { if (focus.current === active) setError('Cannot open draft.') })
+    return () => {
+      clearRetry(active)
+      if (focus.current === active) focus.current = null
+    }
+  }, [scope]))
 
   function update(next: Draft) {
+    const active = focus.current
+    if (active?.scope !== scope || active.draft !== draft) return
+    writeDraft(active, next)
+  }
+
+  function writeDraft(active: FocusedDraft, next: Draft) {
+    clearRetry(active)
     const value = { ...next, id: 'tmp-' + randomUUID() }
+    active.draft = value
     setDraft(value)
-    void saveDraft(org, box, value.text || value.files.length ? JSON.stringify(value) : '')
+    void saveDraft(active.scope.org, active.scope.box, value.text || value.files.length ? JSON.stringify(value) : '')
   }
 
   async function run(kind?: Parameters<typeof pick>[0]) {
-    if (!draft || busy || !token || !live.current) return
+    const active = focus.current
+    if (!draft || !token || active?.scope !== scope || active.draft !== draft || active.busy) return
+    const isCurrent = () => focus.current === active && active.draft === draft
+    active.busy = true
     setBusy(true); setError(''); setMenu(false)
     try {
       if (kind) {
         const files = await pick(kind)
-        if (!live.current || !files.length) return
+        if (!isCurrent() || !files.length) return
         if (files.length + draft.files.length > 10) throw Error('Attach up to 10 files.')
         update({ ...draft, files: [...draft.files, ...files] })
         return
       }
-      const ids = []
-      for (const file of draft.files) {
-        if (!live.current) return
-        ids.push(await upload(token, org, channel, file))
-      }
-      if (!live.current) return
-      await api.request('/channels/messages', { method: 'POST', body: {
-        orgId: org, channel, ...sendDraft(draft.text, thread, draft.both, ids, draft.id),
-      } })
-      // The message is sent. Tidying the draft must not report it as failed.
-      try {
-        const saved = await loadDraft(org, box)
-        if (saved && JSON.parse(saved).id === draft.id) {
-          if (live.current) update(empty())
-          else await saveDraft(org, box, '')
+
+      if (!await sendWithUploads(active, draft, isCurrent, { token, channel, thread })) return
+
+      // The message is sent. A failed storage read or write must leave the
+      // composer usable, and a late completion may only reset the sent draft.
+      await clearSentChatDraft(org, box, draft.id).catch(() => {})
+      const latest = focus.current
+      if (latest?.scope === scope) {
+        if (latest.draft?.id === draft.id) {
+          clearRetry(latest)
+          latest.draft = empty()
+          setDraft(latest.draft)
         }
-      } catch {
-        if (live.current) update(empty())
+        sent()
       }
-      if (live.current) sent()
     } catch (e) {
-      if (live.current) setError(e instanceof Error ? e.message : 'Try again.')
-    } finally { if (live.current) setBusy(false) }
+      if (isCurrent()) setError(e instanceof Error ? e.message : 'Try again.')
+    } finally {
+      active.busy = false
+      if (focus.current === active) setBusy(false)
+    }
   }
 
   return <View style={{ paddingBottom: Math.max(8, bottom), paddingHorizontal: 12 }}>

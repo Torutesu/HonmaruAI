@@ -7,7 +7,7 @@ import type {
 import { v2Paths } from '../../protocol/src/v2'
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string, readonly retryAfter: number | null = null) {
+  constructor(readonly status: number, message: string, readonly retryAfter: number | null = null, readonly code?: string) {
     super(message)
     this.name = 'ApiError'
   }
@@ -62,7 +62,8 @@ export class Api {
         ? (data as { message: string }).message
         : `The server answered ${res.status}.`
       const retry = Number(res.headers.get('retry-after'))
-      throw new ApiError(res.status, message, Number.isFinite(retry) && retry > 0 ? retry : null)
+      const code = data && typeof data === 'object' && 'code' in data && typeof data.code === 'string' ? data.code : undefined
+      throw new ApiError(res.status, message, Number.isFinite(retry) && retry > 0 ? retry : null, code)
     }
     return data as T
   }
