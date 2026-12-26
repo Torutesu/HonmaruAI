@@ -109,3 +109,49 @@ test('timestamp ties at both inbox caps favor earlier rows within the first pare
   const scoped = await threadsFor(env.DB, org, 'alice', members, { parentId: 'a-root' });
   expect(scoped[0].replies.map(reply => reply.id)).toEqual(['a-1001', 'a-1002']);
 });
+
+test('a sparse guest inbox finds invited replies without scanning rooms per hidden message', async () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const newer = new Date(Date.now() - 30_000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO users(github_id,login,name,created_at) VALUES ('guest-id','alice','Alice',?1)").bind(at),
+    env.DB.prepare("INSERT INTO memberships(org_id,user_github_id,role,created_at) VALUES (?1,'guest-id','guest',?2)").bind(org, at),
+    env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?1,'b:invited','alice',?2)").bind(org, at),
+    env.DB.prepare(`WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<80)
+      INSERT INTO businesses(org_id,slug,name,created_at,private)
+      SELECT ?1,'other-'||i,'Room '||i,?2,1 FROM n
+      UNION ALL SELECT ?1,'invited','Invited',?2,1
+      UNION ALL SELECT ?1,'public','Public',?2,0`).bind(org, at),
+    env.DB.prepare(`INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at,parent_id) VALUES
+      ('invited-root',?1,'b:invited','bob','Starter',?2,NULL),
+      ('invited-reply',?1,'b:invited','bob','@Alice invited',?2,'invited-root'),
+      ('public-root',?1,'b:public','bob','Starter',?2,NULL)`).bind(org, at),
+    env.DB.prepare(`WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<1100)
+      INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at,parent_id)
+      SELECT 'public-'||i,?1,'b:public','bob','@Alice hidden',?2,'public-root' FROM n`).bind(org, newer),
+  ]);
+  const reads = [];
+  const db = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!/LIMIT (500|1000)$/.test(sql)) return statement;
+      return {
+        bind(...args) {
+          return {
+            async all() {
+              const result = await statement.bind(...args).all();
+              reads.push(result.meta.rows_read);
+              return result;
+            },
+          };
+        },
+      };
+    },
+  };
+  const feed = await activityFeed(db, org, 'alice', members);
+  expect(feed.items.map(item => item.message.id)).toEqual(['invited-reply']);
+  const threads = await threadsFor(db, org, 'alice', members);
+  expect(threads.map(thread => thread.parent.id)).toEqual(['invited-root']);
+  expect(reads).toHaveLength(2);
+  for (const rows of reads) expect(rows).toBeLessThan(5000);
+});
