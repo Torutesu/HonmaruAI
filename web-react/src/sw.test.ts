@@ -418,6 +418,52 @@ describe('the offline shell', () => {
     },
   )
 
+  it('lets a recently observed slow redirect win on the next normal launch', async () => {
+    vi.useFakeTimers()
+    const redirect = Object.defineProperties(new Response(), {
+      type: { value: 'opaqueredirect' }, status: { value: 0 },
+    })
+    const w = worker({
+      cached: warmed(),
+      fetch: () => new Promise(resolve => setTimeout(() => resolve(redirect), 500)),
+    })
+    const first = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(500)
+    expect((await first.response).status).toBe(200)
+    await first.work
+
+    const next = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(await next.response).toBe(redirect)
+    await next.work
+  })
+
+  it('keeps offline launch and bounds the extra wait after a redirect', async () => {
+    vi.useFakeTimers()
+    const fetch = vi.fn()
+      .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(Response.redirect('https://app.example/elsewhere')), 500)))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockImplementation(() => new Promise<Response>(() => {}))
+    const w = worker({ cached: warmed(), fetch })
+    const first = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(500)
+    await first.work
+
+    expect((await w.startNavigation('/').response).status).toBe(200)
+    const stalled = w.startNavigation('/')
+    const answered = vi.fn()
+    void stalled.response.then(answered)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(answered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect((await stalled.response).status).toBe(200)
+
+    await vi.advanceTimersByTimeAsync(30000)
+    const later = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(180)
+    expect((await later.response).status).toBe(200)
+  })
+
   it('can open the warm app even when the origin has sent only headers', async () => {
     vi.useFakeTimers()
     let body!: ReadableStreamDefaultController

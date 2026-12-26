@@ -20,6 +20,8 @@ const PUSH_KEY = '/push-key'
 const PRECACHE = ['/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/badge-96.png']
 const APP_DOCUMENT = '/__honmaru_cached_document__'
 const DOCUMENT_GRACE_MS = 180
+const REDIRECT_GRACE_MS = 1000
+const REDIRECT_MEMORY_MS = 30000
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -122,6 +124,7 @@ async function cachedAppDocument(cache, repairSignal) {
 let nextNavigation = 0
 let latestOriginResponse = 0
 let shellWrite = Promise.resolve()
+const redirectRecheckUntil = new Map()
 
 async function refreshShell(cache, document, version, signal, assetOptions) {
   const assets = await shellAssets(document)
@@ -221,7 +224,10 @@ function serveNavigation(event, url) {
   let grace
   let selected = response
   if (fastShell) {
-    const warm = new Promise(resolve => { grace = setTimeout(resolve, DOCUMENT_GRACE_MS) })
+    // A recent redirect says the cached shell may no longer be the right
+    // page. Give that path longer to answer while keeping a stalled launch bounded.
+    const graceMs = (redirectRecheckUntil.get(url.pathname) ?? 0) > Date.now() ? REDIRECT_GRACE_MS : DOCUMENT_GRACE_MS
+    const warm = new Promise(resolve => { grace = setTimeout(resolve, graceMs) })
       .then(() => cache.then(cachedAppDocument)).catch(() => null)
       .then(document => document || response)
     selected = Promise.race([response, warm])
@@ -231,8 +237,16 @@ function serveNavigation(event, url) {
     return document
   }).finally(() => clearTimeout(grace)))
   event.waitUntil(network.then(async document => {
-    if (app) latestOriginResponse = Math.max(latestOriginResponse, version)
-    if (!publicRequest || !canSaveDocument(document)) return
+    const cacheable = publicRequest && canSaveDocument(document)
+    if (app && version >= latestOriginResponse && !signal.aborted) {
+      latestOriginResponse = version
+      if (document.type === 'opaqueredirect' || document.redirected || [301, 302, 303, 307, 308].includes(document.status)) {
+        redirectRecheckUntil.set(url.pathname, Date.now() + REDIRECT_MEMORY_MS)
+      } else if (cacheable) {
+        redirectRecheckUntil.delete(url.pathname)
+      }
+    }
+    if (!cacheable) return
     if (app) {
       const copy = document.clone()
       const store = await cache
