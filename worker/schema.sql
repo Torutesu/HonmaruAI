@@ -666,6 +666,8 @@ CREATE TABLE IF NOT EXISTS channel_messages (
 /* The index for `client_id` is in migrations.sql, after the ALTER that adds
    it, for the same reason as `ref` above. */
 CREATE INDEX IF NOT EXISTS idx_channel_messages ON channel_messages(org_id, channel, created_at);
+/* The partial room search index belongs in migrations.sql because older
+   databases need parent_id, also_channel and deleted_at added first. */
 
 /* One emoji from one person on one message. A browser is told who reacted
    by member ref, never by login. */

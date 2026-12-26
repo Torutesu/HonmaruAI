@@ -200,7 +200,7 @@ test("a deploy onto a database predating the invite ref still succeeds", async (
   expect(idx).toBeTruthy();
 });
 
-test("thread paging indexes are created after upgrading a pre-thread messages table", async () => {
+test("thread paging and room search indexes are created after upgrading a pre-thread messages table", async () => {
   await env.DB.exec("DROP TABLE channel_messages");
   await env.DB.exec(`CREATE TABLE channel_messages (
     id TEXT PRIMARY KEY, org_id TEXT NOT NULL, channel TEXT NOT NULL,
@@ -216,6 +216,12 @@ test("thread paging indexes are created after upgrading a pre-thread messages ta
   expect(index.sql).toContain("WHERE deleted_at IS NULL");
   const plan = await env.DB.prepare("EXPLAIN QUERY PLAN SELECT id FROM channel_messages WHERE org_id='legacy-org' AND parent_id='legacy-root' AND deleted_at IS NULL ORDER BY created_at DESC,rowid DESC LIMIT 51").all();
   expect(plan.results.map(row => row.detail).join(' ')).toContain('idx_channel_thread_page');
+  const roomSearchPlan = await env.DB.prepare(`EXPLAIN QUERY PLAN
+    SELECT body FROM channel_messages WHERE org_id=?1 AND channel=?2 AND rowid<?3
+      AND (parent_id IS NULL OR also_channel=1) AND deleted_at IS NULL
+    ORDER BY rowid DESC LIMIT 31`).bind("legacy-org", "b:general", 50).all();
+  expect(roomSearchPlan.results.map(row => row.detail).join(" "))
+    .toContain("idx_channel_messages_room_search (org_id=? AND channel=? AND rowid<?)");
 });
 
 test("adding webhook execution attribution preserves existing teammate runs", async () => {
