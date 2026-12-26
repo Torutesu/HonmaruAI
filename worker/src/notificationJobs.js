@@ -48,13 +48,15 @@ export async function runCardNotification(env, id, send, now = Date.now(), queue
   const lease = new Date(now + 5 * 60_000).toISOString();
   // A cron snapshot can outlive a claim or reschedule by another invocation.
   // A live older claim still owns its place even when absent from the snapshot.
+  const earlier = `SELECT 1 FROM notification_jobs AS earlier
+      WHERE earlier.state = 'pending' AND earlier.login = notification_jobs.login
+        AND (earlier.attempts < ?4 OR earlier.lease_until > ?3)`;
+  // Separate the ranges so a tied due time can stop at the current rowid.
   const order = queued ? `AND attempts = ?5 AND due_at = ?6
     AND NOT EXISTS (
-      SELECT 1 FROM notification_jobs AS earlier
-      WHERE earlier.state = 'pending' AND earlier.due_at <= notification_jobs.due_at
-        AND earlier.login = notification_jobs.login
-        AND (earlier.due_at < notification_jobs.due_at OR earlier.rowid < notification_jobs.rowid)
-        AND (earlier.attempts < ?4 OR earlier.lease_until > ?3)
+      ${earlier} AND earlier.due_at < notification_jobs.due_at
+      UNION ALL
+      ${earlier} AND earlier.due_at = notification_jobs.due_at AND earlier.rowid < notification_jobs.rowid
     )` : '';
   const claim = await env.DB.prepare(`UPDATE notification_jobs SET lease_until = ?2, attempts = attempts + 1, updated_at = ?3
     WHERE id = ?1 AND state = 'pending' AND due_at <= ?3 AND (lease_until IS NULL OR lease_until <= ?3) AND attempts < ?4 ${order}`)

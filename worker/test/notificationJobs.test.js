@@ -108,6 +108,54 @@ async function queueDigest(id, login, due, orgId) {
   return jobId;
 }
 
+test('a retry claim only reads the earlier part of a tied queue', async () => {
+  const now = Date.now();
+  const first = await queueDigest('first', 'reader', now);
+  await env.DB.prepare(`WITH RECURSIVE jobs(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM jobs WHERE n < 500)
+    INSERT INTO notification_jobs (id, login, card_id, kind, payload, due_at, created_at, updated_at)
+    SELECT 'waiting-' || n, 'other', 'waiting-' || n, 'digest', '{}', ?1, ?1, ?1 FROM jobs`)
+    .bind(new Date(now).toISOString()).run();
+  let rowsRead;
+  const DB = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.startsWith('UPDATE notification_jobs SET lease_until')) return statement;
+      return {bind: (...args) => ({async run() {
+        const result = await statement.bind(...args).run();
+        rowsRead = result.meta.rows_read;
+        return result;
+      }})};
+    },
+  };
+  const send = vi.fn().mockResolvedValue({sent: 1});
+  await runCardNotification({...env, DB}, first, send, now, await job(first));
+  expect(send).toHaveBeenCalledOnce();
+  expect(rowsRead).toBeLessThan(50);
+});
+
+test('a full tied batch resumes after an older live claim expires', async () => {
+  const now = Date.now();
+  const tied = [];
+  for (let index = 0; index < 25; index++) {
+    tied.push(await queueDigest(`tied-${index}`, 'reader', now));
+  }
+  const unrelated = await queueDigest('unrelated', 'other', now);
+  // This job was inserted later but became eligible earlier.
+  const leased = await queueDigest('leased', 'reader', now - 1);
+  const expires = now + 60_000;
+  await env.DB.prepare('UPDATE notification_jobs SET attempts = ?2, lease_until = ?3 WHERE id = ?1')
+    .bind(leased, MAX_ATTEMPTS, new Date(expires).toISOString()).run();
+  const send = vi.fn().mockResolvedValue({sent: 1});
+  await drainCardNotifications(env, send, now);
+  expect(send).not.toHaveBeenCalled();
+  expect(await job(tied[0])).toMatchObject({attempts: 0, lease_until: null});
+  await drainCardNotifications(env, send, expires);
+  expect(send.mock.calls.map(([, input]) => input.deliveryJobId)).toEqual(tied);
+  expect(await job(leased)).toMatchObject({state: 'failed', lease_until: null, attempts: MAX_ATTEMPTS});
+  await drainCardNotifications(env, send, expires + 60_000);
+  expect(await job(unrelated)).toMatchObject({state: 'sent', attempts: 1});
+});
+
 test('two retry slots keep unrelated cards moving and order one login across workspaces and drains', async () => {
   const now = Date.now();
   const first = await queueDigest('first', 'reader', now, 'workspace-a');
