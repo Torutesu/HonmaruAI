@@ -33,6 +33,7 @@ import { harnessApi, type AppConversation } from '../utils/harness'
 import { HarnessRoomResources } from './HarnessRoomResources'
 import { closedThreadView, type ThreadSnapshot } from '../utils/threadMessageCache'
 import { channelMessageCache, mergeLatestMessages } from '../utils/channelMessageCache'
+import { listenForRoomResync } from '../utils/resync'
 import { reconcileMessage } from '../utils/messageState'
 import { ReadGuard } from '../utils/readGuard'
 import { mergeInboxRows, trackInboxRead, useReplyInboxUpdates } from '../utils/replyInboxUpdates'
@@ -3680,20 +3681,9 @@ export const ClassicList: React.FC<Props> = ({
     if (activityItems) void loadActivity()
     if (threadItems) void loadThreads()
   }
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const on = () => {
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(() => resyncNow.current(), 300)
-    }
-    window.addEventListener('honmaru:resync', on)
-    window.addEventListener('honmaru:members-changed', on)
-    return () => {
-      window.removeEventListener('honmaru:resync', on)
-      window.removeEventListener('honmaru:members-changed', on)
-      if (timer) clearTimeout(timer)
-    }
-  }, [])
+  useEffect(() => listenForRoomResync(window, () => {
+    if (cacheScope.current === messageCache) resyncNow.current()
+  }), [messageCache])
   const loadPins = async (channel: string) => {
     if (pins) { setPins(null); return }
     const readReferences = referenceRead()
