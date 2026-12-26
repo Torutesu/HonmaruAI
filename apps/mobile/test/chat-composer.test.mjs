@@ -11,12 +11,21 @@ function compile(path) {
   const fileName = fileURLToPath(new URL(path, import.meta.url))
   const { outputText } = ts.transpileModule(readFileSync(fileName, 'utf8'), {
     fileName,
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
   })
-  return new Function('exports', 'require', outputText)
+  return new Function('exports', 'require', 'fetch', outputText)
 }
 
 const defineComposer = compile('../src/components/ChatComposer.tsx')
+const defineDrafts = compile('../src/lib/drafts.ts')
+const defineApi = compile('../../../packages/core/src/api.ts')
+const apiBase = 'https://synthetic.invalid'
+
+function apiModule(fetch) {
+  const api = {}
+  defineApi(api, () => ({}), fetch)
+  return api
+}
 const chat = {}
 compile('../src/lib/chat.ts')(chat, require)
 
@@ -24,7 +33,7 @@ const jpeg = i => ({ name: i + '.jpg', type: 'image/jpeg', uri: 'file:///cache/'
 const attachCount = 10
 
 function composer({ count = attachCount, thread = 'parent', both = true } = {}) {
-  let draft = { text: 'First draft', id: 'tmp-fixture', both, files: Array.from({ length: count }, (_, i) => jpeg(i)) }
+  const initial = { text: 'First draft', id: 'tmp-fixture', both, files: Array.from({ length: count }, (_, i) => jpeg(i)) }
   const props = { org: 'workspace', channel: 'b:room', thread, sent: () => { sent++ } }
   const session = { token: 'token', orgId: props.org, me: { userId: 'user' } }
   const uploads = []
@@ -38,6 +47,7 @@ function composer({ count = attachCount, thread = 'parent', both = true } = {}) 
   let losePostResponse = false
   let onUpload
   let onPost
+  let draftStorageFails = false
   let uploaded = 0
   const hooks = []
   let index = 0
@@ -75,33 +85,56 @@ function composer({ count = attachCount, thread = 'parent', both = true } = {}) 
     },
   }
 
-  class ApiError extends Error {
-    constructor(status, message) { super(message); this.status = status }
-  }
-  class Api {
-    constructor({ token }) { this.token = token }
-    async request(path, { body, method }) {
-      assert.equal(path, '/channels/messages')
-      assert.equal(method, 'POST')
-      assert.equal(this.token(), session.token)
-      posts.push(body)
-      await onPost?.()
-      const key = JSON.stringify([body.orgId, session.me.userId, body.clientId])
-      if (messages.has(key)) return messages.get(key)
-      const attached = body.files.map(id => files.get(id))
-      if (attached.some(file => !file)) throw new ApiError(409, 'A file in this message is no longer there. Attach it again.')
-      assert(attached.every(file => file.token === session.token && file.org === body.orgId && file.channel === body.channel))
-      const message = { body, names: attached.map(({ file }) => file.name) }
-      messages.set(key, message)
-      for (const id of body.files) files.delete(id)
-      if (losePostResponse) {
-        losePostResponse = false
-        throw Error('Post response lost')
-      }
-      return message
+  const api = apiModule(async (url, { body: json, method, headers }) => {
+    const body = JSON.parse(json)
+    assert.equal(url, apiBase + '/channels/messages')
+    assert.equal(method, 'POST')
+    assert.equal(headers['x-session-token'], session.token)
+    posts.push(body)
+    const refused = await onPost?.()
+    if (refused) return refused
+    const key = JSON.stringify([body.orgId, session.me.userId, body.clientId])
+    if (messages.has(key)) return Response.json(messages.get(key))
+    const attached = body.files.map(id => files.get(id))
+    if (attached.some(file => !file)) {
+      return Response.json({ code: 'files_gone', message: 'An uploaded photo expired.' }, { status: 409 })
     }
+    assert(attached.every(file => file.token === session.token && file.org === body.orgId && file.channel === body.channel))
+    const message = { body, names: attached.map(({ file }) => file.name) }
+    messages.set(key, message)
+    for (const id of body.files) files.delete(id)
+    if (losePostResponse) {
+      losePostResponse = false
+      throw Error('Post response lost')
+    }
+    return Response.json(message)
+  })
+  session.api = new api.Api({ base: apiBase, token: () => session.token })
+  const native = new Map()
+  const store = {}
+  defineDrafts(store, () => ({
+    getItemAsync: async key => native.get(key) ?? null,
+    setItemAsync: async (key, value) => {
+      if (key.startsWith('honmaru.draft.')) {
+        assert.deepEqual(Object.keys(JSON.parse(value)).sort(), ['both', 'files', 'id', 'text'])
+        if (draftStorageFails) throw Error('SecureStore rejected the draft')
+      }
+      native.set(key, value)
+    },
+    deleteItemAsync: async key => {
+      if (draftStorageFails && key.startsWith('honmaru.draft.')) throw Error('SecureStore could not delete the draft')
+      native.delete(key)
+    },
+  }))
+  const seeded = new Set()
+  const loadDraft = (org, box) => {
+    const key = JSON.stringify([org, box])
+    if (!seeded.has(key)) {
+      seeded.add(key)
+      void store.saveDraft(org, box, JSON.stringify(initial))
+    }
+    return store.loadDraft(org, box)
   }
-  session.api = new Api({ token: () => session.token })
   const modules = {
     react,
     'react/jsx-runtime': { jsx: element, jsxs: element, Fragment: 'Fragment' },
@@ -116,7 +149,7 @@ function composer({ count = attachCount, thread = 'parent', both = true } = {}) 
       if (focused) layoutEffects.push(() => { focusCleanup?.(); focusCleanup = focusEffect() })
     } },
     'expo-crypto': { randomUUID: () => String(++random) },
-    '@honmaru/core': { Api, ApiError },
+    '@honmaru/core': api,
     '../lib/chat': chat,
     '../lib/chatFiles': {
       pick: async () => [jpeg('picked')],
@@ -134,14 +167,8 @@ function composer({ count = attachCount, thread = 'parent', both = true } = {}) 
         return id
       },
     },
-    '../lib/drafts': {
-      loadDraft: async () => draft && JSON.stringify(draft),
-      saveDraft: async (_org, _box, json) => {
-        draft = json ? JSON.parse(json) : null
-        if (draft) assert.deepEqual(Object.keys(draft).sort(), ['both', 'files', 'id', 'text'])
-      },
-    },
-    '../lib/session': { API_BASE: 'https://synthetic.invalid', useSession: () => session },
+    '../lib/drafts': { ...store, loadDraft },
+    '../lib/session': { API_BASE: apiBase, useSession: () => session },
   }
   const exports = {}
   defineComposer(exports, name => {
@@ -169,14 +196,16 @@ function composer({ count = attachCount, thread = 'parent', both = true } = {}) 
   }
   return {
     files, messages, posts, uploads, props, session, blur, focus, render,
-    savedDraft: () => draft,
+    savedDraft: async () => JSON.parse((await loadDraft(props.org, chat.draftBox(session.me.userId, props.channel, props.thread))) || 'null'),
+    visibleText: () => find(render(), x => x.type === 'TextInput')?.props.value,
+    failDraftStorage: () => { draftStorageFails = true },
     sent: () => sent,
     error: () => find(render(), x => x.props.accessibilityRole === 'alert')?.props.children,
     fail: (at, lost = false) => { failAt = at; loseUploadResponse = lost },
     losePost: () => { losePostResponse = true },
     onUpload: hook => { onUpload = hook },
     onPost: hook => { onPost = hook },
-    denyPost: () => { onPost = () => { throw new ApiError(403, 'No access') } },
+    denyPost: () => { onPost = () => Response.json({ message: 'No access' }, { status: 403 }) },
     pressSend: () => find(render(), x => x.type === 'Pressable' && x.props.children?.props?.children === 'Send').props.onPress,
     edit: text => find(render(), x => x.type === 'TextInput').props.onChangeText(text),
     toggle: both => find(render(), x => x.type === 'Switch').props.onValueChange(both),
@@ -379,5 +408,94 @@ test('a successful post finishing after refocus clears the same saved draft', as
   assert.equal(fixture.sent(), 1)
   assert.equal(fixture.posts.length, 1)
   assert.deepEqual(fixture.uploads, ['0.jpg'])
-  assert.equal(fixture.savedDraft(), null)
+  assert.equal(await fixture.savedDraft(), null)
+})
+
+test('an unrelated 409 cannot trigger a second post even with the old attachment message', async () => {
+  const fixture = composer({ count: 2 })
+  await fixture.focus()
+  fixture.fail(1)
+  await send(fixture)
+  fixture.uploads.length = 0
+  const message = 'A file in this message is no longer there. Attach it again.'
+  fixture.onPost(() => Response.json({ code: 'unrelated_conflict', message }, { status: 409 }))
+  await send(fixture)
+  assert.equal(fixture.error(), message)
+  assert.equal(fixture.posts.length, 1)
+  assert.deepEqual(fixture.uploads, ['1.jpg'])
+})
+
+test('API errors keep message and retry delay, with a code only for string codes', async () => {
+  for (const code of ['files_gone', 42, undefined]) {
+    const { Api, ApiError } = apiModule()
+    const api = new Api({
+      base: apiBase,
+      fetch: async () => Response.json({ message: 'Conflict', code }, { status: 409, headers: { 'retry-after': '12' } }),
+    })
+    await assert.rejects(api.request('/test'), error => {
+      assert(error instanceof ApiError)
+      assert.equal(error.message, 'Conflict')
+      assert.equal(error.status, 409)
+      assert.equal(error.retryAfter, 12)
+      assert.equal(error.code, typeof code === 'string' ? code : undefined)
+      return true
+    })
+  }
+})
+
+test('post success after refocus clears a sent draft even during a second upload', async () => {
+  const fixture = composer({ count: 1 })
+  await fixture.focus()
+  fixture.failDraftStorage()
+  fixture.edit('Still in memory')
+  let finishPost
+  fixture.onPost(() => new Promise(resolve => { finishPost = resolve }))
+  await send(fixture)
+  fixture.blur()
+  await fixture.focus()
+  let finishUpload
+  fixture.onUpload(() => new Promise(resolve => { finishUpload = resolve }))
+  await send(fixture)
+  finishPost()
+  await turn()
+  assert.equal(fixture.visibleText(), '')
+  assert.equal(await fixture.savedDraft(), null)
+  fixture.blur()
+  await fixture.focus()
+  assert.equal(fixture.visibleText(), '')
+  finishUpload()
+  await turn()
+  assert.equal(fixture.posts.length, 1)
+  assert.equal(fixture.sent(), 1)
+})
+
+test('post success after refocus leaves a newer edit with failed persistence intact', async () => {
+  const fixture = composer({ count: 1 })
+  await fixture.focus()
+  let finishPost
+  fixture.onPost(() => new Promise(resolve => { finishPost = resolve }))
+  await send(fixture)
+  fixture.blur()
+  await fixture.focus()
+  fixture.failDraftStorage()
+  fixture.edit('Newer edit')
+  finishPost()
+  await turn()
+  assert.equal(fixture.visibleText(), 'Newer edit')
+  assert.equal((await fixture.savedDraft()).text, 'Newer edit')
+  assert.equal(fixture.sent(), 1)
+})
+
+test('clearing a sent snapshot cannot overwrite a newer draft saved during the read', async () => {
+  const store = {}
+  defineDrafts(store, () => ({
+    getItemAsync: async () => null,
+    setItemAsync: async () => {},
+    deleteItemAsync: async () => {},
+  }))
+  await store.saveDraft('org', 'room', '{"id":"sent"}')
+  const clearing = store.clearSentChatDraft('org', 'room', 'sent')
+  await store.saveDraft('org', 'room', '{"id":"newer"}')
+  await clearing
+  assert.equal(await store.loadDraft('org', 'room'), '{"id":"newer"}')
 })

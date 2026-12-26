@@ -6,7 +6,7 @@ import { randomUUID } from 'expo-crypto'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { draftBox, sendDraft, type LocalFile } from '../lib/chat'
 import { pick, upload } from '../lib/chatFiles'
-import { loadDraft, saveDraft } from '../lib/drafts'
+import { clearSentChatDraft, loadDraft, saveDraft } from '../lib/drafts'
 import { API_BASE, useSession } from '../lib/session'
 
 interface Draft { text: string; files: LocalFile[]; both: boolean; id: string }
@@ -32,12 +32,6 @@ interface FocusedDraft {
 function clearRetry(active: FocusedDraft) {
   if (active.retry) clearTimeout(active.retry.timer)
   active.retry = undefined
-}
-
-function uploadsGone(error: unknown) {
-  // The shared API client exposes the status and message for files_gone.
-  return error instanceof ApiError && error.status === 409
-    && error.message === 'A file in this message is no longer there. Attach it again.'
 }
 
 async function sendWithUploads(
@@ -78,7 +72,7 @@ async function sendWithUploads(
       } })
       return true
     } catch (e) {
-      if (!reused || !isCurrent() || !uploadsGone(e)) throw e
+      if (!reused || !isCurrent() || !(e instanceof ApiError) || e.status !== 409 || e.code !== 'files_gone') throw e
       // The Worker rejected the stale attachments. Re-upload once with
       // the same client ID so a retry cannot create a second message.
     }
@@ -156,21 +150,18 @@ export function ChatComposer({ org, channel, thread, sent }: {
 
       if (!await sendWithUploads(active, draft, isCurrent, { token, channel, thread })) return
 
-      // The message is sent. Tidying the draft must not report it as failed.
-      try {
-        const saved = await loadDraft(org, box)
-        if (saved && JSON.parse(saved).id === draft.id) {
-          const latest = focus.current
-          if (latest?.scope === scope && latest.draft?.id === draft.id && (latest === active || !latest.busy)) {
-            writeDraft(latest, empty())
-          } else if (latest?.scope.org !== org || latest.scope.box !== box) {
-            await saveDraft(org, box, '')
-          }
+      // The message is sent. A failed storage read or write must leave the
+      // composer usable, and a late completion may only reset the sent draft.
+      await clearSentChatDraft(org, box, draft.id).catch(() => {})
+      const latest = focus.current
+      if (latest?.scope === scope) {
+        if (latest.draft?.id === draft.id) {
+          clearRetry(latest)
+          latest.draft = empty()
+          setDraft(latest.draft)
         }
-      } catch {
-        if (isCurrent()) update(empty())
+        sent()
       }
-      if (focus.current?.scope === scope) sent()
     } catch (e) {
       if (isCurrent()) setError(e instanceof Error ? e.message : 'Try again.')
     } finally {
