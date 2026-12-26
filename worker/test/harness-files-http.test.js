@@ -2,6 +2,7 @@ import {env} from 'cloudflare:test';
 import {beforeEach,test,expect} from 'vitest';
 import worker from '../src/index.js';
 import {conversationFile,workspaceFileConversation} from '../src/harness/fileConversation.js';
+import {handleFileReads} from '../src/harness/fileReadRoutes.js';
 import sql from '../workspace-files.sql?raw';
 import {createSession,upsertUser,upsertMembership} from '../src/db.js';
 const orgId='personal:file-http';let token,guest;
@@ -131,6 +132,26 @@ test('recent files page by timestamp and ID without skipping equal-time rows',as
  const invalid=encodeURIComponent(JSON.stringify({path:'a-new.txt',id:ids[1]}));
  expect((await call('/hx/files?scope=workspace&order=recent&cursor='+invalid)).status).toBe(400);
  expect((await call('/hx/files?scope=workspace&order=invalid')).status).toBe(400);
+});
+
+test('recent files seek by scope and cursor without sorting the workspace',async()=>{
+ const plans=[];
+ const db={prepare:sql=>({bind:(...args)=>({async all(){
+  const plan=await env.DB.prepare('EXPLAIN QUERY PLAN '+sql).bind(...args).all();
+  plans.push(plan.results.map(row=>row.detail).join('\n'));
+  return env.DB.prepare(sql).bind(...args).all();
+ }})})};
+ const url=new URL('https://example.test/hx/files?scope=workspace&order=recent');
+ const list=()=>handleFileReads(new Request(url),{DB:db},url,{orgId,userId:'file-human'});
+ expect((await list()).status).toBe(200);
+ url.searchParams.set('cursor',JSON.stringify({id:'file',path:'文書.txt',updatedAt:'2026-10-24T10:00:00.000Z'}));
+ expect((await list()).status).toBe(200);
+ expect(plans).toHaveLength(2);
+ for(const plan of plans){
+  expect(plan).toContain('hx_workspace_files_scoped_recent (org_id=? AND scope=?');
+  expect(plan).not.toMatch(/TEMP B-TREE.*ORDER BY/);
+ }
+ expect(plans[1]).toContain('(updated_at,id)<(?,?)');
 });
 
 test('HTTP upload origin comes from the authenticated endpoint and migration is required',async()=>{
