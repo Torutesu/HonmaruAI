@@ -25,10 +25,19 @@ const RETRY_MS = [3000, 10000, 30000, 60000]
 /// counts as not reachable, and is tried again later.
 const ME_TIMEOUT_MS = 15000
 
-function within<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), ms) })
-  return Promise.race([promise, late]).finally(() => clearTimeout(timer))
+function confirmWithTimeout(api: Api, controller: AbortController): Promise<Me> {
+  const { signal } = controller
+  let cancel: () => void
+  const stopped = new Promise<never>((_, reject) => {
+    cancel = () => reject(new Error('Session confirmation stopped'))
+    signal.addEventListener('abort', cancel)
+  })
+  // Settle our attempt even if the native fetch or response body ignores abort.
+  const timer = setTimeout(() => controller.abort(), ME_TIMEOUT_MS)
+  return Promise.race([api.me(signal), stopped]).finally(() => {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', cancel)
+  })
 }
 
 export const API_BASE: string = (Constants.expoConfig?.extra as { apiBase?: string } | undefined)?.apiBase
@@ -68,87 +77,138 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const retries = useRef(0)
-  const stopRetrying = () => {
-    if (retryTimer.current) clearTimeout(retryTimer.current)
-    retryTimer.current = null
-  }
+  const usedForegroundRetry = useRef(false)
+  const attempt = useRef<AbortController | null>(null)
+  const sessionVersion = useRef(0)
+  const storage = useRef(Promise.resolve())
+  const persist = useCallback((write: () => Promise<void>) => {
+    const result = storage.current.then(write)
+    storage.current = result.catch(() => {})
+    return result
+  }, [])
 
-  const load = useCallback(async function loadSession(next: string | null) {
-    stopRetrying()
+  const stopConfirming = useCallback(() => {
+    if (retryTimer.current !== null) clearTimeout(retryTimer.current)
+    retryTimer.current = null
+    const current = attempt.current
+    attempt.current = null
+    current?.abort()
+  }, [])
+
+  const replaceSession = useCallback((next: string | null) => {
+    const version = ++sessionVersion.current
+    stopConfirming()
+    retries.current = 0
+    usedForegroundRetry.current = false
+    setMe(null); setOrgId(null)
     client.setToken(next)
     setToken(next)
-    if (!next) { setMe(null); return }
-    const stored = await SecureStore.getItemAsync(ORG_KEY)
+    return version
+  }, [client, stopConfirming])
+
+  const confirm = useCallback(async function confirmSession(next: string) {
+    stopConfirming()
+    const current = new AbortController()
+    attempt.current = current
     try {
-      const who = await within(api.me(), ME_TIMEOUT_MS)
-      if (client.getToken() !== next) return
-      retries.current = 0
-      setMe(who)
+      const stored = await SecureStore.getItemAsync(ORG_KEY)
+      if (attempt.current !== current) return
+      const who = await confirmWithTimeout(api, current)
+      if (attempt.current !== current) return
       const orgs = who.orgs || []
       setOrgId(orgs.some((o) => o.id === stored) ? stored : (who.orgId || orgs[0]?.id || null))
-      // Signed in (just now, or still from last time): this phone gets
-      // pushes for them. Not awaited — the channels need not wait on a prompt.
+      setMe(who)
+      // The channels need not wait on a push permission prompt.
       void registerForPush(api)
     } catch (err) {
-      if (client.getToken() !== next) return
+      if (attempt.current !== current) return
       if (sessionEnded(err)) {
-        // The server no longer knows this session: signed out.
-        client.setToken(null)
-        setToken(null); setMe(null); setOrgId(null)
-        await clearDrafts()
-        await SecureStore.deleteItemAsync(TOKEN_KEY)
+        replaceSession(null)
+        await persist(async () => {
+          await SecureStore.deleteItemAsync(TOKEN_KEY)
+          await clearDrafts()
+        })
         return
       }
-      // Not reachable (yet): still signed in, in the workspace of last time,
-      // and another look shortly.
-      setOrgId((current) => current || stored)
-      const wait = RETRY_MS[Math.min(retries.current, RETRY_MS.length - 1)]
+      const delay = RETRY_MS[Math.min(retries.current, RETRY_MS.length - 1)]
       retries.current += 1
-      retryTimer.current = setTimeout(() => { if (client.getToken() === next) void loadSession(next) }, wait)
+      retryTimer.current = setTimeout(() => {
+        usedForegroundRetry.current = false
+        void confirmSession(next)
+      }, delay)
+    } finally {
+      if (attempt.current === current) attempt.current = null
     }
-  }, [api, client])
+  }, [api, persist, replaceSession, stopConfirming])
 
-  // Back in the foreground with the session not yet confirmed: look now
-  // rather than wait out the timer.
   useEffect(() => {
+    let wasBackgrounded = AppState.currentState === 'background'
     const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'background') wasBackgrounded = true
+      if (state !== 'active' || !wasBackgrounded) return
+      wasBackgrounded = false
       const saved = client.getToken()
-      if (state === 'active' && saved && retryTimer.current) {
-        retries.current = 0
-        void load(saved)
-      }
+      if (!saved || usedForegroundRetry.current || (!attempt.current && retryTimer.current === null)) return
+      // One immediate retry before returning to the normal backoff.
+      usedForegroundRetry.current = true
+      void confirm(saved)
     })
-    return () => { sub.remove(); stopRetrying() }
-  }, [client, load])
+    return () => {
+      sub.remove()
+      sessionVersion.current += 1
+      stopConfirming()
+    }
+  }, [client, confirm, stopConfirming])
 
-  // Ready as soon as the saved session is read: the screens show at once,
-  // signed in, while the server confirms it (or cannot yet be reached).
+  // The saved token can show the signed-in shell while /me confirms identity
+  // and workspace membership for the routes that require them.
   useEffect(() => {
+    let live = true
+    const version = sessionVersion.current
     void SecureStore.getItemAsync(TOKEN_KEY)
-      .then((saved) => { const loading = load(saved); setReady(true); return loading })
-      .finally(() => setReady(true))
-  }, [load])
+      .catch(() => null)
+      .then((saved) => {
+        if (!live) return
+        if (saved && version === sessionVersion.current) {
+          replaceSession(saved)
+          void confirm(saved)
+        }
+        setReady(true)
+      })
+    return () => { live = false }
+  }, [confirm, replaceSession])
 
-  useEffect(() => (token ? watchPushToken(api) : undefined), [api, token])
+  useEffect(() => (me ? watchPushToken(api) : undefined), [api, me])
 
   const value: SessionValue = {
     ready, api, token, me, orgId,
     signIn: async (next, landIn) => {
-      await SecureStore.setItemAsync(TOKEN_KEY, next)
-      if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
-      await load(next)
+      const version = replaceSession(null)
+      await persist(async () => {
+        if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
+        await SecureStore.setItemAsync(TOKEN_KEY, next)
+      })
+      if (sessionVersion.current !== version) return
+      replaceSession(next)
+      await confirm(next)
     },
     signOut: async () => {
-      stopRetrying()
-      // First, while the session can still say whose phone this was.
-      await unregisterPush(api)
-      await SecureStore.deleteItemAsync(TOKEN_KEY)
-      await SecureStore.deleteItemAsync(ORG_KEY)
-      await clearDrafts()
-      client.setToken(null)
-      setToken(null); setMe(null); setOrgId(null)
+      const previous = client.getToken()
+      replaceSession(null)
+      await persist(async () => {
+        await SecureStore.deleteItemAsync(TOKEN_KEY)
+        await SecureStore.deleteItemAsync(ORG_KEY)
+        await clearDrafts()
+        // Use the departing session for push removal after clearing it locally.
+        if (previous) await unregisterPush(new Api({ base: API_BASE, token: () => previous }))
+      })
     },
-    chooseOrg: async (next) => { await SecureStore.setItemAsync(ORG_KEY, next); setOrgId(next) },
+    chooseOrg: async (next) => {
+      if (!token || client.getToken() !== token) return
+      const version = sessionVersion.current
+      await persist(() => SecureStore.setItemAsync(ORG_KEY, next))
+      if (sessionVersion.current === version) setOrgId(next)
+    },
   }
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>
 }

@@ -48,6 +48,7 @@ node scripts/check-versions.mjs
 npm ci
 npm test --workspace @honmaru/cli
 npm test --workspace @honmaru/core
+node --test apps/mobile/test/sessionRestore.test.cjs
 npm run typecheck --workspace @honmaru/core
 npm run typecheck --workspace @honmaru/mobile
 
