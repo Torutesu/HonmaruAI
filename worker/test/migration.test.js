@@ -200,7 +200,7 @@ test("a deploy onto a database predating the invite ref still succeeds", async (
   expect(idx).toBeTruthy();
 });
 
-test("thread paging indexes are created after upgrading a pre-thread messages table", async () => {
+test("thread paging and live pin indexes are created after upgrading a pre-thread messages table", async () => {
   await env.DB.exec("DROP TABLE channel_messages");
   await env.DB.exec(`CREATE TABLE channel_messages (
     id TEXT PRIMARY KEY, org_id TEXT NOT NULL, channel TEXT NOT NULL,
@@ -209,13 +209,22 @@ test("thread paging indexes are created after upgrading a pre-thread messages ta
   )`.replace(/\n/g, " "));
   await env.DB.exec("INSERT INTO channel_messages(id,org_id,channel,body,created_at) VALUES('legacy-root','legacy-org','b:general','Keep this message','2026-01-01')");
   await applyDeploy(env.DB);
+  await env.DB.exec("UPDATE channel_messages SET pinned_at='2026-01-02' WHERE org_id='legacy-org' AND id='legacy-root'");
+  await env.DB.exec("DROP INDEX idx_channel_pins");
   await applyDeploy(env.DB);
-  expect(await env.DB.prepare("SELECT body,parent_id,deleted_at,content_version FROM channel_messages WHERE id='legacy-root'").first())
-    .toEqual({body:'Keep this message',parent_id:null,deleted_at:null,content_version:0});
+  expect(await env.DB.prepare("SELECT body,parent_id,pinned_at,deleted_at,content_version FROM channel_messages WHERE id='legacy-root'").first())
+    .toEqual({body:'Keep this message',parent_id:null,pinned_at:'2026-01-02',deleted_at:null,content_version:0});
   const index = await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_channel_thread_page'").first();
   expect(index.sql).toContain("WHERE deleted_at IS NULL");
   const plan = await env.DB.prepare("EXPLAIN QUERY PLAN SELECT id FROM channel_messages WHERE org_id='legacy-org' AND parent_id='legacy-root' AND deleted_at IS NULL ORDER BY created_at DESC,rowid DESC LIMIT 51").all();
   expect(plan.results.map(row => row.detail).join(' ')).toContain('idx_channel_thread_page');
+
+  const pinPlan = await env.DB.prepare(`EXPLAIN QUERY PLAN SELECT id FROM channel_messages
+    WHERE org_id='legacy-org' AND channel='b:general' AND pinned_at IS NOT NULL AND deleted_at IS NULL
+    ORDER BY pinned_at DESC, created_at ASC, rowid ASC LIMIT 50`).all();
+  const pinPlanDetails = pinPlan.results.map(row => row.detail).join(" ");
+  expect(pinPlanDetails).toContain("idx_channel_pins");
+  expect(pinPlanDetails).not.toContain("TEMP B-TREE");
 });
 
 test("adding webhook execution attribution preserves existing teammate runs", async () => {

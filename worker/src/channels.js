@@ -469,14 +469,15 @@ export async function listThread(db, orgId, key, parentId, viewerLogin, view, me
   return { parent: head, replies, ...(page ? { more, nextCursor } : {}) };
 }
 
-/// Pinned messages in a channel, newest pin first.
+/// Pinned messages in a channel, newest pin first. Keep the original room
+/// scan order (send time, then rowid) for pins with the same timestamp.
 export async function listPins(db, orgId, key, viewerLogin, view, members) {
   const { results } = await db
     .prepare(
       `SELECT m.*, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name FROM channel_messages m
          LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND m.channel = ?2 AND m.pinned_at IS NOT NULL AND m.deleted_at IS NULL
-        ORDER BY m.pinned_at DESC LIMIT 50`
+        ORDER BY m.pinned_at DESC, m.created_at ASC, m.rowid ASC LIMIT 50`
     )
     .bind(orgId, key)
     .all();
