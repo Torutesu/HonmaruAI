@@ -155,6 +155,15 @@ export async function listMembersForClient(db, orgId, viewerId) {
   })));
 }
 
+/// Team uses member refs for its controls and needs the guest's channel list.
+export async function listTeamMembersForClient(db, orgId, viewerId) {
+  const members = await listMembers(db, orgId, viewerId);
+  return members.map(({ ref, name, role, title, mine, avatarUrl, joinedVia, channels }) => ({
+    ref, name, role, title, mine, avatarUrl, joinedVia,
+    ...(channels === undefined ? {} : { channels }),
+  }));
+}
+
 /// The condition on a write that takes an owner away (?1 the workspace, ?2
 /// the owner): that they are still one, and somebody else is too.
 const ANOTHER_OWNER = " AND role = 'owner' AND EXISTS (SELECT 1 FROM memberships o WHERE o.org_id = ?1 AND LOWER(TRIM(o.role))='owner' AND o.user_github_id != ?2)";
