@@ -2,6 +2,7 @@ import {SELF, env} from "cloudflare:test";
 import { fetchMock } from "./helpers/fetch-mock.js";
 import { beforeEach, afterEach, expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
+import worker from "../src/index.js";
 import { joined, message } from "./helpers.js";
 import { businessSlug } from "../src/db.js";
 import { routeInstruction, buildAgentTools, matchBusiness } from "../src/routing.js";
@@ -31,6 +32,98 @@ beforeEach(() => fetchMock.activate());
 afterEach(() => fetchMock.assertNoPendingInterceptors());
 
 const headers = (token) => ({ "content-type": "application/json", "x-session-token": token });
+const archivedUrl = `https://example.com/businesses/archived?orgId=${encodeURIComponent(ORG)}`;
+
+function fetchArchived(token, prepare = env.DB.prepare.bind(env.DB)) {
+  const db = new Proxy(env.DB, { get(target, key) {
+    if (key === "prepare") return prepare;
+    const value = target[key];
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  return worker.fetch(new Request(archivedUrl, { headers: token ? headers(token) : {} }),
+    { ...env, DB: db }, { waitUntil() {} });
+}
+
+test("archived channels preserve public, private, guest and tombstone visibility", async () => {
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO businesses (org_id, slug, name, created_at, private, archived_at) VALUES
+      (?1, 'public', 'Public', '2026-01-01', 0, '2026-01-05'),
+      (?1, 'joined', 'Joined', '2026-01-01', 1, '2026-01-04'),
+      (?1, 'foreign-member', 'Other workspace only', '2026-01-01', 1, '2026-01-03'),
+      (?1, 'deleted', 'Deleted', '2026-01-01', 1, '2026-01-02'),
+      (?1, 'active', 'Active', '2026-01-01', 0, NULL),
+      ('other', 'foreign-public', 'Foreign', '2026-01-01', 0, '2026-01-06')`).bind(ORG),
+    env.DB.prepare(`INSERT INTO conversation_members (org_id, channel, login, added_at) VALUES
+      (?1, 'b:joined', 'member', '2026-01-01'),
+      (?1, 'b:deleted', 'member', '2026-01-01'),
+      ('other', 'b:foreign-member', 'member', '2026-01-01')`).bind(ORG),
+    env.DB.prepare(`INSERT INTO hx_room_access (org_id, channel, version, deleted_at) VALUES
+      (?1, 'b:deleted', 1, '2026-01-05'),
+      (?1, 'b:public', 1, '2026-01-05'),
+      ('other', 'b:joined', 1, '2026-01-05')`).bind(ORG),
+  ]);
+  const publicRoom = { slug: "public", name: "Public", private: false, archivedAt: "2026-01-05" };
+  const joinedRoom = { slug: "joined", name: "Joined", private: true, archivedAt: "2026-01-04" };
+  expect(await (await fetchArchived(memberToken)).json()).toEqual({ channels: [publicRoom, joinedRoom] });
+  expect(await (await fetchArchived(ownerToken)).json()).toEqual({ channels: [publicRoom] });
+  expect((await fetchArchived(outsiderToken)).status).toBe(403);
+  expect((await fetchArchived()).status).toBe(401);
+
+  const setRole = env.DB.prepare("UPDATE memberships SET role = ?2 WHERE org_id = ?1 AND user_github_id = '6102'");
+  await setRole.bind(ORG, "\tGuEsT\n").run();
+  expect(await (await fetchArchived(memberToken)).json()).toEqual({ channels: [publicRoom] });
+  await setRole.bind(ORG, "member").run();
+  await env.DB.prepare("DELETE FROM conversation_members WHERE org_id = ?1 AND channel = 'b:joined' AND login = 'member'").bind(ORG).run();
+  expect(await (await fetchArchived(memberToken)).json()).toEqual({ channels: [publicRoom] });
+});
+
+test("archived channels cap candidates before filtering with one room read", async () => {
+  await env.DB.batch([
+    env.DB.prepare(`WITH RECURSIVE rooms(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM rooms WHERE n < 200)
+      INSERT INTO businesses (org_id, slug, name, created_at, private, archived_at)
+      SELECT ?1, 'room-' || n, 'Room ' || n, '2026-01-01', n BETWEEN 1 AND 199, printf('%03d', n) FROM rooms`).bind(ORG),
+    env.DB.prepare(`INSERT INTO conversation_members (org_id, channel, login, added_at)
+      VALUES (?1, 'b:room-199', 'member', '2026-01-01')`).bind(ORG),
+  ]);
+  const roomReads = [];
+  const response = await fetchArchived(memberToken, (sql) => {
+    if (/\bFROM (businesses|conversation_members|hx_room_access)\b/i.test(sql)) roomReads.push(sql);
+    return env.DB.prepare(sql);
+  });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ channels: [
+    { slug: "room-200", name: "Room 200", private: false, archivedAt: "200" },
+    { slug: "room-199", name: "Room 199", private: true, archivedAt: "199" },
+  ] });
+  expect(roomReads).toHaveLength(1);
+});
+
+test.each(["revocation", "failure"])("archived channels close on permission %s at the room read", async (scenario) => {
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO businesses (org_id, slug, name, created_at, private, archived_at) VALUES
+      (?1, 'joined', 'Joined', '2026-01-01', 1, '2026-01-03'),
+      (?1, 'public', 'Public', '2026-01-01', 0, '2026-01-02')`).bind(ORG),
+    env.DB.prepare(`INSERT INTO conversation_members (org_id, channel, login, added_at)
+      VALUES (?1, 'b:joined', 'member', '2026-01-01')`).bind(ORG),
+  ]);
+  const response = await fetchArchived(memberToken, (sql) => {
+    const statement = env.DB.prepare(sql);
+    if (!/\bFROM businesses\b[\s\S]*archived_at IS NOT NULL/.test(sql)) return statement;
+    return { bind: (...params) => ({ all: async () => {
+      if (scenario === "failure") throw new Error("Injected archive read failure");
+      await env.DB.prepare("DELETE FROM memberships WHERE org_id = ?1 AND user_github_id = '6102'").bind(ORG).run();
+      return statement.bind(...params).all();
+    } }) };
+  });
+  if (scenario === "failure") {
+    expect(response.status).toBe(500);
+    expect(await response.json()).not.toHaveProperty("channels");
+  } else {
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ channels: [] });
+  }
+});
+
 
 test("a slug is the name, folded, in any script", () => {
   expect(businessSlug("Hotel 本丸")).toBe("hotel-本丸");
