@@ -22,7 +22,7 @@ async function threadCandidates(db,orgId,userId,input){
  if(roomSlugs.size){
   // Business sources require a persisted, non-deleted Room and a current
   // non-guest workspace member. Read the Room and its grants together.
-  const {results:rooms=[]}=await db.prepare(`
+  const roomQuery=db.prepare(`
     SELECT b.slug,b.private,EXISTS(
       SELECT 1 FROM conversation_members c
       WHERE c.org_id=b.org_id AND c.channel='b:'||b.slug AND c.login=u.login
@@ -36,7 +36,13 @@ async function threadCandidates(db,orgId,userId,input){
         SELECT 1 FROM hx_room_access r
         WHERE r.org_id=b.org_id AND r.channel='b:'||b.slug AND r.deleted_at IS NOT NULL
       )
-  `).bind(orgId,String(userId),JSON.stringify([...roomSlugs])).all().catch(()=>({results:[]}));
+  `).bind(orgId,String(userId),JSON.stringify([...roomSlugs]));
+  const readRooms=async()=>{
+   const result=await roomQuery.all();
+   return result?.success!==false&&Array.isArray(result?.results)?result.results:null;
+  };
+  const rooms=await readRooms().catch(()=>null)??await readRooms().catch(()=>null);
+  if(!rooms)return {error:'Could not load source threads. Try refreshing.',status:503};
   for(const room of rooms)access.set(`b:${room.slug}`,!room.private||room.roomMember===1);
  }
  for(const root of page){

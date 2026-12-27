@@ -107,26 +107,63 @@ test('source picker preserves Room and non-Room permissions in a workspace with 
   expect((await getSource()).status).toBe(403);
 });
 
-test.each(['fails', 'returns no rows'])('source picker denies Room candidates when the permission read %s', async outcome => {
+async function seedRoomAndDm() {
   await env.DB.batch([room('private', 1), join('b:private'), root('private', 'b:private'), root('dm', 'dm:peer|picker')]);
-  const db = {
+}
+
+function withRoomRead(read) {
+  return {
     prepare(sql) {
       const query = env.DB.prepare(sql);
       if (!/\bFROM businesses\b/i.test(sql)) return query;
-      return { bind: () => ({
-        async all() {
-          if (outcome === 'fails') throw new Error('Room read interrupted');
-          return { results: [] };
-        },
-        async first() {
-          if (outcome === 'fails') throw new Error('Room read interrupted');
-          return null;
-        },
-      }) };
+      return { bind: (...args) => ({ all: () => read(query.bind(...args)) }) };
     },
     batch: statements => env.DB.batch(statements),
   };
+}
+
+test.each([false, true])('source picker retries once and reads current access after an interruption (revoked: %s)', async revoked => {
+  await seedRoomAndDm();
+  let reads = 0;
+  const db = withRoomRead(async query => {
+    if (++reads === 1) {
+      if (revoked) await statement("DELETE FROM conversation_members WHERE org_id=?1 AND channel='b:private' AND login='picker'", orgId).run();
+      throw new Error('Room read interrupted');
+    }
+    return query.all();
+  });
+  const response = await getSource(db);
+  expect(response.status).toBe(200);
+  expect((await response.json()).candidates.map(row => row.id)).toEqual(revoked ? ['dm'] : ['dm', 'private']);
+  expect(reads).toBe(2);
+});
+
+test('source picker reports a persistent failure without returning a partial page and recovers on refresh', async () => {
+  await seedRoomAndDm();
+  let reads = 0;
+  const db = withRoomRead(async () => {
+    reads++;
+    throw new Error('Room read interrupted');
+  });
+  const response = await getSource(db);
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ message: 'Could not load source threads. Try refreshing.' });
+  expect(reads).toBe(2);
+
+  const refreshed = await getSource();
+  expect(refreshed.status).toBe(200);
+  expect((await refreshed.json()).candidates.map(row => row.id)).toEqual(['dm', 'private']);
+});
+
+test('source picker treats a successful empty Room read as a denial without retrying', async () => {
+  await seedRoomAndDm();
+  let reads = 0;
+  const db = withRoomRead(async () => {
+    reads++;
+    return { results: [] };
+  });
   const response = await getSource(db);
   expect(response.status).toBe(200);
   expect((await response.json()).candidates.map(row => row.id)).toEqual(['dm']);
+  expect(reads).toBe(1);
 });
