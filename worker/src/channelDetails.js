@@ -83,6 +83,7 @@ const GALLERY_CANDIDATE_LIMIT = 256;
 // Try the sparse lookup only when the whole candidate set fits. Cap both
 // index reads before filtering by time or checking for live replies, so a
 // room full of hidden replies or orphaned claims also costs a bounded read.
+// Start with row IDs so rooms over the cap skip loading file rows.
 async function sparseSharedRows(db, orgId, key, size, cursor) {
   try {
     const { results } = await db.prepare(`
@@ -91,7 +92,7 @@ async function sparseSharedRows(db, orgId, key, size, cursor) {
         WHERE m.org_id=?1 AND m.channel=?2 AND instr(m.body, '://') > 0
         LIMIT ${GALLERY_CANDIDATE_LIMIT + 1}
       ), claimed AS MATERIALIZED (
-        SELECT f.message_id FROM message_files f INDEXED BY idx_gallery_claimed_files
+        SELECT f.rowid AS file_rowid FROM message_files f INDEXED BY idx_gallery_claimed_files
         WHERE f.org_id=?1 AND f.channel=?2 AND +f.message_id IS NOT NULL
         LIMIT ${GALLERY_CANDIDATE_LIMIT + 1}
       ), bounds AS MATERIALIZED (
@@ -100,7 +101,9 @@ async function sparseSharedRows(db, orgId, key, size, cursor) {
       ), candidates AS (
         SELECT position FROM links WHERE (SELECT complete FROM bounds)
         UNION
-        SELECT m.rowid FROM claimed CROSS JOIN channel_messages m ON m.id=claimed.message_id
+        SELECT m.rowid FROM claimed
+        CROSS JOIN message_files f ON f.rowid=claimed.file_rowid AND f.org_id=?1 AND f.channel=?2
+        CROSS JOIN channel_messages m ON m.id=f.message_id
         WHERE (SELECT complete FROM bounds) AND m.org_id=?1 AND m.channel=?2
       ), hits AS (
         SELECT m.rowid AS position, m.id, m.parent_id, m.created_at, m.author_login, m.kind, m.body, 1 AS shared

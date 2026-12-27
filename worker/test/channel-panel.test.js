@@ -362,7 +362,7 @@ test("a gallery page with a cursor keeps reading past filtered links until it ho
   expect(first.nextCursor).toBeNull();
 });
 
-test.each(["missing index", "many claims", "many links"])("a gallery keeps paging at the scan limit with %s", async (condition) => {
+test.each(["missing link index", "missing file index", "many claims", "many links"])("a gallery keeps paging at the scan limit with %s", async (condition) => {
   const { sharedItems, SHARED_SCAN_LIMIT } = await import("../src/channelDetails.js");
   const channel = "b:cafe";
   const base = Date.UTC(2026, 8, 1);
@@ -372,8 +372,10 @@ test.each(["missing index", "many claims", "many links"])("a gallery keeps pagin
     INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at)
     SELECT 'talk-' || n,?1,?2,'toru','plain text',?3 FROM seq`)
     .bind(ORG, channel, new Date(base + 1000).toISOString(), SHARED_SCAN_LIMIT + 5).run();
-  if (condition === "missing index") {
-    await env.DB.exec("DROP INDEX IF EXISTS idx_gallery_message_links");
+  if (condition === "missing link index") {
+    await env.DB.exec("DROP INDEX idx_gallery_message_links");
+  } else if (condition === "missing file index") {
+    await env.DB.exec("DROP INDEX idx_gallery_claimed_files");
   } else if (condition === "many claims") {
     await env.DB.prepare(`${seq}
       INSERT INTO message_files(id,org_id,channel,message_id,uploader,name,type,size,created_at)

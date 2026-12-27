@@ -717,4 +717,4 @@ CREATE INDEX IF NOT EXISTS idx_share_tokens_session ON share_tokens(session);
 
 -- Bounded gallery lookup after an empty message window.
 CREATE INDEX IF NOT EXISTS idx_gallery_message_links ON channel_messages(org_id, channel) WHERE instr(body, '://') > 0;
-CREATE INDEX IF NOT EXISTS idx_gallery_claimed_files ON message_files(org_id, channel, message_id) WHERE +message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_gallery_claimed_files ON message_files(org_id, channel) WHERE +message_id IS NOT NULL;
