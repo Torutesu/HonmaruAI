@@ -122,6 +122,18 @@ export async function expireGatewayJobs(db, at = now(), env = null) {
   return result;
 }
 
+function ordinaryHistoryView(row) {
+  if (row.app_scoped !== 0 || row.workflow_activated !== 0) return null;
+  try {
+    const payload = JSON.parse(row.payload);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        payload.nativeBrowserAction === true || payload.workflowProgram === true) return null;
+    return jobView(row);
+  } catch {
+    return null;
+  }
+}
+
 export async function handleGateways(request, env, url, input) {
   const parts = url.pathname.split('/').filter(Boolean);
   const db = env.DB;
@@ -520,8 +532,21 @@ export async function handleGateways(request, env, url, input) {
       return failure('Method not allowed.', 405);
     }
     if (request.method === 'GET') {
-      const { results } = await db.prepare('SELECT * FROM hx_gateway_jobs WHERE org_id = ?1 AND created_by = ?2 ORDER BY created_at DESC LIMIT 100').bind(orgId, me).all();
-      const jobs=[]; for(const row of results||[]) {const r=await readExecution(db,orgId,me,row.id);if(!r.error)jobs.push(r.job);} return json({jobs});
+      // Read scope and activation alongside the job so ordinary history needs no per-job lookups.
+      const { results } = await db.prepare(`SELECT j.id, j.gateway_id, j.status, j.created_at, j.started_at,
+        j.finished_at, j.result, j.payload,
+        EXISTS (SELECT 1 FROM hx_app_action_jobs a WHERE a.org_id=j.org_id AND a.job_id=j.id) AS app_scoped,
+        EXISTS (SELECT 1 FROM hx_workflow_activations a WHERE a.org_id=j.org_id AND a.job_id=j.id) AS workflow_activated
+        FROM hx_gateway_jobs j WHERE j.org_id=?1 AND j.created_by=?2 ORDER BY j.created_at DESC LIMIT 100`)
+        .bind(orgId, me).all();
+      const jobs = [];
+      for (const row of results || []) {
+        const job = ordinaryHistoryView(row) ?? (await readExecution(db, orgId, me, row.id)).job;
+        if (job) jobs.push(job);
+      }
+      // Check workspace access after any scoped reads have finished.
+      if (jobs.length && !(await allowed(db, orgId, me, 'harness.build'))) return json({ jobs: [] });
+      return json({ jobs });
     }
     if (request.method !== 'POST') return failure('Method not allowed.', 405);
     const result = await enqueueExecution(db, orgId, me, input);

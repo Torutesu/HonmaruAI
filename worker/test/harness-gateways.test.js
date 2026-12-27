@@ -52,6 +52,108 @@ test('registration is admin-only and stores only a hash; logs belong to requeste
     expect((await (await api('GET', '/jobs', session)).json()).jobs).toEqual([]);
   }
 });
+
+const historyRequest = () => new Request(`https://example.com/gateways/jobs?orgId=${orgId}`, {
+  headers: { 'x-session-token': member },
+});
+
+function historyJob(gatewayId, id, createdAt, { payload = '{}', user = '9502', org = orgId } = {}) {
+  return env.DB.prepare(`INSERT INTO hx_gateway_jobs
+    (id, org_id, gateway_id, created_by, request_id, payload, status, result, created_at, runtime_log, runtime_log_at)
+    VALUES (?1, ?2, ?3, ?4, ?1, ?5, 'succeeded', '{"exitCode":0}', ?6, 'app log', 42)`)
+    .bind(id, org, gatewayId, user, payload, createdAt);
+}
+
+test.each([0, 1, 101])('history reads %i ordinary jobs with one history query', async (count) => {
+  const { gateway } = await node();
+  const ownIds = Array.from({ length: count }, (_, i) => `ordinary-${i}`);
+  await env.DB.batch([
+    ...ownIds.map((id, i) => historyJob(gateway.id, id, i)),
+    historyJob(gateway.id, 'other-creator', count, { user: '9503' }),
+    historyJob(gateway.id, 'other-workspace', count, { org: 'other-workspace' }),
+  ]);
+  let reads = 0;
+  const DB = {
+    prepare(sql) {
+      if (/\bFROM\s+(hx_gateway_jobs|hx_app_action_jobs|hx_workflow_activations)\b/i.test(sql)) reads++;
+      return env.DB.prepare(sql);
+    },
+    batch(statements) { return env.DB.batch(statements); },
+  };
+
+  const response = await worker.fetch(historyRequest(), { ...env, DB }, { waitUntil() {} });
+  expect(response.status).toBe(200);
+  const { jobs } = await response.json();
+  expect(jobs.map(job => job.id)).toEqual(ownIds.reverse().slice(0, 100));
+  expect(jobs.every(job => job.result.exitCode === 0 && !('runtimeLog' in job))).toBe(true);
+  expect(reads).toBe(1);
+});
+
+test('history preserves mixed ordering and drops revoked, orphaned and malformed jobs', async () => {
+  const { gateway } = await node();
+  const context = await browserConversation();
+  await env.DB.batch([
+    historyJob(gateway.id, 'ordinary', 1),
+    historyJob(gateway.id, 'app', 2),
+    historyJob(gateway.id, 'bad-json', 3, { payload: '{' }),
+    historyJob(gateway.id, 'workflow', 4, { payload: JSON.stringify({ context: { roomId: context.channel } }) }),
+    historyJob(gateway.id, 'no-activation', 5, { payload: '{"workflowProgram":true}' }),
+    historyJob(gateway.id, 'null-payload', 6, { payload: 'null' }),
+    historyJob(gateway.id, 'legacy-payload', 7, { payload: 'false' }),
+    env.DB.prepare(`INSERT INTO hx_apps (id, org_id, name, table_id, definition, created_by, created_at, updated_at)
+      VALUES ('history-app', ?1, 'History', 'table', '{}', '9501', 'now', 'now')`).bind(orgId),
+    env.DB.prepare(`INSERT INTO hx_app_access (org_id, app_id, visibility, version, room_channel)
+      VALUES (?1, 'history-app', 'private', 1, ?2)`).bind(orgId, context.channel),
+    env.DB.prepare(`INSERT INTO hx_app_action_jobs (org_id, app_id, job_id, action_name, action_version, created_by)
+      VALUES (?1, 'history-app', 'app', 'test', 1, '9502')`).bind(orgId),
+    env.DB.prepare(`INSERT INTO hx_workflow_runs (id, org_id, workflow_id, trigger, status, log, started_at)
+      VALUES ('history-run', ?1, 'history-workflow', 'manual', 'succeeded', '[]', 'now')`).bind(orgId),
+    env.DB.prepare(`INSERT INTO hx_workflow_run_definitions (run_id, org_id, definition, created_at)
+      VALUES ('history-run', ?1, '{"steps":[]}', 'now')`).bind(orgId),
+    env.DB.prepare(`INSERT INTO hx_workflow_activations (org_id, job_id, run_id, node_id, node_owner, node_attempt)
+      VALUES (?1, 'workflow', 'history-run', 'program', 'worker', 1)`).bind(orgId),
+  ]);
+
+  const { jobs } = await (await api('GET', '/jobs', member)).json();
+  expect(jobs.map(job => job.id)).toEqual(['legacy-payload', 'workflow', 'app', 'ordinary']);
+  expect(jobs.filter(job => 'runtimeLog' in job)).toEqual([
+    expect.objectContaining({ id: 'app', runtimeLog: 'app log', runtimeLogAt: 42 }),
+  ]);
+  expect((await (await api('GET', '/jobs', other)).json()).jobs).toEqual([]);
+
+  await env.DB.prepare("UPDATE businesses SET private=1 WHERE org_id=?1 AND slug='browser-work'").bind(orgId).run();
+  const afterRevocation = await (await api('GET', '/jobs', member)).json();
+  expect(afterRevocation.jobs.map(job => job.id)).toEqual(['legacy-payload', 'ordinary']);
+});
+
+test('history rechecks workspace access after reading ordinary rows', async () => {
+  const { gateway } = await node();
+  await historyJob(gateway.id, 'ordinary', 1).run();
+  const DB = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!/\bFROM\s+hx_gateway_jobs\b[\s\S]*\bLIMIT 100\b/i.test(sql)) return statement;
+      return {
+        bind(...args) {
+          return {
+            async all() {
+              const rows = await statement.bind(...args).all();
+              await env.DB.prepare("UPDATE memberships SET role='guest' WHERE org_id=?1 AND user_github_id='9502'")
+                .bind(orgId).run();
+              return rows;
+            },
+          };
+        },
+      };
+    },
+    batch(statements) { return env.DB.batch(statements); },
+  };
+
+  const response = await worker.fetch(historyRequest(), { ...env, DB }, { waitUntil() {} });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ jobs: [] });
+});
+
 test('claim is exclusive, submissions idempotent, finish rejects replay and wrong node', async () => {
   const { gateway, token } = await node();
   const second = await node();
@@ -163,12 +265,14 @@ test('native browser actions require explicit Harness Agent opt-in and the selec
  expect(await claim(token)).toBeNull();
  const running=await claim(token,['browser-action-v1']);
  expect(running.id).toBe(queued.job.id);
+ expect((await (await api('GET', '/jobs', member)).json()).jobs.map(job=>job.id)).toEqual([running.id]);
  expect((await api('POST',`/jobs/${running.id}/browser-action`,null,{lease:running.lease},token)).status).toBe(200);
  await env.DB.prepare('UPDATE hx_agent_profiles SET native_browser_enabled=0 WHERE org_id=?1 AND agent_id=?2').bind(orgId,agentId).run();
  expect((await api('POST',`/jobs/${running.id}/browser-action`,null,{lease:running.lease},token)).status).toBe(403);
  expect(await env.DB.prepare('SELECT status,result,lease_hash FROM hx_gateway_jobs WHERE id=?1').bind(running.id).first()).toMatchObject({status:'failed',lease_hash:null,result:JSON.stringify({status:'failed',stdout:'',stderr:'Browser access was revoked while this execution was running.',exitCode:1})});
  expect((await api('POST',`/jobs/${running.id}/finish`,null,{lease:running.lease,status:'succeeded',stdout:'{}',exitCode:0},token)).status).toBe(409);
  expect((await api('GET',`/jobs/${running.id}`,member)).status).toBe(404);
+ expect((await (await api('GET', '/jobs', member)).json()).jobs).toEqual([]);
  await env.DB.prepare('UPDATE hx_agent_profiles SET native_browser_enabled=1 WHERE org_id=?1 AND agent_id=?2').bind(orgId,agentId).run();
  const cancellable=await enqueueNativeBrowserAction(env.DB,orgId,'9502',{agentId,browserContext:context,browserAction:{type:'screenshot'}});
  expect((await api('POST',`/jobs/${cancellable.job.id}/cancel`,member)).status).toBe(200);
