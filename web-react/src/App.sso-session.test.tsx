@@ -19,7 +19,7 @@ import App from './App'
 afterEach(()=>vi.unstubAllGlobals())
 function storage(){
  const values=new Map([['sessionToken','old'],['userId','alice'],['orgId','org'],['host','api.test']])
- return {values,getItem:(key:string)=>values.get(key)||null,setItem:(key:string,value:string)=>values.set(key,value),removeItem:(key:string)=>values.delete(key)}
+ return {values,getItem:(key:string)=>values.get(key)??null,setItem:(key:string,value:string)=>values.set(key,value),removeItem:(key:string)=>values.delete(key)}
 }
 function globals(store:ReturnType<typeof storage>,hash:string,fetcher:typeof fetch){
  const location={hash,protocol:'http:',pathname:'/',search:'',href:'http://app.test/'}
@@ -32,11 +32,96 @@ function globals(store:ReturnType<typeof storage>,hash:string,fetcher:typeof fet
  return {w,location}
 }
 
+test.each([
+  ['org', 'org', false],
+  ['removed', 'first', true],
+  ['removed', '', false],
+])('restores workspace %s to %s, with legacy response = %s', async (saved, expected, legacy) => {
+  const store = storage()
+  store.setItem('orgId', saved)
+  const orgs = expected ? [{id:'first'}, {id:'org'}] : []
+  const fetcher = vi.fn(async (_url: string) => Response.json(legacy
+    ? {login:'alice', orgId:'org', locale:'en', orgs:orgs.map(org => ({...org, name:'Workspace'}))}
+    : {login:'alice', orgs}))
+  globals(store, '#/feed', fetcher as unknown as typeof fetch)
+  let tree!: ReturnType<typeof create>
+  await act(async () => { tree = create(<App/>) })
+  try {
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname + new URL(url).search))
+      .toEqual(['/me?view=restore', '/me'])
+    expect(store.getItem('orgId')).toBe(expected)
+  } finally {
+    act(() => tree.unmount())
+  }
+})
+
+test('retries a dropped session restore without clearing the saved sign-in', async () => {
+  const store = storage()
+  let drop!: (error: Error) => void
+  const pending = new Promise<Response>((_resolve, reject) => { drop = reject })
+  const fetcher = vi.fn(async (_url: string) => Response.json({login:'alice', orgs:[{id:'org'}]}))
+    .mockReturnValueOnce(pending)
+  globals(store, '#/feed', fetcher as unknown as typeof fetch)
+  let tree!: ReturnType<typeof create>
+  await act(async () => { tree = create(<App/>) })
+  try {
+    expect(tree.root.findByProps({role:'status'}).children).toContain('Loading…')
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['http://api.test/me?view=restore'])
+    await act(async () => { drop(new Error('connection dropped')) })
+    expect(store.getItem('sessionToken')).toBe('old')
+    await act(async () => { tree.root.findByType('button').props.onClick() })
+    expect(JSON.stringify(tree.toJSON())).toContain('dashboard:')
+  } finally {
+    act(() => tree.unmount())
+  }
+})
+
+test('a delayed restore is ignored when another tab switches accounts', async () => {
+  const store = storage()
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const fetcher = vi.fn(async (_url: string) => Response.json({login:'bob', orgs:[{id:'next'}]}))
+    .mockReturnValueOnce(pending)
+  const {w} = globals(store, '#/feed', fetcher as unknown as typeof fetch)
+  let tree!: ReturnType<typeof create>
+  await act(async () => { tree = create(<App/>) })
+  try {
+    await act(async () => {
+      store.setItem('sessionToken', 'new')
+      store.setItem('userId', 'bob')
+      store.setItem('orgId', 'next')
+      w.dispatchEvent(Object.assign(new Event('storage'), {key:'sessionToken', newValue:'new'}))
+    })
+    await act(async () => { finish(Response.json({login:'alice', orgs:[{id:'org'}]})) })
+    expect(store.getItem('sessionToken')).toBe('new')
+    expect(store.getItem('userId')).toBe('bob')
+    expect(store.getItem('orgId')).toBe('next')
+  } finally {
+    act(() => tree.unmount())
+  }
+})
+
+test.each([401, 409])('restore refusal %s clears the expired sign-in', async status => {
+  const store = storage()
+  const fetcher = vi.fn(async () => new Response(null, {status}))
+  globals(store, '#/feed', fetcher as unknown as typeof fetch)
+  let tree!: ReturnType<typeof create>
+  await act(async () => { tree = create(<App/>) })
+  try {
+    expect(store.getItem('sessionToken')).toBeNull()
+    expect(store.getItem('userId')).toBeNull()
+    expect(store.getItem('orgId')).toBeNull()
+    expect(JSON.stringify(tree.toJSON())).toContain('welcome')
+  } finally {
+    act(() => tree.unmount())
+  }
+})
+
 test('an SSO callback started by a different account does not exchange or replace the current account',async()=>{
  const store=storage()
  await bindSsoStart(store as unknown as Storage)
  store.values.set('sessionToken','new');store.values.set('userId','bob')
- const fetcher=vi.fn(async (url:string)=>({ok:true,status:200,json:async()=>url.endsWith('/me')?{login:'bob',orgs:[{id:'org'}]}:{}}))
+ const fetcher=vi.fn(async ()=>Response.json({login:'bob',orgs:[{id:'org'}]}))
  globals(store,'#/sso/done?code=old-code',fetcher as unknown as typeof fetch)
  let tree!:ReturnType<typeof create>
  await act(async()=>{tree=create(<App/>);await new Promise(resolve=>setTimeout(resolve,20))})

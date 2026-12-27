@@ -216,7 +216,7 @@ function AccountApp() {
     // not acted on: the request keeps waiting).
     const asked = Date.now()
     const slow = setTimeout(() => { if (!answered) void connectionFailed('http', httpBase(savedHost), 'timeout', asked) }, 15_000)
-    fetch(`${httpBase(savedHost)}/me`, { headers: { 'x-session-token': savedToken }, signal: controller.signal })
+    fetch(`${httpBase(savedHost)}/me?view=restore`, { headers: { 'x-session-token': savedToken }, signal: controller.signal })
       .then(async (response) => {
         if (controller.signal.aborted) return
         answered = true
