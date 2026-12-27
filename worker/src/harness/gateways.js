@@ -122,18 +122,6 @@ export async function expireGatewayJobs(db, at = now(), env = null) {
   return result;
 }
 
-function ordinaryHistoryView(row) {
-  if (row.app_scoped !== 0 || row.workflow_activated !== 0) return null;
-  try {
-    const payload = JSON.parse(row.payload);
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
-        payload.nativeBrowserAction === true || payload.workflowProgram === true) return null;
-    return jobView(row);
-  } catch {
-    return null;
-  }
-}
-
 export async function handleGateways(request, env, url, input) {
   const parts = url.pathname.split('/').filter(Boolean);
   const db = env.DB;
@@ -564,4 +552,16 @@ export async function handleGateways(request, env, url, input) {
     return r[0].meta?.changes ? json({ revoked: true }) : failure('No such execution node.', 404);
   }
   return failure('No such endpoint.', 404);
+}
+
+function ordinaryHistoryView(row) {
+  if (row.app_scoped !== 0 || row.workflow_activated !== 0) return null;
+  try {
+    const payload = JSON.parse(row.payload);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        payload.nativeBrowserAction === true || payload.workflowProgram === true) return null;
+    return jobView(row);
+  } catch {
+    return null;
+  }
 }
