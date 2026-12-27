@@ -99,32 +99,42 @@ for (const liveOutcome of ['stalled', 'failed']) {
     assert.ok(runtimeLog.text.endsWith(' [REDACTED] ended'));
   });
 }
-for (const logOutcome of ['accepted', 'failed', 'timed out']) {
+for (const logOutcome of ['accepted', 'failed', 'stalled', 'delayed']) {
   test(`App action result survives older Worker fallback when log is ${logOutcome}`, { timeout: 4000 }, async () => {
     const finishes = [];
     const logs = [];
-    let executions = 0, logSignal;
+    let executions = 0, logSignal, completeLog, logFinished = false, logPendingAtFinish;
     const call = async (path, body, options) => {
       if (path === 'claim') return { job: { id: 'job', lease: 'lease', payload: { appAction: true },
         environment: { API_TOKEN: 'synthetic-secret' }, runtimeLogOnFinish: true } };
       if (path === 'jobs/job/log') {
         logs.push(body);
         if (logOutcome === 'failed') throw Object.assign(new Error('Unavailable'), { status: 503 });
-        if (logOutcome === 'timed out') {
+        if (logOutcome === 'stalled' || logOutcome === 'delayed') {
           logSignal = options.signal;
-          await new Promise((_, reject) => {
+          await new Promise((resolve, reject) => {
             const watchdog = setTimeout(() => reject(new Error('Fallback waited too long')), 3000);
-            options.signal.addEventListener('abort', () => {
+            completeLog = () => { clearTimeout(watchdog); resolve(); };
+            logSignal.addEventListener('abort', () => {
               clearTimeout(watchdog);
-              reject(options.signal.reason);
+              reject(logSignal.reason);
             }, { once: true });
           });
         }
+        logFinished = true;
         return { ok: true };
       }
       finishes.push(body);
       if (body.status === undefined) throw Object.assign(new Error('Invalid execution status.'), { status: 400 });
-      if (finishes.length === 2) throw new TypeError('Finish response dropped');
+      if (finishes.length === 2) {
+        logPendingAtFinish = logSignal?.aborted === false;
+        if (logOutcome === 'delayed') {
+          completeLog();
+          throw Object.assign(new Error('Finish temporarily unavailable'), { status: 503 });
+        }
+        throw new TypeError('Finish response dropped');
+      }
+      if (logOutcome === 'delayed') return { ok: true };
       throw Object.assign(new Error('Already stored'), { status: 409, code: 'already_finished' });
     };
     await processOne(call, { retryMs: [0], run: async (_payload, { onOutput }) => {
@@ -136,7 +146,12 @@ for (const logOutcome of ['accepted', 'failed', 'timed out']) {
     } });
     assert.equal(executions, 1);
     assert.equal(finishes.length, 3);
-    if (logOutcome === 'timed out') assert.equal(logSignal.reason?.name, 'TimeoutError');
+    if (logOutcome === 'stalled') {
+      assert.equal(logPendingAtFinish, true);
+      assert.equal(logSignal.aborted, true);
+      assert.equal(logFinished, false);
+    }
+    if (logOutcome === 'delayed') assert.equal(logFinished, true);
     const runtimeLog = { sequence: 1, text: '[REDACTED] done' };
     assert.deepEqual(logs, [{ lease: 'lease', ...runtimeLog }]);
     assert.deepEqual(finishes[0], { lease: 'lease', appActionStatus: 'succeeded', stdout: '42', stderr: '', exitCode: 0, runtimeLog });

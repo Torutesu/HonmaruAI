@@ -25,7 +25,7 @@ export const FINISH_RETRY_MS = [1000, 2000, 4000, 8000, 15000, 15000, 15000];
 // Worth trying again: no answer at all (the network, a timeout), or the
 // server saying it could not take it just now.
 const transient = (error) => !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
-const APP_RUNTIME_LOG_FALLBACK_MS = 1000;
+const APP_RUNTIME_LOG_FALLBACK_WAIT_MS = 1000;
 
 // Remote MCP requests are deliberately handled by this host-side HTTPS client;
 // code running in runner.mjs remains isolated with networking disabled.
@@ -104,6 +104,7 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
   const cancel = new AbortController();
   const controlStop = new AbortController();
   let controlPump = null;
+  let fallbackLogStop;
   let browserTail = Promise.resolve();
   const withBrowser = fn => {
     const pending = browserTail.then(fn, fn);
@@ -335,16 +336,27 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
         if (error.code === 'already_finished') return true;
         if (finishRequest !== finish && error.status === 400 && error.message === 'Invalid execution status.') {
           finishRequest = finish;
-          const logSignal = AbortSignal.any([cancel.signal, AbortSignal.timeout(APP_RUNTIME_LOG_FALLBACK_MS)]);
-          try { await call(`jobs/${job.id}/log`, { lease: job.lease, ...runtimeLog }, { signal: logSignal }); }
-          catch { /* A failed log upload must let the plain finish proceed. */ }
+          fallbackLogStop = new AbortController();
+          const logSignal = AbortSignal.any([cancel.signal, fallbackLogStop.signal]);
+          // Give the upload a head start, then let it complete during any
+          // finish retry. The Worker rejects log writes after commit.
+          try {
+            await Promise.race([
+              call(`jobs/${job.id}/log`, { lease: job.lease, ...runtimeLog }, { signal: logSignal }),
+              sleep(APP_RUNTIME_LOG_FALLBACK_WAIT_MS, undefined, { signal: logSignal }),
+            ]);
+          } catch { /* A failed log upload must let the plain finish proceed. */ }
           continue;
         }
         if (!transient(error) || refused || attempt >= retryMs.length || signal?.aborted) throw error;
       }
       try { await sleep(retryMs[attempt++], undefined, { signal }); } catch { return true; }
     }
-  } finally { clearInterval(heartbeat); signal?.removeEventListener('abort', abort); }
+  } finally {
+    fallbackLogStop?.abort();
+    clearInterval(heartbeat);
+    signal?.removeEventListener('abort', abort);
+  }
 }
 
 export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
