@@ -118,9 +118,9 @@ function presentRule(row) {
   };
 }
 
-export async function rulesOf(db, orgId, { enabledOnly = false } = {}) {
-  const { results } = await db.prepare(`SELECT * FROM dlp_rules WHERE org_id = ?1 ${enabledOnly ? "AND enabled = 1" : ""} ORDER BY created_at, id`).bind(orgId).all()
-    .catch(() => ({ results: [] }));
+export async function rulesOf(db, orgId, { enabledOnly = false, required = false } = {}) {
+  const query = db.prepare(`SELECT * FROM dlp_rules WHERE org_id = ?1 ${enabledOnly ? "AND enabled = 1" : ""} ORDER BY created_at, id`).bind(orgId).all();
+  const { results } = await (required ? query : query.catch(() => ({ results: [] })));
   return results || [];
 }
 
@@ -144,9 +144,25 @@ export function scan(rules, text) {
 /// Before a person's words are kept: null to go ahead, or the answer to
 /// give instead. `ack` is the person having seen the warning and sending
 /// anyway; a block is never passed that way.
-export async function checkOutgoing(env, request, { orgId, login, text, files = [], ack = false, where = "message", auditOverride = true }) {
+export async function checkOutgoing(env, request, { orgId, login, text, files = [], prepareAttachments, ack = false, where = "message", auditOverride = true }) {
+  let rules;
+  if (prepareAttachments) {
+    try {
+      const attachments = await prepareAttachments();
+      if (attachments) {
+        const readRules = () => rulesOf(env.DB, orgId, { enabledOnly: true, required: true });
+        // Only the fresh rules read can skip extraction. If rules appeared while
+        // preparing the send, check them again after reading the file contents.
+        if (!attachments.mayHaveRules && !(await readRules()).length) return null;
+        files = await attachments.readText();
+        rules = await readRules();
+      }
+    } catch {
+      return json({ code: "dlp-unavailable", message: "The workspace's data rules could not check these attachments. Try sending again." }, 503);
+    }
+  }
   if (!text && !files.length) return null;
-  const rules = await rulesOf(env.DB, orgId, { enabledOnly: true });
+  rules ??= await rulesOf(env.DB, orgId, { enabledOnly: true });
   if (!rules.length) return null;
   // The words, and each attached file's own words: a rule met in either
   // counts, and which files met one is said (never what they held).

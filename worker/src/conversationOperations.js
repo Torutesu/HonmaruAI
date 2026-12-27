@@ -1,4 +1,4 @@
-import { attachedTexts } from './dlpFiles.js';
+import { prepareAttachmentScan } from './dlpFiles.js';
 import { checkOutgoing } from './dlp.js';
 import { sendable, MAX_FILES_PER_MESSAGE } from './files.js';
 import { clientIdOk, postMessage } from './channels.js';
@@ -9,9 +9,13 @@ export async function prepareConversationMessage(env, request, { orgId, user, re
   const fail = (message, status = 400, code) => ({ denied: Response.json({ message, ...(code ? { code } : {}) }, { status }) });
   if (replyTo && body.sendAt) return fail('A scheduled message cannot be a reply yet.');
   const alsoChannel = Boolean(parentId) && body.alsoChannel === true;
-  const attached = Array.isArray(body.files) && body.files.length
-    ? await attachedTexts(env, { orgId, key: resolved.key, login: user.login, ids: body.files, githubId: user.github_id }).catch(() => []) : [];
-  const stopped = await checkOutgoing(env, request, { orgId, login: user.login, text: typeof body.body === 'string' ? body.body : '', files: attached, ack: body.dlpAck === true, where: body.sendAt ? 'scheduled' : parentId ? 'reply' : 'message' });
+  const prepareAttachments = Array.isArray(body.files) && body.files.length
+    ? () => prepareAttachmentScan(env, { orgId, key: resolved.key, login: user.login, ids: body.files, githubId: user.github_id })
+    : undefined;
+  const stopped = await checkOutgoing(env, request, {
+    orgId, login: user.login, text: typeof body.body === 'string' ? body.body : '', prepareAttachments,
+    ack: body.dlpAck === true, where: body.sendAt ? 'scheduled' : parentId ? 'reply' : 'message',
+  });
   if (stopped) return { denied: stopped };
   const uploads = body.sendAt ? { ids: [] } : await sendable(env.DB, { orgId, key: resolved.key, login: user.login, ids: body.files });
   if (uploads.over) return fail(`A message can carry at most ${MAX_FILES_PER_MESSAGE} files.`, 400, 'too_many_files');
