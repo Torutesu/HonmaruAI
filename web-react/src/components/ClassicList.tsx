@@ -1538,7 +1538,7 @@ export const ClassicList: React.FC<Props> = ({
   const lead = (thread: Thread, size: 'row' | 'head') => {
     const online = thread.login ? presence[thread.login] === 'online' : false
     if (thread.kind === 'channel') {
-      if (harness) return <span className={`cl-lead cl-hash sz-${size}`} style={{color: ROOM_COLORS[thread.color as keyof typeof ROOM_COLORS] || ROOM_COLORS.teal}} aria-hidden="true"><RoomVisual api={api} channel={thread.view||''} version={thread.visualVersion} fallback={<Icon name={thread.private ? 'room-lock' : 'room'} size={size === 'head' ? 18 : 16}/>}/></span>
+      if (harness) return <span className={`cl-lead cl-hash sz-${size}`} style={{color: ROOM_COLORS[thread.color as keyof typeof ROOM_COLORS] || ROOM_COLORS.teal}} aria-hidden="true"><RoomVisual lazy={size === 'row'} api={api} channel={thread.view||''} version={thread.visualVersion} fallback={<Icon name={thread.private ? 'room-lock' : 'room'} size={size === 'head' ? 18 : 16}/>}/></span>
       return thread.private
         ? <span className={`cl-lead cl-hash cl-lock sz-${size}`} aria-hidden="true"><Icon name="lock" size={size === 'head' ? 16 : 13} /></span>
         : <span className={`cl-lead cl-hash sz-${size}`} aria-hidden="true">#</span>
