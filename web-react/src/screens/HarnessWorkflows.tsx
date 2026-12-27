@@ -319,6 +319,8 @@ const ScopedHarnessWorkflows: React.FC<WorkflowProps> = (props) => {
   const api = useApi(props)
   const [workflows, setWorkflows] = useState<Workflow[] | null>(null)
   const [directoryError, setDirectoryError] = useState<string | null>(null)
+  const [directoryLoading, setDirectoryLoading] = useState(true)
+  const directoryRequest = useRef(0)
   const [tables, setTables] = useState<Table[]>([])
   const [triggerApps,setTriggerApps]=useState<AppTriggerChoice[]>([])
   const [agents, setAgents] = useState<AgentFace[]>([])
@@ -351,7 +353,8 @@ const ScopedHarnessWorkflows: React.FC<WorkflowProps> = (props) => {
   const [showArchived, setShowArchived] = useState(false)
   const [syncError,setSyncError]=useState('')
   const detailRequest = useRef(0)
-  const { busy, error, act } = useAct()
+  const { busy: actionBusy, error, act } = useAct()
+  const busy = actionBusy ?? (directoryLoading ? 'load' : null)
   useEffect(()=>{
     const safety=open?.workflow.safety
     if(!safety)return
@@ -390,27 +393,44 @@ const ScopedHarnessWorkflows: React.FC<WorkflowProps> = (props) => {
   },[api,activeWorkflowId,busy,heldPageOffset,runStatus])
 
 
-  const load = useCallback(() => act('load', async () => {
+  const load = useCallback(async () => {
+    const request = ++directoryRequest.current
+    setDirectoryLoading(true)
     setWorkflows(null)
-    const result = await Promise.all([api.workflows(), api.tables(),api.apps?.().catch(()=>({apps:[]}))||Promise.resolve({apps:[]})]).catch(error => {
+    try {
+      const [w, tb, appList] = await Promise.all([api.workflows(), api.tables(), api.apps?.().catch(() => ({ apps: [] })) ?? Promise.resolve({ apps: [] })])
+      if (request !== directoryRequest.current) return
+      setDirectoryError(null)
+      setWorkflows(w.workflows)
+      setTables(tb.tables)
+      const appChoices: Array<AppTriggerChoice | null> = []
+      for (let index = 0; index < appList.apps.length; index += 6) {
+        const batch = await Promise.all(appList.apps.slice(index, index + 6).map(async app => {
+          try {
+            if (!api.appDatabase) return null
+            const database = await api.appDatabase(app.id)
+            return { app, entities: database.entities }
+          } catch { return null }
+        }))
+        if (request !== directoryRequest.current) return
+        appChoices.push(...batch)
+      }
+      setTriggerApps(appChoices.filter((choice): choice is AppTriggerChoice => Boolean(choice)))
+      const res = await fetch(`${props.httpBase}/channels/agents?orgId=${encodeURIComponent(props.orgId)}`, { headers: { 'x-session-token': props.sessionToken } }).catch(() => null)
+      const data = res?.ok ? await res.json().catch(() => ({})) : {}
+      if (request === directoryRequest.current) setAgents((data.agents || []) as AgentFace[])
+    } catch (error) {
+      if (request !== directoryRequest.current) return
+      setWorkflows(null)
       setDirectoryError(error instanceof Error ? error.message : String(error))
-      return null
-    })
-    if (!result) return
-    const [w, tb, appList] = result
-    setDirectoryError(null)
-    setWorkflows(w.workflows); setTables(tb.tables)
-    const appChoices:Array<AppTriggerChoice|null>=[]
-    for(let index=0;index<appList.apps.length;index+=6){
-      const batch=await Promise.all(appList.apps.slice(index,index+6).map(async app=>{try{if(!api.appDatabase)return null;const database=await api.appDatabase(app.id);return {app,entities:database.entities}}catch{return null}}))
-      appChoices.push(...batch)
+    } finally {
+      if (request === directoryRequest.current) setDirectoryLoading(false)
     }
-    setTriggerApps(appChoices.filter((choice):choice is AppTriggerChoice=>Boolean(choice)))
-    const res = await fetch(`${props.httpBase}/channels/agents?orgId=${encodeURIComponent(props.orgId)}`, { headers: { 'x-session-token': props.sessionToken } }).catch(() => null)
-    const data = res?.ok ? await res.json().catch(() => ({})) : {}
-    setAgents((data.agents || []) as AgentFace[])
-  }), [api, act, props.httpBase, props.orgId, props.sessionToken, props.requestedWorkflowId])
-  useEffect(() => { load() }, [load])
+  }, [api, props.httpBase, props.orgId, props.sessionToken])
+  useEffect(() => {
+    void load()
+    return () => { directoryRequest.current++ }
+  }, [load])
 
   const openOne = (id: string) => {
     if(props.onNavigateWorkflow && props.requestedWorkflowId!==id){props.onNavigateWorkflow(id);return Promise.resolve()}
@@ -923,7 +943,7 @@ const ScopedHarnessWorkflows: React.FC<WorkflowProps> = (props) => {
           })}
         />
       )}
-      {workflows === null && (directoryError === null || busy === 'load') && <div className="empty">{t('Loading…')}</div>}
+      {workflows === null && directoryLoading && <div className="empty">{t('Loading…')}</div>}
       {workflows && workflows.filter(w=>Boolean(w.archivedAt)===showArchived).length === 0 && !building && <div className="hx-resource-empty"><span className="hx-resource-symbol"><Icon name="zap" size={24} /></span><h2>{showArchived?t('No archived automations.'):t('No workflows yet.')}</h2><p>{showArchived?t('Archived automations keep their definitions and run history here.'):t('Automations do work on a schedule or when something happens in this room.')}</p>{!showArchived&&<button onClick={() => setBuilding(true)}>{t('Set up an automation')}</button>}</div>}
       <div className="rows">
         {workflows?.filter(w=>Boolean(w.archivedAt)===showArchived).map((w) => (
