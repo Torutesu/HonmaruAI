@@ -339,15 +339,21 @@ struct ConversationView: View {
         let firstNew = items.firstIndex { !$0.mine && !since.isEmpty && $0.createdAt > since }
         ForEach(Array(items.enumerated()), id: \.element.id) { index, m in
             let previous = index > 0 ? items[index - 1] : nil
-            if previous == nil || !Calendar.current.isDate(previous!.date, inSameDayAs: m.date) {
-                ChatDayDivider(date: m.date)
+            let date = m.date
+            let previousDate = previous?.date ?? .distantPast
+            let sameDay = previous != nil && Calendar.current.isDate(previousDate, inSameDayAs: date)
+            if !sameDay {
+                ChatDayDivider(date: date)
             }
             if index == firstNew { ChatNewLine() }
             if m.kind == "joined" {
                 ChatJoinedRow(message: m).id(m.id)
             } else {
             // A reply always shows whose it is, under the line it quotes.
-            let joined = previous.map { $0.authorRef == m.authorRef && $0.kind == m.kind && m.date.timeIntervalSince($0.date) < 300 && Calendar.current.isDate($0.date, inSameDayAs: m.date) && m.pinned != true && m.replyTo == nil } ?? false
+            let joined = sameDay && previous.map {
+                $0.authorRef == m.authorRef && $0.kind == m.kind && date.timeIntervalSince(previousDate) < 300
+                    && m.pinned != true && m.replyTo == nil
+            } == true
             ChatMessageRow(
                 message: m, joined: joined, highlighted: highlight == m.id,
                 nameOf: store.nameOf(ref:),

@@ -49,6 +49,33 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(m.date, ChatDates.parse("2026-09-24T09:00:00.000Z"))
     }
 
+    func testMessageDateFollowsTimestampCorrections() throws {
+        let json = #"{"id":"1","channel":"b:shop","kind":"message","body":"","mine":false,"createdAt":"2026-09-24T09:00:00.125+05:30"}"#
+        var message = try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
+        let original = try XCTUnwrap(ChatDates.parse("2026-09-24T03:30:00.125Z"))
+        XCTAssertEqual(message.date, original)
+        XCTAssertEqual(message.date, original)
+
+        message.createdAt = "2026-09-24T03:30:00Z"
+        XCTAssertEqual(message.date, original.addingTimeInterval(-0.125))
+
+        message.createdAt = "invalid"
+        XCTAssertEqual(message.date, .distantPast)
+        XCTAssertEqual(message.date, .distantPast)
+    }
+
+    @MainActor
+    func testLinkPreviewSkipsJamAudioAndNonWebLinks() {
+        let jam = "https://example.org/channels/jam/audio/skip"
+        let web = "https://example.org/first"
+        XCTAssertNil(ChatLinkMetadata.firstLink(in: "👋 person@example.org \(jam)"))
+        XCTAssertEqual(
+            ChatLinkMetadata.firstLink(in: "👋 person@example.org \(jam) \(web) https://example.org/later"),
+            URL(string: web)
+        )
+        XCTAssertEqual(ChatLinkMetadata.firstLink(in: "www.example.org")?.host, "www.example.org")
+    }
+
     func testThreadTimesCarryTheirDateBeforeToday() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
