@@ -315,6 +315,122 @@ test('memory API hides private-room scopes and forbids cross-scope deletion', as
 });
 
 
+async function seedMemoryScopeAudit(channels, orgId = ORG) {
+  await env.DB.prepare(`INSERT INTO hx_memory_review_audit
+    (id, memory_id, org_id, agent_id, channel, reviewed_version, verdict, evidence, reviewed_by, reviewed_at)
+    SELECT ?1 || ':' || value, value, ?1, ?2, value, 1, 'delete', '', '9202', '2026-01-01'
+    FROM json_each(?3)`).bind(orgId, agentId, JSON.stringify(channels)).run();
+}
+
+function withScopeRoomReads(beforeRead) {
+  return {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!/\b(?:FROM|JOIN) businesses\b/.test(sql)) return statement;
+      return {
+        bind(...args) {
+          const bound = statement.bind(...args);
+          return {
+            async all() { await beforeRead(); return bound.all(); },
+            async first() { await beforeRead(); return bound.first(); },
+          };
+        },
+      };
+    },
+  };
+}
+
+function memoryScopes(token, DB = env.DB) {
+  return call(`/hx/agents/${agentId}/memory/scopes?${q({ orgId: ORG })}`, { headers: headers(token) }, { DB });
+}
+
+test('memory scopes retain ordered labels and current access across conversation kinds', async () => {
+  const group = 'g:0123456789abcdef';
+  const longSlug = 'a'.repeat(63) + '-';
+  const foreignOrg = 'foreign';
+  await seedMemoryScopeAudit([
+    `ag:${agentId}|mika`, `ag:${agentId}|kenji`, 'b:ops', 'b:private', 'b:denied', 'b:deleted',
+    'b:virtual', 'b:foreign', 'b:OPS', 'b:運営', `b:${longSlug}`, 'dm:kenji|mika', 'dm:mika|kenji', group,
+  ]);
+  await seedMemoryScopeAudit(['b:foreign-audit'], foreignOrg);
+  const rooms = [
+    [ORG, 'private', 'Ops', 1], [ORG, 'denied', 'Private', 1], [ORG, 'deleted', 'Deleted', 0],
+    [ORG, 'OPS', 'Wrong spelling', 0], [ORG, longSlug, 'Wrong length', 0], [ORG, '運営', '', 0],
+    [foreignOrg, 'foreign', 'Foreign', 0], [ORG, 'foreign-audit', 'Wrong audit', 0],
+  ];
+  await env.DB.batch([
+    ...rooms.map(([orgId, slug, name, hidden]) => env.DB.prepare(
+      'INSERT INTO businesses (org_id, slug, name, private, created_at) VALUES (?1, ?2, ?3, ?4, ?5)'
+    ).bind(orgId, slug, name, hidden, '2026-01-01')),
+    ...[[ORG, 'b:private', 'mika'], [ORG, 'b:deleted', 'mika'], [ORG, 'b:virtual', 'mika'],
+      [foreignOrg, 'b:denied', 'mika'], [ORG, group, 'mika'], [ORG, group, 'kenji']].map(([orgId, channel, login]) =>
+      env.DB.prepare('INSERT INTO conversation_members (org_id, channel, login, added_at) VALUES (?1, ?2, ?3, ?4)')
+        .bind(orgId, channel, login, '2026-01-01')),
+    env.DB.prepare("INSERT INTO hx_room_access (org_id, channel, version, deleted_at) VALUES (?1, 'b:deleted', 1, '2026-01-01'), (?2, 'b:ops', 1, '2026-01-01')")
+      .bind(ORG, foreignOrg),
+    env.DB.prepare("UPDATE businesses SET archived_at = '2026-01-01' WHERE org_id = ?1 AND slug = 'ops'").bind(ORG),
+  ]);
+  const { listMembers } = await import('../src/team.js');
+  const peer = (await listMembers(env.DB, ORG, '9202')).find(person => person.login === 'kenji');
+  expect(await (await memoryScopes(mika)).json()).toEqual({ scopes: [
+    { channel: `ag:${agentId}`, label: 'Billy' },
+    { channel: 'b:ops', label: 'Ops' },
+    { channel: 'b:private', label: 'Ops' },
+    { channel: 'b:運営', label: 'b:運営' },
+    { channel: `dm:${peer.ref}`, label: 'Kenji' },
+    { channel: group, label: 'Kenji' },
+  ] });
+  await env.DB.prepare("UPDATE memberships SET role = 'guest' WHERE org_id = ?1 AND user_github_id = '9202'").bind(ORG).run();
+  expect((await memoryScopes(mika)).status).toBe(403);
+});
+
+test('memory scopes use one room read and keep the original 200-candidate limit before filtering', async () => {
+  const channels = Array.from({ length: 202 }, (_, i) => `b:room-${String(i).padStart(3, '0')}`);
+  await seedMemoryScopeAudit(channels);
+  await env.DB.prepare(`INSERT INTO businesses (org_id, slug, name, private, created_at)
+    SELECT ?1, substr(value, 3), value, key % 2, '2026-01-01' FROM json_each(?2)`)
+    .bind(ORG, JSON.stringify(channels)).run();
+  let roomReads = 0;
+  const DB = withScopeRoomReads(async () => {
+    roomReads += 1;
+    await new Promise(resolve => setTimeout(resolve, 4));
+  });
+  expect(await (await memoryScopes(mika, DB)).json()).toEqual({
+    scopes: channels.slice(0, 200).filter((_, i) => i % 2 === 0).map(channel => ({ channel, label: channel })),
+  });
+  expect(roomReads).toBe(1);
+});
+
+test('memory scopes recover a dropped room read and leave unrelated scopes visible during an outage', async () => {
+  await seedMemoryScopeAudit([`ag:${agentId}|mika`, 'b:ops']);
+  const agentScope = { channel: `ag:${agentId}`, label: 'Billy' };
+  let attempts = 0;
+  const brieflyUnavailable = withScopeRoomReads(() => {
+    if (++attempts === 1) throw new Error('dropped room read');
+  });
+  expect(await (await memoryScopes(mika, brieflyUnavailable)).json()).toEqual({
+    scopes: [agentScope, { channel: 'b:ops', label: 'Ops' }],
+  });
+  const unavailable = withScopeRoomReads(() => { throw new Error('room database unavailable'); });
+  expect(await (await memoryScopes(mika, unavailable)).json()).toEqual({ scopes: [agentScope] });
+});
+
+test.each([
+  ['membership was removed', "DELETE FROM memberships WHERE org_id = ?1 AND user_github_id = ?2", [ORG, '9202']],
+  ['login changed', "UPDATE users SET login = 'mika-renamed' WHERE github_id = ?1", ['9202']],
+  ['role changed to guest', "UPDATE memberships SET role = 'guest' WHERE org_id = ?1 AND user_github_id = ?2", [ORG, '9202']],
+])('memory scopes hide room labels if the caller’s %s before the room read', async (change, sql, bindings) => {
+  await seedMemoryScopeAudit(['b:ops']);
+  let changed = false;
+  const DB = withScopeRoomReads(async () => {
+    if (changed) return;
+    changed = true;
+    await env.DB.prepare(sql).bind(...bindings).run();
+  });
+  expect(await (await memoryScopes(mika, DB)).json()).toEqual({ scopes: [] });
+  expect(changed, change).toBe(true);
+});
+
 test("Harness creation is private even when a client requests team scope, and stays private in Simple", async () => {
   const made = await send("POST", "/channels/agents", mika, { orgId: ORG, name: "Private", handle: "private-new", instructions: "Secret instructions", scope: "team" });
   expect(made.status).toBe(201);

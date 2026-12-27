@@ -29,7 +29,7 @@ import { sendLineInboxReply } from './lineInboxReplies.js';
 import {readRoomVisualImage} from './roomVisualImage.js';
 import {roomRoleState,setRoomPrivacy} from './roomRoles.js';
 import {managedRoomSettings,saveManagedRoomSettings} from './roomSettings.js';
-import {listBusinesses} from '../db.js';
+import { businessSlug, listBusinesses } from '../db.js';
 import { explicitAgentRoles, agentRoleState, setAgentRole, transferAgentOwnership } from './agentRoles.js';
 import {agentPeerRoleState,setAgentPeerRole} from './agentPeerRoles.js';
 import { announceAgentAccessChanged } from './agentAccessEvents.js';
@@ -190,6 +190,48 @@ async function body(request) {
 async function mayChange(env, orgId, who, createdBy) {
   if (String(createdBy) === String(who.session.github_id)) return true;
   return allowed(env.DB, orgId, who.session.github_id, "harness.delete_others");
+}
+
+async function memoryRoomLabels(db, orgId, viewer, entries) {
+  const channels = entries.filter(({ channel }) => {
+    if (!channel.startsWith("b:")) return false;
+    const slug = channel.slice(2);
+    return businessSlug(slug) === slug;
+  }).map(({ channel }) => channel);
+  if (!channels.length) return new Map();
+
+  // Read labels with current access in the same snapshot. As in resolveChannel,
+  // private rooms and public rooms for guests require an explicit room membership.
+  // This directory requires a business row even for legacy virtual room keys.
+  // CROSS JOIN keeps indexed room lookups driven by the bounded candidate list.
+  const read = () => db.prepare(`
+    SELECT candidate.value AS channel, b.name
+    FROM json_each(?2) candidate
+    CROSS JOIN businesses b ON b.org_id = ?1 AND b.slug = substr(candidate.value, 3)
+    JOIN memberships m ON m.org_id = ?1 AND m.user_github_id = ?3
+    JOIN users u ON u.github_id = m.user_github_id AND u.login = ?4
+    WHERE NOT EXISTS (
+      SELECT 1 FROM hx_room_access r
+      WHERE r.org_id = ?1 AND r.channel = candidate.value AND r.deleted_at IS NOT NULL
+    ) AND (
+      (b.private IN (0, '') AND LOWER(TRIM(COALESCE(m.role, ''))) != 'guest')
+      OR EXISTS (
+        SELECT 1 FROM conversation_members c
+        WHERE c.org_id = ?1 AND c.channel = candidate.value AND c.login = u.login
+      )
+    )`).bind(orgId, JSON.stringify(channels), viewer.github_id, viewer.login).all();
+
+  // Retry a dropped read once. If access is still unknown, omit room labels
+  // while the other conversation kinds continue through their usual checks.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const { results = [] } = await read();
+      return new Map(results.map(({ channel, name }) => [channel, name]));
+    } catch {
+      // Access is still unknown.
+    }
+  }
+  return new Map();
 }
 
 export async function handleHarness(request, env, url, context = {}) {
@@ -1492,19 +1534,20 @@ export async function handleHarness(request, env, url, context = {}) {
       if (parts[4] === "scopes" && request.method === "GET") {
         const members = await memoryMembers(env.DB, orgId, me);
         const { results } = await env.DB.prepare(`SELECT channel FROM (SELECT s.channel FROM hx_memory_scopes s JOIN hx_agent_memories m ON m.id = s.memory_id AND m.org_id=s.org_id WHERE s.org_id=?1 AND m.agent_id=?2 UNION SELECT channel FROM hx_memory_review_audit WHERE org_id=?1 AND agent_id=?2) WHERE channel != '' ORDER BY channel LIMIT 200`).bind(orgId, agentId).all();
+        const entries = results || [];
+        const roomLabels = await memoryRoomLabels(env.DB, orgId, who.user, entries);
         const scopes = [];
-        for (const entry of results || []) {
+        for (const entry of entries) {
           const view = viewOf(entry.channel, who.user.login, members);
           if (!view) continue;
+          if (view.startsWith("b:")) {
+            if (roomLabels.has(view)) scopes.push({ channel: view, label: roomLabels.get(view) || view });
+            continue;
+          }
           const room = await resolveChannel(env.DB, orgId, who.user, view, members);
           if (!room || room.key !== entry.channel) continue;
-          let label = room.agent?.name || room.other?.name || room.others?.map(m => m.name).join(', ') || room.slug;
-          if (room.kind === "business") {
-            const business = await env.DB.prepare("SELECT name FROM businesses WHERE org_id = ?1 AND slug = ?2").bind(orgId, room.slug).first();
-            if (!business) continue;
-            label = business.name;
-          }
-          scopes.push({ channel: view, label: label || view });
+          const label = room.agent?.name || room.other?.name || room.others?.map(m => m.name).join(', ') || view;
+          scopes.push({ channel: view, label });
         }
         return json({ scopes });
       }
