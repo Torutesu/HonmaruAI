@@ -2,7 +2,7 @@ import { env } from 'cloudflare:test';
 import { beforeEach, expect, test } from 'vitest';
 import worker from '../src/index.js';
 import { createSession, upsertMembership, upsertUser } from '../src/db.js';
-import { deleteMessage } from '../src/channels.js';
+import { deleteMessage, postMessage } from '../src/channels.js';
 import * as files from '../src/files.js';
 
 const orgId = 'personal:attachment-liveness';
@@ -12,11 +12,130 @@ const attachment = async ({ messageId = null, channel = 'b:general', workspace =
   const id = `f_${(++sequence).toString(16).padStart(24, '0')}`;
   await env.DB.prepare(`INSERT INTO message_files(id,org_id,channel,message_id,uploader,name,type,size,created_at)
     VALUES(?,?,?,?,?,'fixture.txt','text/plain',7,'2026-10-01')`).bind(id,workspace,channel,messageId,uploader).run();
-  await env.MEDIA.put(files.fileKey(workspace,id), 'fixture');
+  await env.MEDIA.put(files.fileKey(workspace,id), 'fixture', { httpMetadata: { contentType: 'text/plain' } });
   return env.DB.prepare('SELECT * FROM message_files WHERE id=?').bind(id).first();
 };
 const message = (id, parentId = null, channel = 'b:general', workspace = orgId) => env.DB.prepare(`INSERT INTO channel_messages
   (id,org_id,channel,author_login,kind,body,parent_id,created_at) VALUES(?,?,?,'reader','message','fixture',?,'2026-10-01')`).bind(id,workspace,channel,parentId).run();
+const deleteThread = async (DB = env.DB) => {
+  const jobs = [];
+  const response = await worker.fetch(new Request('https://example.test/channels/messages', {
+    method: 'DELETE', headers: { 'content-type': 'application/json', 'x-session-token': token },
+    body: JSON.stringify({ orgId, channel: 'b:general', messageId: 'root', withThread: true }),
+  }), { ...env, DB }, { waitUntil: job => jobs.push(job) });
+  await Promise.all(jobs);
+  expect(response.status).toBe(200);
+};
+
+const seedThread = async count => {
+  await message('root');
+  await env.DB.prepare(`INSERT INTO channel_messages (id,org_id,channel,author_login,body,parent_id,created_at)
+    SELECT 'reply-' || value,?1,'b:general','reader','fixture','root','2026-10-01' FROM json_each(?2)`)
+    .bind(orgId, JSON.stringify(Array.from({ length: count }, (_, index) => index))).run();
+};
+
+const withDatabaseOverrides = overrides => new Proxy(env.DB, {
+  get(db, property) {
+    const value = overrides[property] ?? db[property];
+    return typeof value === 'function' ? value.bind(db) : value;
+  },
+});
+
+function trackCleanup(changeResult = result => result) {
+  const checks = [];
+  const cleanup = [];
+  const db = withDatabaseOverrides({ prepare(sql) {
+    const statement = env.DB.prepare(sql);
+    if (sql.includes(' AS has_files')) return { bind(...args) {
+      checks.push(args.length);
+      const bound = statement.bind(...args);
+      return { all: async () => changeResult(await bound.all()) };
+    }};
+    if (/^(SELECT id FROM|DELETE FROM) message_files WHERE org_id = \?1 AND message_id = \?2$/.test(sql)) {
+      cleanup.push(sql);
+    }
+    return statement;
+  }});
+  return { db, checks, cleanup };
+}
+
+test.each([
+  { replies: 4, attached: [], checks: [], cleanup: 10 },
+  { replies: 48, attached: [], checks: [50], cleanup: 0 },
+  { replies: 95, attached: ['root', 'reply-94'], checks: [91, 7], cleanup: 4 },
+  { replies: 8, attached: ['root', ...Array.from({ length: 8 }, (_, i) => `reply-${i}`)], checks: [10], cleanup: 18 },
+])('whole-thread cleanup checks files for $replies replies', async (scenario) => {
+  await seedThread(scenario.replies);
+  const attached = [];
+  for (const messageId of scenario.attached) attached.push(await attachment({ messageId }));
+  const foreign = await attachment({ messageId: 'reply-0', workspace: 'other-workspace' });
+  const { db, checks, cleanup } = trackCleanup();
+  await deleteThread(db);
+  expect(checks).toEqual(scenario.checks);
+  expect(cleanup).toHaveLength(scenario.cleanup);
+  expect((await env.DB.prepare('SELECT id FROM message_files').all()).results).toEqual([{ id: foreign.id }]);
+  for (const file of attached) expect(await env.MEDIA.get(files.fileKey(orgId, file.id))).toBeNull();
+  expect(await (await env.MEDIA.get(files.fileKey(foreign.org_id, foreign.id))).text()).toBe('fixture');
+});
+
+test.each([
+  ['rejected', () => { throw new Error('lookup unavailable'); }],
+  ['failed', result => ({ ...result, success: false })],
+  ['malformed', result => ({ ...result, results: [{ message_id: 'root', has_files: '0' }, ...result.results.slice(1)] })],
+  ['missing a row', result => ({ ...result, results: result.results.filter(row => row.message_id !== 'reply-0') })],
+])('whole-thread cleanup uses per-message checks when the bulk result is %s', async (_label, changeResult) => {
+  await seedThread(8);
+  const file = await attachment({ messageId: 'reply-0' });
+  const { db, checks, cleanup } = trackCleanup(changeResult);
+  await deleteThread(db);
+  expect(checks).toEqual([10]);
+  expect(cleanup).toHaveLength(18);
+  expect(await env.DB.prepare('SELECT id FROM message_files WHERE id=?').bind(file.id).first()).toBeNull();
+  expect(await env.MEDIA.get(files.fileKey(orgId, file.id))).toBeNull();
+});
+
+test('whole-thread cleanup leaves an upload unsent when its reply claim loses to deletion', async () => {
+  await seedThread(8);
+  const upload = await attachment();
+  const db = withDatabaseOverrides({ async batch(statements) {
+    await deleteThread();
+    return env.DB.batch(statements);
+  }});
+  const sent = await postMessage(db, {
+    orgId, key: 'b:general', authorLogin: 'reader', body: 'Late upload', parentId: 'root',
+    withFiles: true, files: { ids: [upload.id], login: 'reader' },
+  });
+  expect(sent.code).toBe('thread_gone');
+  expect(await env.DB.prepare('SELECT message_id FROM message_files WHERE id=?').bind(upload.id).first()).toEqual({ message_id: null });
+  expect(await (await env.MEDIA.get(files.fileKey(orgId, upload.id))).text()).toBe('fixture');
+});
+
+test('whole-thread cleanup removes an upload claimed after the first reply scan', async () => {
+  await seedThread(8);
+  const upload = await attachment();
+  let sent;
+  const db = withDatabaseOverrides({ prepare(sql) {
+    const statement = env.DB.prepare(sql);
+    if (!sql.startsWith('SELECT * FROM channel_messages WHERE org_id = ?1 AND parent_id = ?2 AND deleted_at IS NULL')) return statement;
+    return { bind(...args) {
+      const bound = statement.bind(...args);
+      return { async all() {
+        const rows = await bound.all();
+        if (!sent) sent = await postMessage(env.DB, {
+          orgId, key: 'b:general', authorLogin: 'reader', body: 'Late upload', parentId: 'root',
+          withFiles: true, files: { ids: [upload.id], login: 'reader' },
+        });
+        return rows;
+      }};
+    }};
+  }});
+  await deleteThread(db);
+  expect(await env.DB.prepare('SELECT deleted_at FROM channel_messages WHERE org_id=? AND id=?')
+    .bind(orgId, sent.row.id).first('deleted_at')).toBeTruthy();
+  expect(await env.DB.prepare('SELECT id FROM message_files WHERE id=?').bind(upload.id).first()).toBeNull();
+  expect(await env.MEDIA.get(files.fileKey(orgId, upload.id))).toBeNull();
+});
+
 const renew = async ids => {
   const response = await worker.fetch(new Request('https://example.test/media/urls', {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-session-token': token }, body: JSON.stringify({ orgId, ids }),

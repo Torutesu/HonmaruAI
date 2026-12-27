@@ -311,6 +311,38 @@ export async function dropFiles(env, orgId, messageId) {
   await env.DB.prepare("DELETE FROM message_files WHERE org_id = ?1 AND message_id = ?2").bind(orgId, messageId).run();
 }
 
+async function messagesWithFiles(db, orgId, ids) {
+  const values = ids.map((_, i) => `(?${i + 2})`).join(", ");
+  try {
+    // One result per input, including messages without files, so a partial
+    // result cannot be mistaken for a message having nothing to clean up.
+    const lookup = await db.prepare(`WITH deleted(message_id) AS (VALUES ${values})
+      SELECT deleted.message_id, EXISTS (SELECT 1 FROM message_files
+        WHERE org_id = ?1 AND message_id = deleted.message_id) AS has_files
+      FROM deleted`).bind(orgId, ...ids).all();
+    if (lookup?.success !== true || !Array.isArray(lookup.results) || lookup.results.length !== ids.length) return ids;
+    const unchecked = new Set(ids);
+    const attached = new Set();
+    for (const row of lookup.results) {
+      if (!unchecked.delete(row?.message_id) || (row.has_files !== 0 && row.has_files !== 1)) return ids;
+      if (row.has_files === 1) attached.add(row.message_id);
+    }
+    return ids.filter(id => attached.has(id));
+  } catch {
+    return ids;
+  }
+}
+
+/// Files are claimed in the same transaction as a fresh message insert.
+/// After tombstoning, empty messages can skip the per-message cleanup.
+export async function dropDeletedMessageFiles(env, orgId, ids) {
+  for (let start = 0; start < ids.length; start += 90) {
+    const chunk = ids.slice(start, start + 90);
+    const pending = ids.length < 8 ? chunk : await messagesWithFiles(env.DB, orgId, chunk);
+    for (const id of pending) await dropFiles(env, orgId, id);
+  }
+}
+
 /// Tombstones and their attachment rows are durable retry work if unsend stops
 /// before dropFiles. Keep the row until bytes are gone or their retries are stored.
 export async function sweepDeletedFiles(env) {
