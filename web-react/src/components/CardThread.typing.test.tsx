@@ -59,9 +59,11 @@ test('draft keystrokes skip timeline formatting, while new comments and a new da
   expect(box.props.value).toBe('draft')
   expect(formatTime).not.toHaveBeenCalled()
 
-  act(() => window.dispatchEvent(new CustomEvent('honmaru:comment', {
-    detail: { cardId: 'card', comment: { ...comment, id: 'two', body: 'Live reply' } },
-  })))
+  act(() => {
+    window.dispatchEvent(new CustomEvent('honmaru:comment', {
+      detail: { cardId: 'card', comment: { ...comment, id: 'two', body: 'Live reply' } },
+    }))
+  })
   expect(root.findAllByProps({ className: 'thread-comment' })).toHaveLength(2)
   expect(JSON.stringify(thread!.toJSON())).toContain('Live reply')
   expect(box.props.value).toBe('draft')
