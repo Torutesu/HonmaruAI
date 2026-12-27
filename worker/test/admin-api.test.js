@@ -14,7 +14,7 @@ const ORG = "team:hr";
 let owner; let admin;
 const pending = [];
 const ctx = { waitUntil: (p) => pending.push(p) };
-const call = async (path, { token, key, method = "GET", body, ip = "203.0.113.5", headers = {} } = {}) => {
+const call = async (path, { token, key, method = "GET", body, ip = "203.0.113.5", headers = {}, bindings = env } = {}) => {
   const res = await worker.fetch(new Request(`https://example.com${path}`, {
     method,
     headers: {
@@ -22,7 +22,7 @@ const call = async (path, { token, key, method = "GET", body, ip = "203.0.113.5"
       ...(token ? { "x-session-token": token } : {}), ...(key ? { authorization: `Bearer ${key}` } : {}), ...headers,
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
-  }), env, ctx);
+  }), bindings, ctx);
   while (pending.length) await pending.shift();
   return res;
 };
@@ -93,6 +93,85 @@ test("the admin API: members with their email, a role changed, an owner out of r
   // Recorded as the key, not as a person.
   const removed = JSON.parse((await env.DB.prepare("SELECT body FROM audit_events WHERE org_id = ?1 AND action = 'member.removed'").bind(ORG).first()).body);
   expect(removed.actor).toMatchObject({ type: "api_key", name: "Workday", via: { type: "org_key" } });
+});
+
+function trackEmailReads({ failGroup = false, failId } = {}) {
+  const grouped = [];
+  const individual = [];
+  const bindings = {
+    ...env,
+    DB: {
+      prepare(sql) {
+        const statement = env.DB.prepare(sql);
+        if (/^SELECT github_id, email FROM users/i.test(sql)) {
+          return { bind: (ids) => ({ async all() {
+            grouped.push(JSON.parse(ids));
+            if (failGroup) throw new Error("grouped email read failed");
+            return statement.bind(ids).all();
+          } }) };
+        }
+        if (/^SELECT email FROM users/i.test(sql)) {
+          return { bind: (id) => ({ async first() {
+            individual.push(id);
+            if (id === failId) throw new Error("individual email read failed");
+            return statement.bind(id).first();
+          } }) };
+        }
+        return statement;
+      },
+    },
+  };
+  return { bindings, grouped, individual };
+}
+
+test("member pages read emails only for their workspace and page, preserving order and guest channels", async () => {
+  const { key } = await makeKey({ scopes: ["members:read"] });
+  await env.DB.prepare("UPDATE memberships SET created_at = '2026-01-01' WHERE org_id = ?1").bind(ORG).run();
+  await env.DB.prepare("UPDATE memberships SET role = 'guest' WHERE org_id = ?1 AND user_github_id = '7602'").bind(ORG).run();
+  await env.DB.prepare("UPDATE users SET email = NULL WHERE github_id = '7603'").run();
+  await env.DB.prepare(`INSERT INTO users (github_id, login, email, created_at)
+    VALUES ('external-member', 'u:external@example.test', 'external@example.test', '2026-01-01')`).run();
+  await env.DB.prepare(`INSERT INTO memberships (org_id, user_github_id, created_at)
+    VALUES ('other-team', 'external-member', '2026-01-01')`).run();
+  await env.DB.prepare(`INSERT INTO conversation_members (org_id, channel, login, added_at) VALUES
+    (?1, 'b:guest-room', 'u:mika@hr.jp', '2026-01-01'),
+    ('other-team', 'b:other-room', 'u:mika@hr.jp', '2026-01-01')`).bind(ORG).run();
+
+  const { bindings, grouped, individual } = trackEmailReads();
+  const get = async (query) => {
+    const res = await call(`/admin/v1/members?${query}`, { key, bindings });
+    expect(res.status).toBe(200);
+    return res.json();
+  };
+  const first = await get(`limit=2&cursor=${encodeURIComponent(btoa("-1"))}`);
+  expect(first).toEqual({ data: [
+    { ref: await memberRef(ORG, "7601"), name: "Toru", email: "toru@hr.jp", role: "owner", joined_at: "2026-01-01", joined_via: null },
+    { ref: await memberRef(ORG, "7602"), name: "Mika", email: "mika@hr.jp", role: "guest", joined_at: "2026-01-01", joined_via: null, channels: ["guest-room"] },
+  ], next_cursor: btoa("2") });
+  const last = await get(`limit=2&cursor=${encodeURIComponent(first.next_cursor)}`);
+  expect(last.data).toHaveLength(1);
+  expect(last.data[0]).toMatchObject({ ref: await memberRef(ORG, "7603"), email: null });
+  expect(last.next_cursor).toBeNull();
+  expect(await get(`cursor=${encodeURIComponent(btoa("3"))}`)).toEqual({ data: [], next_cursor: null });
+  expect(grouped).toEqual([["7601", "7602"]]);
+  expect(individual).toEqual(["7603"]);
+});
+
+test("member pages retry failed grouped email reads per member and missing emails stay null", async () => {
+  const { key } = await makeKey();
+  await env.DB.prepare("UPDATE memberships SET created_at = '2026-01-01' WHERE org_id = ?1").bind(ORG).run();
+  const { bindings, grouped, individual } = trackEmailReads({ failGroup: true, failId: "7602" });
+  const page = await call("/admin/v1/members?limit=2", { key, bindings });
+  expect(page.status).toBe(200);
+  expect((await page.json()).data.map(({ email }) => email)).toEqual(["toru@hr.jp", null]);
+  expect(grouped).toEqual([["7601", "7602"]]);
+  expect(individual).toEqual(["7601", "7602"]);
+
+  const single = await call(`/admin/v1/members/${await memberRef(ORG, "7602")}`, { key, bindings });
+  expect(single.status).toBe(200);
+  expect((await single.json()).data.email).toBeNull();
+  expect(grouped).toHaveLength(1);
+  expect(individual).toEqual(["7601", "7602", "7602"]);
 });
 
 test("the API describes itself without a key", async () => {
