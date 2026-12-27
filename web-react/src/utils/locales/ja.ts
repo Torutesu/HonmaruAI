@@ -2575,6 +2575,7 @@ const table: Record<string, string> = {
   'Last used {when}': '最終利用 {when}',
   'Link': 'リンク',
   'Load more': 'さらに読み込む',
+  'Load all replies': 'すべての返信を読み込む',
   'Manage': '管理',
   'Manages the workspace': 'ワークスペースを管理',
   'My keywords': 'マイキーワード',

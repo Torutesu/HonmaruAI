@@ -1647,6 +1647,7 @@ const table: Record<string, string> = {
   'Last used {when}': 'Zuletzt genutzt {when}',
   'Link': 'Link',
   'Load more': 'Mehr laden',
+  'Load all replies': 'Alle Antworten laden',
   'Manage': 'Verwalten',
   'Manages the workspace': 'Verwaltet den Workspace',
   'My keywords': 'Meine Stichwörter',

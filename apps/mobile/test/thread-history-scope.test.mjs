@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+import test from 'node:test'
+import * as paging from '../src/lib/threadHistory.ts'
+
+// Run the route's actual loader and commit cleanup without mounting native views.
+const source = readFileSync(new URL('../src/app/c/[channel].tsx', import.meta.url), 'utf8')
+const start = source.indexOf('  useLayoutEffect(')
+const end = source.indexOf('  const renderMessage', start)
+assert.ok(start >= 0 && end > start)
+const loaderCode = stripTypeScriptTypes(`
+export default function createLoader(bindings) {
+  const {
+    api, here, channel, thread, threadId, token, isCurrentToken, selected, generation,
+    focused, pending, history, setMessages, setMore, setCursor, setError, setLoading,
+    setAction, setThread, ApiError, coversOldest, threadRows, threadCursor,
+    firstReplyLimit, olderReplyLimit, useCallback, useLayoutEffect, useFocusEffect
+  } = bindings
+  ${source.slice(start, end)}
+  return load
+}
+`)
+const { default: createLoader } = await import(`data:text/javascript,${encodeURIComponent(loaderCode)}`)
+
+class ApiError extends Error {
+  constructor(status) {
+    super('Access denied')
+    this.status = status
+  }
+}
+
+const parent = { id: 'parent', createdAt: '2026-12-26T12:00:00.000Z' }
+const recent = { id: 'recent', createdAt: '2026-12-26T12:00:02.000Z' }
+const older = { id: 'older', createdAt: '2026-12-26T12:00:01.000Z' }
+const complete = { parent, replies: [older, recent] }
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+
+function opened(here = 'workspace-a') {
+  const state = { messages: [parent, recent], cursor: 'older-cursor', error: null }
+  const thread = { id: parent.id, fromReply: false }
+  const requests = []
+  let activeToken = 'account-a'
+  let dispose
+  const load = createLoader({
+    ...paging, ApiError, here, channel: 'b:room', thread, threadId: thread.id, token: activeToken,
+    api: { request: (path, options) => {
+      const answer = deferred()
+      requests.push({ path, options, ...answer })
+      return answer.promise
+    } },
+    isCurrentToken: token => token === activeToken,
+    selected: { current: thread }, generation: { current: 0 }, focused: { current: true },
+    pending: { current: null }, history: { current: { cursor: state.cursor, expanded: false, oldest: recent } },
+    setMessages: update => { state.messages = typeof update === 'function' ? update(state.messages) : update },
+    setCursor: value => { state.cursor = value },
+    setError: value => { state.error = value },
+    setLoading: () => {}, setAction: () => {}, setMore: () => {}, setThread: () => {},
+    useCallback: callback => callback,
+    useLayoutEffect: setup => { dispose = setup() },
+    useFocusEffect: () => {},
+  })
+  return { load, state, requests, dispose, replaceToken: token => { activeToken = token } }
+}
+
+test('a denied refresh clears the thread even if an authorized older response arrives later', async () => {
+  const view = opened()
+  const paging = view.load({ before: view.state.cursor })
+  const refresh = view.load()
+  view.requests[1].reject(new ApiError(403))
+  await refresh
+  view.requests[0].resolve({ parent, replies: [older], more: false })
+  await paging
+  assert.deepEqual(view.state.messages, [])
+  assert.equal(view.state.cursor, null)
+  assert.equal(view.state.error.message, 'Access denied')
+  assert.equal(view.requests.length, 2)
+})
+
+test('a changed credential blocks both a pending result and callbacks from the old render', async () => {
+  const view = opened()
+  const pending = view.load({ before: view.state.cursor })
+  view.replaceToken('account-b')
+  await view.load()
+  view.requests[0].resolve({ parent, replies: [older], more: false })
+  await pending
+  assert.deepEqual(view.state.messages, [parent, recent])
+  assert.equal(view.state.cursor, 'older-cursor')
+  assert.equal(view.requests.length, 1)
+})
+
+test('a stale refresh cannot fetch a full snapshot with the replacement credential', async () => {
+  const view = opened()
+  const refresh = view.load()
+  view.replaceToken('account-b')
+  view.requests[0].resolve({ parent, replies: [older], more: true, nextCursor: 'new-cursor' })
+  await refresh
+  assert.deepEqual(view.state.messages, [parent, recent])
+  assert.equal(view.requests.length, 1)
+})
+
+test('a scope switch invalidates older pages at unmount before focus cleanup', async () => {
+  const previous = opened()
+  const paging = previous.load({ before: previous.state.cursor })
+  previous.dispose()
+  const next = opened('workspace-b')
+  const refresh = next.load()
+  previous.requests[0].resolve({ parent, replies: [older], more: false })
+  await paging
+  next.requests[0].reject(new ApiError(404))
+  await refresh
+  assert.deepEqual(previous.state.messages, [parent, recent])
+  assert.deepEqual(next.state.messages, [])
+  assert.equal(next.requests[0].options.query.orgId, 'workspace-b')
+})
+
+test('load all retries without the page limit and leaves read receipts alone', async () => {
+  const view = opened()
+  const loadAll = view.load({ all: true })
+  view.requests[0].reject(Error('Connection dropped'))
+  await loadAll
+  assert.deepEqual(view.state.messages, [parent, recent])
+  assert.ok(view.state.error.all)
+  const retry = view.load({ all: true })
+  assert.equal(view.requests[1].options.query.limit, undefined)
+  assert.equal(view.requests[1].options.query.before, undefined)
+  view.requests[1].resolve(complete)
+  await retry
+  assert.deepEqual(view.state.messages, [parent, older, recent])
+  assert.equal(view.state.cursor, null)
+  assert.equal(view.requests.length, 2)
+})
+
+test('a refresh racing load all still loads the full history and drops the stale response', async () => {
+  const view = opened()
+  const explicit = view.load({ all: true })
+  const refresh = view.load()
+  assert.equal(view.requests[1].options.query.limit, undefined)
+  view.requests[1].resolve(complete)
+  await refresh
+  view.requests[0].resolve({ parent, replies: [older] })
+  await explicit
+  assert.deepEqual(view.state.messages, [parent, older, recent])
+  assert.equal(view.requests[2].path, '/channels/read')
+  assert.equal(view.requests[2].options.body.at, recent.createdAt)
+  assert.equal(view.requests.length, 3)
+})
