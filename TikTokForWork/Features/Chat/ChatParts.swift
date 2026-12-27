@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -563,13 +564,24 @@ final class ChatMediaURLs: ObservableObject {
     @Published private(set) var generation = UUID()
     @Published private var sessionRejected = false
     var onSessionRejected: (() -> Void)?
+    private static let photoByteLimit = 64 * 1024 * 1024
     private let photos = NSCache<NSString, UIImage>()
     private var photoLoads: [String: (source: URL, task: Task<UIImage?, Never>)] = [:]
-    private var originals = ChatPhotoOriginals()
+    private var memoryWarning: AnyCancellable?
+    private var originals = ChatPhotoOriginals() {
+        didSet {
+            if originals.retainedBytes != oldValue.retainedBytes {
+                photos.totalCostLimit = Self.photoByteLimit - originals.retainedBytes
+            }
+        }
+    }
 
     init() {
-        photos.totalCostLimit = 64 * 1024 * 1024 - ChatPhotoOriginals.byteLimit
+        photos.totalCostLimit = Self.photoByteLimit
         photos.countLimit = 128
+        memoryWarning = NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.originals.discardAll() }
     }
 
     func reset(sessionRejected: Bool = false) {
@@ -578,7 +590,7 @@ final class ChatMediaURLs: ObservableObject {
         photoLoads.values.forEach { $0.task.cancel() }
         photoLoads.removeAll()
         photos.removeAllObjects()
-        originals = ChatPhotoOriginals()
+        originals.discardAll()
         asked = [:]; failures = [:]; refused = [:]; fresh = [:]; orgId = nil
     }
 
@@ -613,16 +625,17 @@ final class ChatMediaURLs: ObservableObject {
         if let pending = photoLoads[file.id] {
             loading = pending
         } else {
+            let originalGeneration = originals.generation
             let task = Task<UIImage?, Never> {
                 let download = await fetch(source)
                 guard !Task.isCancelled, generation == started else { return nil }
                 photoLoads[file.id] = nil
                 let image = download?.image
+                if let original = download?.original, photoSource(file, base: base) == source {
+                    originals.insert(original, for: file.id, generation: originalGeneration)
+                }
                 if let image, let pixels = image.cgImage {
                     photos.setObject(image, forKey: key, cost: pixels.bytesPerRow * pixels.height)
-                }
-                if let original = download?.original, photoSource(file, base: base) == source {
-                    originals.insert(original, for: file.id)
                 }
                 return image
             }
@@ -853,7 +866,7 @@ struct ChatAttachments: View {
             ForEach(files) { f in
                 if let base = assets.base, let url = media.address(f, base: base) {
                     Button {
-                        if previewAddress(f) != nil {
+                        if preview == nil, previewAddress(f) != nil {
                             previewGeneration = media.generation
                             preview = f
                         }
@@ -906,7 +919,9 @@ struct ChatAttachments: View {
         .onChange(of: previewURL) { _, next in
             if next == nil { preview = nil }
         }
-        .onChange(of: media.generation) { _, _ in preview = nil }
+        .onChange(of: media.generation) { _, next in
+            if previewGeneration != next { preview = nil }
+        }
         .task(id: previewURL) {
             guard previewURL != nil, let file = preview, file.isPicture,
                   let current = files.first(where: { $0.id == file.id }), let expiry = media.expiry(current) else { return }

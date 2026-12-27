@@ -247,11 +247,11 @@ struct ChatPhotoOriginal {
 }
 
 struct ChatPhotoOriginals {
-    // The decoded image cache reserves this much for compressed originals.
     static let byteLimit = 8 * 1024 * 1024
     static let entryByteLimit = 5 * 1024 * 1024
     private var entries: [(fileID: String, original: ChatPhotoOriginal)] = []
-    private var bytes = 0
+    private(set) var retainedBytes = 0
+    private(set) var generation = UUID()
 
     struct Validator {
         let id: UUID
@@ -259,18 +259,25 @@ struct ChatPhotoOriginals {
         let source: URL
     }
 
-    mutating func insert(_ original: ChatPhotoOriginal, for fileID: String) {
+    mutating func insert(_ original: ChatPhotoOriginal, for fileID: String, generation: UUID) {
+        // A download already in flight when memory was reclaimed may still display.
+        // Its compressed bytes should not fill the cache again.
+        guard self.generation == generation else { return }
         remove(fileID)
-        while bytes + original.data.count > Self.byteLimit || entries.count >= 8 {
-            bytes -= entries.removeFirst().original.data.count
+        while retainedBytes + original.data.count > Self.byteLimit || entries.count >= 8 {
+            retainedBytes -= entries.removeFirst().original.data.count
         }
         entries.append((fileID, original))
-        bytes += original.data.count
+        retainedBytes += original.data.count
+    }
+
+    mutating func discardAll() {
+        self = ChatPhotoOriginals()
     }
 
     mutating func remove(_ fileID: String, matching id: UUID? = nil) {
         guard let index = entries.firstIndex(where: { $0.fileID == fileID && (id == nil || $0.original.id == id) }) else { return }
-        bytes -= entries.remove(at: index).original.data.count
+        retainedBytes -= entries.remove(at: index).original.data.count
     }
 
     func validator(for fileID: String, source: URL) -> Validator? {

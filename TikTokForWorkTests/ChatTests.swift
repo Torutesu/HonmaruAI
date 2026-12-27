@@ -467,7 +467,8 @@ final class ChannelRecordTests: XCTestCase {
         XCTAssertNil(try ChatPhotoOriginal(data: data, response: response(200, renewed, strong), source: url))
         XCTAssertNil(ChatPhotoOriginal(data: Data(count: data.count + 1), response: initial, source: url))
         var originals = ChatPhotoOriginals()
-        originals.insert(try XCTUnwrap(ChatPhotoOriginal(data: data, response: initial, source: url)), for: "photo")
+        let generation = originals.generation
+        originals.insert(try XCTUnwrap(ChatPhotoOriginal(data: data, response: initial, source: url)), for: "photo", generation: generation)
         let validator = try XCTUnwrap(originals.validator(for: "photo", source: url))
         XCTAssertNil(originals.validator(for: "other", source: url))
         XCTAssertNil(originals.validator(for: "photo", source: renewed))
@@ -479,11 +480,37 @@ final class ChannelRecordTests: XCTestCase {
         XCTAssertEqual(originals.confirmed(for: "photo", validator: validator, response: unchanged), data)
 
         let replacement = try XCTUnwrap(ChatPhotoOriginal(data: data, response: initial, source: url))
-        originals.insert(replacement, for: "other")
+        originals.insert(replacement, for: "other", generation: generation)
         XCTAssertNil(originals.confirmed(for: "photo", validator: validator, response: unchanged))
         let next = try XCTUnwrap(originals.validator(for: "other", source: url))
         originals.remove("other")
         XCTAssertNil(originals.confirmed(for: "other", validator: next, response: unchanged))
+    }
+
+    func testDiscardingPhotoOriginalsReleasesBudgetAndBlocksOldDownloads() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/photo"))
+        let data = Data(repeating: 1, count: 4096)
+        let tag = ["ETag": "\"version-1\""]
+        let initial = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: tag))
+        let unchanged = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 304, httpVersion: nil, headerFields: tag))
+        let original = try XCTUnwrap(ChatPhotoOriginal(data: data, response: initial, source: url))
+        var originals = ChatPhotoOriginals()
+        let started = originals.generation
+        originals.insert(original, for: "photo", generation: started)
+        let validator = try XCTUnwrap(originals.validator(for: "photo", source: url))
+        XCTAssertEqual(originals.retainedBytes, data.count)
+
+        originals.discardAll()
+        XCTAssertEqual(originals.retainedBytes, 0)
+        XCTAssertNil(originals.confirmed(for: "photo", validator: validator, response: unchanged))
+        originals.insert(original, for: "photo", generation: started)
+        XCTAssertNil(originals.validator(for: "photo", source: url))
+        XCTAssertEqual(originals.retainedBytes, 0)
+
+        let next = try XCTUnwrap(ChatPhotoOriginal(data: data, response: initial, source: url))
+        originals.insert(next, for: "photo", generation: originals.generation)
+        XCTAssertEqual(originals.retainedBytes, data.count)
+        XCTAssertNil(originals.confirmed(for: "photo", validator: validator, response: unchanged))
     }
 
     @MainActor
