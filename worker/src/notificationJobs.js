@@ -151,7 +151,15 @@ export async function drainCardNotifications(env, send, now = Date.now()) {
   if (!claimed && jobs.length === DRAIN_BATCH_SIZE) {
     const blockedLogins = new Set(jobs.map(job => job.login));
     const lookahead = await selectJobs(2 * DRAIN_BATCH_SIZE);
-    await drainBatch(lookahead.filter(job => !blockedLogins.has(job.login)).slice(0, DRAIN_BATCH_SIZE));
+    const candidates = lookahead.filter(job => !blockedLogins.has(job.login));
+    if (candidates.length) {
+      await drainBatch(candidates.slice(0, DRAIN_BATCH_SIZE));
+    } else if (blockedLogins.size === 1 && lookahead.length === 2 * DRAIN_BATCH_SIZE) {
+      // One recipient can fill both pages during a long lease. Check one
+      // further page for the oldest unrelated card and use a single slot.
+      const next = (await selectJobs(3 * DRAIN_BATCH_SIZE)).find(job => !blockedLogins.has(job.login));
+      if (next) await runCardNotification(env, next.id, send, now, next);
+    }
   }
   // Finished jobs and their deliveries past a week are trimmed by the daily
   // pruneGrowth (retention.js). Here, every minute, the same two deletes

@@ -133,10 +133,10 @@ test('a retry claim only reads the earlier part of a tied queue', async () => {
   expect(rowsRead).toBeLessThan(50);
 });
 
-test('an unrelated retry passes a full batch blocked by an older live claim', async () => {
+test.each([25, 60])('an unrelated retry passes %i cards blocked by an older live claim', async waiting => {
   const now = Date.now();
   const tied = [];
-  for (let index = 0; index < 25; index++) {
+  for (let index = 0; index < waiting; index++) {
     tied.push(await queueDigest(`tied-${index}`, 'reader', now));
   }
   const unrelated = await queueDigest('unrelated', 'other', now);
@@ -150,7 +150,9 @@ test('an unrelated retry passes a full batch blocked by an older live claim', as
   expect(send.mock.calls.map(([, input]) => input.deliveryJobId)).toEqual([unrelated]);
   expect(await job(tied[0])).toMatchObject({attempts: 0, lease_until: null});
   expect(await job(leased)).toMatchObject({state: 'pending', lease_until: new Date(expires).toISOString()});
-  await drainCardNotifications(env, send, expires);
+  for (let index = 0; index < waiting; index += 25) {
+    await drainCardNotifications(env, send, expires + (index / 25) * 60_000);
+  }
   expect(send.mock.calls.map(([, input]) => input.deliveryJobId)).toEqual([unrelated, ...tied]);
   expect(await job(leased)).toMatchObject({state: 'failed', lease_until: null, attempts: MAX_ATTEMPTS});
   expect(await job(unrelated)).toMatchObject({state: 'sent', attempts: 1});
