@@ -75,32 +75,73 @@ const LIVE = `m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS (
 const SHARED = `${LIVE} AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%' OR EXISTS (
   SELECT 1 FROM message_files f WHERE f.org_id=m.org_id AND f.channel=m.channel AND f.message_id=m.id))`;
 
-/// The most messages one gallery request reads. No index can find shared
-/// items (a link is a LIKE on the body), so each request walks the
-/// conversation backwards in growing windows and stops here: a long
-/// conversation with little shared costs a bounded read per request, never
-/// its whole history.
+/// Bound the ordinary history walk. Recent shares usually fill a page in
+/// the first few windows.
 export const SHARED_SCAN_LIMIT = 1000;
+const GALLERY_CANDIDATE_LIMIT = 256;
+
+// Try the sparse lookup only when the whole candidate set fits. Cap both
+// index reads before filtering by time or checking for live replies, so a
+// room full of hidden replies or orphaned claims also costs a bounded read.
+async function sparseSharedRows(db, orgId, key, size, cursor) {
+  try {
+    const { results } = await db.prepare(`
+      WITH links AS MATERIALIZED (
+        SELECT m.rowid AS position FROM channel_messages m INDEXED BY idx_gallery_message_links
+        WHERE m.org_id=?1 AND m.channel=?2 AND instr(m.body, '://') > 0
+        LIMIT ${GALLERY_CANDIDATE_LIMIT + 1}
+      ), claimed AS MATERIALIZED (
+        SELECT f.message_id FROM message_files f INDEXED BY idx_gallery_claimed_files
+        WHERE f.org_id=?1 AND f.channel=?2 AND +f.message_id IS NOT NULL
+        LIMIT ${GALLERY_CANDIDATE_LIMIT + 1}
+      ), bounds AS MATERIALIZED (
+        SELECT (SELECT count(*) FROM links) <= ${GALLERY_CANDIDATE_LIMIT}
+           AND (SELECT count(*) FROM claimed) <= ${GALLERY_CANDIDATE_LIMIT} AS complete
+      ), candidates AS (
+        SELECT position FROM links WHERE (SELECT complete FROM bounds)
+        UNION
+        SELECT m.rowid FROM claimed CROSS JOIN channel_messages m ON m.id=claimed.message_id
+        WHERE (SELECT complete FROM bounds) AND m.org_id=?1 AND m.channel=?2
+      ), hits AS (
+        SELECT m.rowid AS position, m.id, m.parent_id, m.created_at, m.author_login, m.kind, m.body, 1 AS shared
+        FROM candidates CROSS JOIN channel_messages m ON m.rowid=candidates.position
+        WHERE m.org_id=?1 AND m.channel=?2 AND (m.created_at, m.rowid) < (?4, ?5) AND ${SHARED}
+        ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3
+      )
+      SELECT hits.*, bounds.complete FROM bounds LEFT JOIN hits ON bounds.complete
+      ORDER BY hits.created_at DESC, hits.position DESC
+    `).bind(orgId, key, size, ...cursor).all();
+    if (results?.[0]?.complete !== 1) return null;
+    return results[0].position === null ? [] : results;
+  } catch (error) {
+    // Without either index, retain the cursor from the ordinary walk.
+    if (/\bno such index: (?:idx_gallery_message_links|idx_gallery_claimed_files)\b/i.test(String(error))) return null;
+    throw error;
+  }
+}
 
 /// Page by source message so a photo, document and link stay together. A
-/// page holds up to `limit` items; it comes back short or empty, with a
-/// cursor, only when SHARED_SCAN_LIMIT messages were read without filling
-/// it. Without a cursor, nothing older is left.
+/// page holds up to `limit` items. After an empty history walk, the sparse
+/// lookup can jump straight to older candidates. If it cannot, return the
+/// history cursor for the next request.
 export async function sharedItems(db, orgId, key, members, { limit, before }) {
   const items = [];
   let cursor = before || null, scanned = 0, more = true, last = null;
-  while (items.length < limit && more && scanned < SHARED_SCAN_LIMIT) {
-    const size = Math.min(SHARED_SCAN_LIMIT - scanned, Math.max(limit * 2, scanned));
+  while (items.length < limit && more) {
+    const sparse = scanned === SHARED_SCAN_LIMIT;
+    if (sparse && items.length) break;
+    const size = sparse ? limit * 2 : Math.min(SHARED_SCAN_LIMIT - scanned, Math.max(limit * 2, scanned));
     // The window is read through idx_channel_messages; only shared rows carry
     // their body out of it.
-    const { results = [] } = await db.prepare(`
+    const results = sparse ? await sparseSharedRows(db, orgId, key, size, cursor) : (await db.prepare(`
       SELECT position, id, parent_id, created_at, author_login, kind, CASE WHEN shared THEN body END AS body, shared FROM (
         SELECT m.rowid AS position, m.id, m.parent_id, m.created_at, m.author_login, m.kind, m.body, (${SHARED}) AS shared
         FROM channel_messages m
         WHERE m.org_id=?1 AND m.channel=?2 ${cursor ? "AND (m.created_at, m.rowid) < (?4, ?5)" : ""}
         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?3)
       ORDER BY created_at DESC, position DESC
-    `).bind(orgId, key, size, ...(cursor || [])).all();
+    `).bind(orgId, key, size, ...(cursor || [])).all()).results || [];
+    if (results === null) break;
     const files = await filesFor(db, orgId, results.filter(row => row.shared).map(row => row.id));
     let stopped = -1;
     for (let i = 0; i < results.length; i++) {
@@ -122,6 +163,7 @@ export async function sharedItems(db, orgId, key, members, { limit, before }) {
     const full = results.length === size;
     more = stopped >= 0 ? stopped < results.length - 1 || full : full;
     if (last) cursor = [last.created_at, last.position];
+    if (sparse) break;
   }
   const nextCursor = more && last
     ? btoa(JSON.stringify([last.created_at, last.position])).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : null;
