@@ -1,7 +1,7 @@
 import {getWorkflow} from './workflows.js';
 import {getMessage} from '../channels.js';
 import {mayUseConversation} from './conversationAccess.js';
-import {isMember} from '../db.js';
+import {businessSlug,isMember} from '../db.js';
 
 async function threadCandidates(db,orgId,userId,input){
  const before=input?.before==null||input.before===''?null:Number(input.before);
@@ -10,8 +10,36 @@ async function threadCandidates(db,orgId,userId,input){
    WHERE org_id=?1 AND parent_id IS NULL AND deleted_at IS NULL AND kind='message' AND (?2 IS NULL OR rowid<?2)
    ORDER BY rowid DESC LIMIT 51`).bind(orgId,before).all();
  const page=results.slice(0,50),access=new Map(),candidates=[];
+ const roomSlugs=new Set();
  for(const root of page){
+  if(typeof root.channel==='string'&&root.channel.startsWith('b:')){
+   const slug=root.channel.slice(2);
+   if(businessSlug(slug)===slug)roomSlugs.add(slug);
+   continue;
+  }
   if(!access.has(root.channel))access.set(root.channel,await mayUseConversation(db,orgId,userId,root.channel));
+ }
+ if(roomSlugs.size){
+  // Business sources require a persisted, non-deleted Room and a current
+  // non-guest workspace member. Read the Room and its grants together.
+  const {results:rooms=[]}=await db.prepare(`
+    SELECT b.slug,b.private,EXISTS(
+      SELECT 1 FROM conversation_members c
+      WHERE c.org_id=b.org_id AND c.channel='b:'||b.slug AND c.login=u.login
+    ) AS roomMember
+    FROM businesses b
+    JOIN memberships m ON m.org_id=b.org_id AND m.user_github_id=?2
+    JOIN users u ON u.github_id=m.user_github_id
+    WHERE b.org_id=?1 AND LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'
+      AND b.slug IN (SELECT value FROM json_each(?3))
+      AND NOT EXISTS(
+        SELECT 1 FROM hx_room_access r
+        WHERE r.org_id=b.org_id AND r.channel='b:'||b.slug AND r.deleted_at IS NOT NULL
+      )
+  `).bind(orgId,String(userId),JSON.stringify([...roomSlugs])).all().catch(()=>({results:[]}));
+  for(const room of rooms)access.set(`b:${room.slug}`,!room.private||room.roomMember===1);
+ }
+ for(const root of page){
   if(access.get(root.channel))candidates.push({id:root.id,channel:root.channel,body:root.body.slice(0,240),createdAt:root.createdAt});
  }
  return {candidates,nextCursor:results.length>50?page[page.length-1].cursor:null};
