@@ -70,7 +70,7 @@ import { JumpToPresent, newBelowLabel } from './JumpToPresent'
 import { FollowingLog } from './FollowingLog'
 import { PaneResizer, PANE_MIN } from './PaneResizer'
 import { useT } from '../utils/i18n'
-import { useMembers, agentMentionables, agentsIn, mentionKind, mentionTarget } from '../utils/mentions'
+import { useMembers, agentMentionables, agentsIn, createMentionResolver } from '../utils/mentions'
 import type { AgentFace } from '../utils/mentions'
 import { meReader } from '../utils/mentionsMe'
 import { useMentionMenu, useMentionHighlight } from './MentionMenu'
@@ -4636,20 +4636,22 @@ export const ClassicList: React.FC<Props> = ({
 
   /// Words as written, with Slack's formatting read back: lines kept,
   /// links clickable, @names marked.
-  const agentHandles = new Set(agents.map((a) => a.handle.normalize('NFKC').toLowerCase()))
+  const agentHandles = useMemo(() => new Set(agents.map((a) => a.handle.normalize('NFKC').toLowerCase())), [agents])
+  const resolveMention = useMemo(() => createMentionResolver(withAI), [withAI])
   // Only an @name that reaches somebody is drawn as a mention; one that
   // names nobody stays a word, so a typo reads as one.
   // A person's opens their card: the ref goes with it, for onMentionClick.
   const richText = (text: string) => renderRich(text, (part) => {
-    const kind = mentionKind(part, withAI)
-    if (!kind) return ''
+    const mention = resolveMention(part)
+    if (!mention) return ''
+    const { kind, target } = mention
     if (kind === 'ai') return 'slk-mention ai'
     if (kind === 'agent' || agentHandles.has(part.replace(/^[@＠]/, '').replace(/[にへ]$/, '').normalize('NFKC').toLowerCase())) return 'slk-mention agent'
     // Your own name, stronger than anyone else's.
     if (kind === 'person' && readsMe.namesMe(part)) return 'slk-mention me'
-    // "@agents" and the like read as a person to mentionKind; only somebody
+    // "@agents" and the like read as a person to the resolver; only somebody
     // on the team has a card.
-    const who = kind === 'person' ? memberByRef(mentionTarget(part, withAI)?.ref) : undefined
+    const who = kind === 'person' ? memberByRef(target?.ref) : undefined
     if (who) return { className: 'slk-mention', ref: who.ref }
     return `slk-mention${kind === 'group' ? ' group' : ''}`
   })
