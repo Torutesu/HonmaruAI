@@ -3,6 +3,8 @@ import { afterEach, expect, test } from "vitest";
 import { createSession, upsertMembership, upsertUser } from "../src/db.js";
 import { hashPassword, newSaltHex } from "../src/auth.js";
 import { setMode } from "../src/harness/mode.js";
+import { handleExternalThreads } from "../src/externalThreads.js";
+import { openCollaboratorRef } from "../src/harness/collaboratorRefs.js";
 import { externalThreadPermission, threadAudienceAccessSql } from "../src/harness/externalThreadAudience.js";
 import { fetchMock } from "./helpers/fetch-mock.js";
 import schemaSql from "../schema.sql?raw";
@@ -134,6 +136,76 @@ test("Thread share accepts a selected collaborator reference and still rejects w
   // A raw account id is no longer a way to name someone.
   expect((await call(endpoint, sessions.owner, "POST", { recipientGithubId: ids.guest, permission: "view" })).status).toBe(404);
   expect((await call(endpoint, sessions.owner, "POST", { recipientRef: "c1.not-a-ref", permission: "view" })).status).toBe(404);
+});
+
+test("Thread share lists read the handle key once per response and recover from a dropped read", async () => {
+  const { orgId, rootId, ids, sessions } = await setup();
+  const scope = { orgId, resourceType: "thread", resourceId: rootId };
+  const url = new URL(`https://example.com/external/threads/${orgId}/${rootId}/shares`);
+  const keyName = "collaborator-ref-key";
+  // Seed a synthetic key so counts exclude first-use initialization.
+  const setKey = (byte) => env.DB.prepare("INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)")
+    .bind(keyName, byte.repeat(32), new Date().toISOString()).run();
+  await setKey("a1");
+
+  function list(token = sessions.owner, { dropRead = false } = {}) {
+    let reads = 0;
+    const DB = new Proxy(env.DB, { get(db, key) {
+      if (key === "prepare") return (sql) => {
+        const statement = db.prepare(sql);
+        if (!/^SELECT value FROM kv WHERE key = /i.test(sql)) return statement;
+        return { bind(name) {
+          const bound = statement.bind(name);
+          if (name !== keyName) return bound;
+          return { async first() {
+            reads++;
+            if (dropRead) throw new Error("fixture dropped the key read");
+            return bound.first();
+          } };
+        } };
+      };
+      return typeof db[key] === "function" ? db[key].bind(db) : db[key];
+    } });
+    const request = new Request(url, { headers: { "x-session-token": token } });
+    return handleExternalThreads(request, { ...env, DB }, url).then(async response => ({
+      status: response.status, shares: (await response.json()).shares, reads,
+    }));
+  }
+
+  expect(await list()).toEqual({ status: 200, shares: [], reads: 0 });
+  const recipients = [ids.guest, ids.otherOrg];
+  for (const [index, id] of recipients.entries()) {
+    await env.DB.prepare(`INSERT INTO hx_external_resource_grants
+      (id,org_id,resource_type,resource_id,recipient_github_id,permission,granted_by,granted_at)
+      VALUES (?1,?2,'thread',?3,?4,'view',?5,'2026-01-01T00:00:00.000Z')`)
+      .bind(`${rootId}-grant-${index}`, orgId, rootId, id, ids.owner).run();
+  }
+  expect(await list(sessions.editor)).toMatchObject({ status: 404, reads: 0 });
+
+  const [first, second] = await Promise.all([list(), list()]);
+  const allRefs = new Set();
+  async function checkList({ status, shares, reads }) {
+    expect(status).toBe(200);
+    expect(reads).toBe(1);
+    expect(shares).toHaveLength(2);
+    for (const [index, share] of shares.entries()) {
+      const { ref } = share.recipient;
+      expect(share).toMatchObject({ id: `${rootId}-grant-${index}`, permission: "view",
+        recipient: { name: index === 0 ? "guest" : "otherOrg", email: null },
+        recipientIsMember: false, suspended: false });
+      expect(allRefs.has(ref)).toBe(false);
+      allRefs.add(ref);
+      expect(await openCollaboratorRef(env.DB, scope, ref)).toBe(recipients[index]);
+      expect(await openCollaboratorRef(env.DB, { ...scope, resourceType: "app" }, ref)).toBeNull();
+    }
+  }
+  await checkList(first);
+  await checkList(second);
+
+  await setKey("b2");
+  expect(await openCollaboratorRef(env.DB, scope, first.shares[0].recipient.ref)).toBeNull();
+  await expect(list(sessions.owner, { dropRead: true })).rejects.toThrow("fixture dropped the key read");
+  await checkList(await list());
 });
 
 // #956: email sign-up accounts are `email:<address>` / `u:<address>`, SSO

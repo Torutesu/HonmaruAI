@@ -12,7 +12,7 @@ import { sha256Hex } from "./auth.js";
 import { deliverExternalInvite } from "./externalInviteMail.js";
 import { audit } from "./audit.js";
 import { enforce } from "./ratelimit.js";
-import { sealCollaboratorRef, openCollaboratorRef, outsiderLabel } from "./harness/collaboratorRefs.js";
+import { sealCollaboratorRef, sealCollaboratorRefs, openCollaboratorRef, outsiderLabel } from "./harness/collaboratorRefs.js";
 import {
   cleanThreadAudienceInput, externalThreadPermission, listThreadAudienceRooms,
   readThreadAudience, threadAudienceAccessSql, writeThreadAudience,
@@ -205,8 +205,8 @@ async function searchExternalCollaborators(request, env, url, actor) {
     // So a result carries a sealed handle for the share call and a name to
     // show, and nothing the address can be read back from (#956).
     const scope = { orgId, resourceType: type, resourceId };
-    const people = [];
-    for (const person of results) people.push({ ref: await sealCollaboratorRef(env.DB, scope, String(person.githubId)), ...outsiderLabel(person) });
+    const refs = await sealCollaboratorRefs(env.DB, scope, results.map(person => person.githubId));
+    const people = results.map((person, index) => ({ ref: refs[index], ...outsiderLabel(person) }));
     return json({ people });
   } catch {
     return fail("Collaborator search is unavailable until the account directory migration completes.", 503);
@@ -232,13 +232,13 @@ async function shareThread(request, env, orgId, rootId, actor) {
         AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?3)
       ORDER BY g.granted_at DESC,g.id LIMIT 100`).bind(orgId,rootId,now).all();
     const scope = { orgId, resourceType: "thread", resourceId: rootId };
-    const shares = [];
-    for (const row of results) shares.push({
+    const refs = await sealCollaboratorRefs(env.DB, scope, results.map(row => row.github_id));
+    const shares = results.map((row, index) => ({
       id:row.id,permission:row.permission,grantedAt:row.granted_at,expiresAt:row.expires_at||null,
-      recipient:{ref:await sealCollaboratorRef(env.DB, scope, String(row.github_id)),name:outsiderLabel({githubId:row.github_id,login:row.login,name:row.name}).name,email:row.invited_email||null},
+      recipient:{ref:refs[index],name:outsiderLabel({githubId:row.github_id,login:row.login,name:row.name}).name,email:row.invited_email||null},
       recipientIsMember:Boolean(row.recipient_is_member),
       suspended:Boolean(row.recipient_is_member),
-    });
+    }));
     return json({shares});
   }
   const input = await request.json().catch(() => null);

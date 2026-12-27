@@ -3,7 +3,7 @@ import { allowed } from '../permissions.js';
 import { getMode } from './mode.js';
 import { sha256Hex } from '../auth.js';
 import { deliverExternalInvite } from '../externalInviteMail.js';
-import { sealCollaboratorRef, openCollaboratorRef, outsiderLabel, recipientFromParam } from './collaboratorRefs.js';
+import { sealCollaboratorRef, sealCollaboratorRefs, openCollaboratorRef, outsiderLabel, recipientFromParam } from './collaboratorRefs.js';
 
 /// The account a grant response was about, for the audit record only: the
 /// response itself names that person by handle (#956).
@@ -308,9 +308,9 @@ export async function redeemExternalFileLink(env,{token,userId}){
 
 /// A File grant as its managers see it: a handle, a name and, only when the
 /// caller already knows it, an address.
-async function publicGrant(db,scope,row,email){
+function publicGrant(row,email,recipientRef){
   const label=outsiderLabel(row);
-  return {id:row.id,recipientRef:await sealCollaboratorRef(db,scope,String(row.githubId)),recipientName:label.name,recipientLogin:label.login,recipientEmail:email||null,permission:row.permission,grantedAt:row.grantedAt,expiresAt:row.expiresAt??null,revokedAt:row.revokedAt??null,revokedBy:row.revokedBy??null};
+  return {id:row.id,recipientRef,recipientName:label.name,recipientLogin:label.login,recipientEmail:email||null,permission:row.permission,grantedAt:row.grantedAt,expiresAt:row.expiresAt??null,revokedAt:row.revokedAt??null,revokedBy:row.revokedBy??null};
 }
 
 export async function handleExternalFileGrantRoutes(request, env, url, { orgId, userId }) {
@@ -336,8 +336,8 @@ export async function handleExternalFileGrantRoutes(request, env, url, { orgId, 
     // emailed invitation a manager typed it into (#956).
     const {results=[]}=await db.prepare("SELECT g.id,g.recipient_github_id AS githubId,u.login,u.name,(SELECT i.invited_email FROM hx_external_file_invites_v2 i WHERE i.org_id=g.org_id AND i.file_id=g.resource_id AND i.redeemed_by=g.recipient_github_id AND i.redeemed_at IS NOT NULL ORDER BY i.redeemed_at DESC LIMIT 1) AS invitedEmail,g.permission,g.granted_at AS grantedAt,g.expires_at AS expiresAt,g.revoked_at AS revokedAt,g.revoked_by AS revokedBy FROM hx_external_resource_grants g JOIN users u ON u.github_id=g.recipient_github_id WHERE g.org_id=?1 AND g.resource_type='file' AND g.resource_id=?2 ORDER BY g.granted_at DESC LIMIT 100")
       .bind(orgId,route.fileId).all();
-    const grants=[];
-    for(const row of results)grants.push(await publicGrant(db,scope,row,row.invitedEmail));
+    const refs=await sealCollaboratorRefs(db,scope,results.map(row=>row.githubId));
+    const grants=results.map((row,index)=>publicGrant(row,row.invitedEmail,refs[index]));
     return json({canManage:true,grants});
   }
   if(!manage)return json({message:'Only the file owner or a workspace admin can manage external access.'},403);
@@ -369,7 +369,8 @@ export async function handleExternalFileGrantRoutes(request, env, url, { orgId, 
       const grant=await grantExternalResource(db,{orgId,resourceType:'file',resourceId:route.fileId,recipientGithubId:String(recipient.githubId),grantedBy:String(userId),permission,expiresAt},at,{requireVerifiedExternalAccount:true});
       if(!grant)return json({message:'Workspace membership or account verification changed. Reload and retry.'},409);
       // The address goes back only to a caller who typed it.
-      const response=json({grant:await publicGrant(db,scope,{id:grant.id,...recipient,permission,grantedAt:at,expiresAt,revokedAt:null,revokedBy:null},picked?null:email),redemptionPath:'/external/files/'+encodeURIComponent(orgId)+'/'+encodeURIComponent(route.fileId)},201);
+      const recipientRef=await sealCollaboratorRef(db,scope,recipient.githubId);
+      const response=json({grant:publicGrant({id:grant.id,...recipient,permission,grantedAt:at,expiresAt,revokedAt:null,revokedBy:null},picked?null:email,recipientRef),redemptionPath:'/external/files/'+encodeURIComponent(orgId)+'/'+encodeURIComponent(route.fileId)},201);
       grantRecipients.set(response,String(recipient.githubId));
       return response;
     }catch(error){return json({message:error instanceof Error?error.message:'Could not grant file access.'},400)}
