@@ -7,6 +7,8 @@ import { appConversation } from './appConversations.js';
 import { visibleAppNotifications,readAppActivity } from './appActivity.js';
 import { mayUseApp } from './resourceAccess.js';
 import { mayUseConversation } from './conversationAccess.js';
+import { isGroupKey } from '../access.js';
+import { businessSlug } from '../db.js';
 import { listMembers } from '../team.js';
 import { mentionTokens, resolveMentions } from '../threads.js';
 import { getMessage, listThread, viewOf } from '../channels.js';
@@ -19,6 +21,97 @@ import { queueAppNotificationPush } from '../pushes.js';
 
 const scopeOf = input => ({ tableId: input.tableId || '', rowId: input.rowId || '' });
 const error = (message, status=400) => ({error:message,status});
+const SOURCE_ROOM_BATCH_SIZE = 32;
+
+function isCanonicalSourceRoom(channel) {
+  if (typeof channel !== 'string') return false;
+  if (channel.startsWith('b:')) return businessSlug(channel.slice(2)) === channel.slice(2);
+  if (channel.startsWith('dm:')) {
+    const logins = channel.slice(3).split('|');
+    return logins.length === 2 && logins[0] < logins[1];
+  }
+  if (channel.startsWith('ag:')) return /^ag:[\w-]{1,80}\|[^|]+$/.test(channel);
+  return isGroupKey(channel);
+}
+
+// Only canonical keys reach these reads. Check live app, workspace and room
+// access in the same SQL statement that reads candidates.
+const sourceRoomAllowed = channel => `EXISTS (
+  SELECT 1 FROM hx_app_links link
+  JOIN hx_apps app ON app.org_id=link.org_id AND app.id=link.app_id
+  JOIN memberships member ON member.org_id=link.org_id AND member.user_github_id=?3
+  JOIN users viewer ON viewer.github_id=member.user_github_id
+  WHERE link.org_id=?1 AND link.app_id=?2 AND link.channel=${channel}
+    AND app.created_by=?3 AND app.deleted_at IS NULL
+    AND LOWER(TRIM(COALESCE(member.role,'guest')))!='guest'
+    AND NOT EXISTS (SELECT 1 FROM workspace_tombstones t WHERE t.org_id=?1)
+    AND NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.org_id=?1 AND d.purge_started_at IS NOT NULL)
+    AND CASE
+      WHEN substr(link.channel,1,2)='b:' THEN EXISTS (
+        SELECT 1 FROM businesses b WHERE b.org_id=?1 AND b.slug=substr(link.channel,3)
+          AND NOT EXISTS (SELECT 1 FROM hx_room_access tombstone
+            WHERE tombstone.org_id=?1 AND tombstone.channel=link.channel AND tombstone.deleted_at IS NOT NULL)
+          AND (b.private=0 OR EXISTS (SELECT 1 FROM conversation_members c
+            WHERE c.org_id=?1 AND c.channel=link.channel AND c.login=viewer.login)))
+      WHEN substr(link.channel,1,2)='g:' THEN EXISTS (
+        SELECT 1 FROM conversation_members c WHERE c.org_id=?1 AND c.channel=link.channel AND c.login=viewer.login)
+      WHEN substr(link.channel,1,3)='dm:' THEN EXISTS (
+        SELECT 1 FROM memberships peer
+        LEFT JOIN users person ON person.github_id=peer.user_github_id
+        WHERE peer.org_id=?1 AND link.channel IN (
+          'dm:'||viewer.login||'|'||COALESCE(person.login,peer.user_github_id),
+          'dm:'||COALESCE(person.login,peer.user_github_id)||'|'||viewer.login))
+      WHEN substr(link.channel,1,3)='ag:' THEN EXISTS (
+        SELECT 1 FROM custom_agents agent
+        LEFT JOIN hx_agent_profiles profile ON profile.org_id=agent.org_id AND profile.agent_id=agent.id
+        WHERE agent.org_id=?1 AND agent.id=substr(link.channel,4,instr(link.channel,'|')-4)
+          AND link.channel='ag:'||agent.id||'|'||viewer.login AND viewer.login!=''
+          AND agent.deleted_at IS NULL AND (agent.scope='team' OR agent.owner_login=viewer.login)
+          AND (agent.owner_login=viewer.login OR COALESCE(profile.access,'everyone') NOT IN ('private','people')
+            OR (profile.access='people' AND EXISTS (SELECT 1 FROM json_each(
+              CASE WHEN json_valid(profile.people) THEN profile.people ELSE '[]' END) person
+              WHERE typeof(person.key)='integer' AND person.type='text' AND person.value=viewer.login))
+            OR (agent.scope='team' AND profile.agent_id IS NOT NULL AND EXISTS (SELECT 1 FROM hx_agent_members role
+              WHERE role.org_id=?1 AND role.agent_id=agent.id AND role.user_id=?3 AND role.member_since=member.created_at))))
+      ELSE 0
+    END
+)`;
+
+function sourceReadRows(result) {
+  if (result?.success !== true || !Array.isArray(result.results)) throw new Error('Unable to read app conversation sources.');
+  return result.results;
+}
+
+async function sourceCandidates(db, orgId, appId, userId) {
+  const scope = [orgId, appId, String(userId)];
+  const links = sourceReadRows(await db.prepare('SELECT channel FROM hx_app_links WHERE org_id=? AND app_id=?').bind(orgId,appId).all());
+  const channels = links.map(({channel}) => channel).filter(isCanonicalSourceRoom);
+  const candidates = [];
+  // Resolve the permitted index key before seeking into message history.
+  const query = `SELECT id,body,created_at AS createdAt FROM channel_messages
+    WHERE org_id=?1 AND channel=(SELECT ?4 WHERE ${sourceRoomAllowed('?4')})
+      AND parent_id IS NULL AND deleted_at IS NULL
+    ORDER BY created_at DESC LIMIT 30`;
+  for (let offset = 0; offset < channels.length; offset += SOURCE_ROOM_BATCH_SIZE) {
+    const batch = channels.slice(offset, offset + SOURCE_ROOM_BATCH_SIZE);
+    const reads = await db.batch(batch.map(channel => db.prepare(query).bind(...scope, channel)));
+    if (!Array.isArray(reads) || reads.length !== batch.length) throw new Error('Incomplete app conversation source batch.');
+    for (const [index, channel] of batch.entries()) {
+      for (const message of sourceReadRows(reads[index])) {
+        candidates.push({...message, body: message.body.slice(0, 120), channel});
+      }
+    }
+  }
+  if (channels.length <= SOURCE_ROOM_BATCH_SIZE || !candidates.length) return candidates;
+  // A later batch may outlive access to an earlier one. Check all rooms
+  // contributing bodies against one current snapshot before returning them.
+  const contributing = [...new Set(candidates.map(candidate => candidate.channel))];
+  const allowed = sourceReadRows(await db.prepare(`SELECT rooms.value AS channel FROM json_each(?4) rooms
+    WHERE ${sourceRoomAllowed('rooms.value')}`).bind(...scope, JSON.stringify(contributing)).all());
+  const visible = new Set(allowed.map(({channel}) => channel));
+  return candidates.filter(candidate => visible.has(candidate.channel));
+}
+
 /// Deliver only a cache-invalidation signal, and only to people who can read
 /// this exact App/record scope at the time of the write.
 export async function announceAppActivityChanged(db,env,orgId,appId,scope={},members=null){
@@ -47,14 +140,7 @@ export async function conversationSource(db, orgId, user, appId, input, write=fa
   if(source.thread_id!==root.id)return error('This app already has a source thread.',409);
   return {ok:true};
  }
- const {results:links}=await db.prepare('SELECT channel FROM hx_app_links WHERE org_id=? AND app_id=?').bind(orgId,appId).all();
- const candidates=[];
- if(String(app.created_by)===String(user.github_id))for(const link of links){
-  if(!await mayUseConversation(db,orgId,user.github_id,link.channel))continue;
-  const {results}=await db.prepare('SELECT id,body,created_at AS createdAt FROM channel_messages WHERE org_id=? AND channel=? AND parent_id IS NULL AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 30').bind(orgId,link.channel).all();
-  candidates.push(...results.map(m=>({...m,body:m.body.slice(0,120),channel:link.channel})));
- }
- return {candidates};
+ return {candidates:String(app.created_by)===String(user.github_id)?await sourceCandidates(db,orgId,appId,user.github_id):[]};
 }
 export async function sourceFor(db,orgId,user,appId){
  const source=await db.prepare('SELECT channel,thread_id AS threadId FROM hx_app_conversation_sources WHERE org_id=? AND app_id=?').bind(orgId,appId).first();
