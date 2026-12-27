@@ -107,6 +107,45 @@ test('recovery bounds each pass and records failed deletion without reporting su
  expect((await env.DB.prepare("SELECT * FROM hx_workspace_file_uploads WHERE status='cleanup'").all()).results).toHaveLength(2);
 });
 
+test('upload recovery seeks by key suffix and verifies the whole key and workspace',async()=>{
+ const now=Date.now();
+ const committedId='11111111-48b4-440a-96fe-0123456789ab';
+ const orphanId='22222222-48b4-440a-96fe-0123456789ab';
+ const key=id=>`org/upload-org/workspace-files/${id}`;
+ const committed=key(committedId),orphan=key(orphanId);
+ const file=env.DB.prepare(`INSERT INTO hx_workspace_files
+  (org_id,id,scope,path,created_by,created_login,created_at,updated_at,current_version)
+  VALUES (?,'referencing-file','workspace','other.txt','writer','writer','2026-10-25','2026-10-25',1)`);
+ const version=env.DB.prepare(`INSERT INTO hx_workspace_file_versions
+  (org_id,file_id,version,operation_id,kind,object_key,content_hash,content_type,size,created_by,created_login,created_at)
+  VALUES (?,'referencing-file',1,'operation','content',?,'fixture','text/plain',4,'writer','writer','2026-10-25')`);
+ const stage=env.DB.prepare(`INSERT INTO hx_workspace_file_uploads
+  VALUES ('upload-org',?,'file',?,'writer',0,?,?,'uploading')`);
+ await env.DB.batch([
+  file.bind('upload-org'),version.bind('upload-org',committed),
+  file.bind('another-org'),version.bind('another-org',orphan),
+  stage.bind(committedId,committed,now,now),stage.bind(orphanId,orphan,now,now),
+ ]);
+ await env.MEDIA.put(committed,'kept');
+ await env.MEDIA.put(orphan,'orphan');
+ const plans=[];
+ const db={prepare(query){return {bind(...args){
+  const statement=env.DB.prepare(query).bind(...args);
+  return {all:()=>statement.all(),async run(){
+   const {results}=await env.DB.prepare(`EXPLAIN QUERY PLAN ${query}`).bind(...args).all();
+   plans.push(results.map(row=>row.detail));
+   return statement.run();
+  }};
+ }}}};
+ expect(await recoverFileUploads({...env,DB:db},{now})).toEqual({examined:2,cleaned:1,committed:1,failed:0});
+ expect(await env.MEDIA.head(committed)).not.toBeNull();
+ expect(await env.MEDIA.head(orphan)).toBeNull();
+ expect(plans).toHaveLength(3);
+ for(const plan of plans){
+  expect(plan.some(detail=>/^SEARCH v\b.*idx_hx_upload_recovery_object_suffix/.test(detail))).toBe(true);
+ }
+});
+
 test('restoring deleted content appends independent bytes and preserves the source',async()=>{
  await upload();const original=await read();
  await appendFileVersion(env.DB,{...base,createdBy:base.userId,expectedVersion:1,kind:'deleted'});

@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS hx_workspace_file_uploads (
  PRIMARY KEY(org_id,id)
 );
 CREATE INDEX IF NOT EXISTS hx_workspace_file_uploads_due ON hx_workspace_file_uploads(expires_at);
+CREATE INDEX IF NOT EXISTS idx_hx_upload_recovery_object_suffix ON hx_workspace_file_versions(substr(object_key,-12)) WHERE object_key IS NOT NULL;
 
 /* MCP CLI binary transfers use bounded, actor-bound reservations separate from the R2 upload lease. */
 CREATE TABLE IF NOT EXISTS hx_mcp_workspace_file_uploads (
