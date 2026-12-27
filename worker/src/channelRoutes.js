@@ -155,10 +155,13 @@ export async function caller(env, request, orgId, { withMembership = false, alon
 }
 
 /// The caller, the channel they named, and how they see it — or why not.
-export async function inChannel(env, request, { orgId, channel }, { roomReceipt = false } = {}) {
-  // Room receipts need the Room's access checks and key. Neither uses the workspace roster.
-  const needsRoster = !roomReceipt || typeof channel !== "string" || !channel.startsWith("b:");
-  const alongside = needsRoster ? (session) => listMembers(env.DB, orgId, session.github_id) : null;
+export async function inChannel(env, request, { orgId, channel }, { skipRoomRoster = false, skipAgentRoster = false } = {}) {
+  // Room and agent access comes from their own records. Callers that only
+  // need the resolved channel or its view can skip the workspace roster.
+  const skipRoster = typeof channel === "string" && (
+    (skipRoomRoster && channel.startsWith("b:")) || (skipAgentRoster && channel.startsWith("ag:"))
+  );
+  const alongside = skipRoster ? null : (session) => listMembers(env.DB, orgId, session.github_id);
   const who = await caller(env, request, orgId, { alongside });
   if (who.denied) return who;
   const members = who.alongside ?? [];
@@ -1766,7 +1769,7 @@ export async function handleChannels(request, env, url, { route, after }) {
       }
       return json({ threads: threads.map(({ thread, lastReadAt, readVersion }) => ({ thread, lastReadAt, readVersion })) });
     }
-    const ctx = await inChannel(env, request, body, { roomReceipt: true });
+    const ctx = await inChannel(env, request, body, { skipRoomRoster: true });
     if (ctx.denied) return ctx.denied;
     const login = ctx.who.user.login;
     // One thread in it: Threads stops calling it unread.
@@ -1793,7 +1796,7 @@ export async function handleChannels(request, env, url, { route, after }) {
     if (limited) return limited;
     const body = await request.json().catch(() => null);
     if (!body || typeof body !== "object") return json({ message: "Invalid JSON body." }, 400);
-    const ctx = await inChannel(env, request, body, { roomReceipt: true });
+    const ctx = await inChannel(env, request, body, { skipRoomRoster: true });
     if (ctx.denied) return ctx.denied;
     const row = await getMessage(env.DB, body.orgId, String(body.messageId || ""));
     if (!row || row.deleted_at || row.channel !== ctx.resolved.key) return json({ message: "No such message." }, 404);
@@ -2750,7 +2753,8 @@ export async function handleChannels(request, env, url, { route, after }) {
     const limited = await enforce(env, request, "files");
     if (limited) return limited;
     const orgId = url.searchParams.get("orgId");
-    const ctx = await inChannel(env, request, { orgId, channel: url.searchParams.get("channel") });
+    const channel = url.searchParams.get("channel");
+    const ctx = await inChannel(env, request, { orgId, channel }, { skipRoomRoster: true, skipAgentRoster: true });
     if (ctx.denied) return ctx.denied;
     return uploadFile(request, env, url, { orgId, resolved: ctx.resolved, login: ctx.who.user.login });
   }
