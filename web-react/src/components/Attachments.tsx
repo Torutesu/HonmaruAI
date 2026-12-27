@@ -444,8 +444,8 @@ const UNPLAYABLE = 4
 /// A video or a song, played where it is with the browser's own controls,
 /// and under it its name and a way to save it. A video is drawn at the
 /// shape it was measured at, so the list does not move when it loads, and
-/// asked for its first frame when visible or focused; a
-/// song loads nothing until it is played. One this browser cannot play
+/// asked for its first frame when visible, focused, or jumped to. A song
+/// loads nothing until it is played. One this browser cannot play
 /// becomes the card that saves it.
 ///
 /// Once a player has a source, it holds onto that address. A file's signed

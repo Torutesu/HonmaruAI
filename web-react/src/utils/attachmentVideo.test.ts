@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { watchAttachmentVideo, toggleVideoFullscreen } from './attachmentVideo'
+import { prepareAttachmentVideo, watchAttachmentVideo, toggleVideoFullscreen } from './attachmentVideo'
 
 class Video extends EventTarget {
   ownerDocument = Object.assign(new EventTarget(), { fullscreenElement: null as Video | null, exitFullscreen: vi.fn(async () => {}) })
@@ -26,6 +26,27 @@ describe('attachment video playback', () => {
       disconnect = vi.fn()
     })
   }
+  it('starts only the first attachment in a jump destination before it becomes visible', () => {
+    setup()
+    const nearby = vi.fn(), first = vi.fn(), second = vi.fn()
+    const initial = new Video(), destination = new Video(), other = new Video()
+    const stop = [watchAttachmentVideo(asVideo(initial), nearby), watchAttachmentVideo(asVideo(destination), first),
+      watchAttachmentVideo(asVideo(other), second)]
+    const message = { querySelectorAll: () => [asVideo(destination), asVideo(other)] } as unknown as HTMLElement
+    try {
+      visibility(1, false)
+      prepareAttachmentVideo(message)
+      expect(first).toHaveBeenCalledOnce()
+      expect(nearby).not.toHaveBeenCalled()
+      expect(second).not.toHaveBeenCalled()
+      visibility(1, true)
+      prepareAttachmentVideo(message)
+      expect(first).toHaveBeenCalledOnce()
+      expect(second).not.toHaveBeenCalled()
+    } finally {
+      stop.forEach(unwatch => unwatch())
+    }
+  })
   it('pauses only other registered attachments across panes, preserving their position', () => {
     setup()
     const main = new Video(), thread = new Video(), jam = new Video()

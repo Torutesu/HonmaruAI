@@ -5,16 +5,31 @@ type SafariVideo = HTMLVideoElement & {
 }
 
 // Only message attachment videos register here; Jam/call video stays independent.
-const attachments = new Set<HTMLVideoElement>()
+const attachments = new Map<HTMLVideoElement, () => void>()
 const fullscreen = (video: SafariVideo) => video.ownerDocument.fullscreenElement === video || !!video.webkitDisplayingFullscreen
 
+// An explicit jump gives the destination a head start before scrolling through other clips.
+export function prepareAttachmentVideo(message: HTMLElement): void {
+  for (const video of message.querySelectorAll('video')) {
+    const prepare = attachments.get(video)
+    if (prepare) {
+      prepare()
+      return
+    }
+  }
+}
+
 export function watchAttachmentVideo(video: HTMLVideoElement, onFirstVisible?: () => void): () => void {
-  attachments.add(video)
   let visible = true
   let load = onFirstVisible
+  const prepare = () => {
+    load?.()
+    load = undefined
+  }
+  attachments.set(video, prepare)
   const pauseIfHidden = () => { if (!visible && !fullscreen(video) && !video.paused) video.pause() }
   const play = () => {
-    for (const other of attachments) if (other !== video && !other.paused) other.pause()
+    for (const other of attachments.keys()) if (other !== video && !other.paused) other.pause()
     pauseIfHidden()
   }
   video.addEventListener('play', play)
@@ -25,10 +40,7 @@ export function watchAttachmentVideo(video: HTMLVideoElement, onFirstVisible?: (
   const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
     const entry = entries[entries.length - 1]
     visible = entry.isIntersecting && entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0
-    if (visible) {
-      load?.()
-      load = undefined
-    }
+    if (visible) prepare()
     pauseIfHidden()
   }, { threshold: [0, 0.0001] })
   observer?.observe(video)

@@ -96,6 +96,7 @@ import { Sheet, SheetRow, MessageSheet, PeoplePicker, ForwardSheet, longPress } 
 import { PhoneDestinationComposer } from './PhoneDestinationComposer'
 import { copyImage, forwardMessage } from '../utils/forward'
 import { clipboardFiles, useUploads, PendingUploads, MessageFiles } from './Attachments'
+import { prepareAttachmentVideo } from '../utils/attachmentVideo'
 import { configureMediaUrls } from '../utils/mediaUrls'
 import { perfSample, serverTotal, configurePerfSamples } from '../utils/perfSamples'
 import { drainConnectionFailures } from '../utils/connectionFailures'
@@ -3705,7 +3706,12 @@ export const ClassicList: React.FC<Props> = ({
   const jumpTo = (id: string) => {
     setPins(null)
     const el = document.getElementById(`msg-${id}`)
-    if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); setFlash(id); setTimeout(() => setFlash(null), 1600) }
+    if (el) {
+      prepareAttachmentVideo(el)
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      setFlash(id)
+      setTimeout(() => setFlash(null), 1600)
+    }
   }
   // Leaving a conversation closes what was open on it.
   // eslint-disable-next-line react-hooks/exhaustive-deps
