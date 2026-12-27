@@ -124,6 +124,17 @@ test('the migration file selects only the two legacy outbox index drops', () => 
   assert.deepEqual(migrationStatements(statements.join('\n')), statements.slice(0, -1));
 });
 
+test('outbox retirement frees space before channel message migrations', () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const statements = migrationStatements(readFileSync(join(__dirname, '../../worker/migrations.sql'), 'utf8'));
+  const channelMigration = statements.findIndex(sql => sql.startsWith('ALTER TABLE channel_messages '));
+  for (const drop of outboxDrops) {
+    const retirement = statements.indexOf(drop);
+    assert.ok(retirement >= 0 && retirement < channelMigration);
+  }
+});
+
 test('outbox index retirement waits for replacement indexes even after a batch falls back', async () => {
   for (const status of [0, 1]) {
     const batches = [], singles = [];
