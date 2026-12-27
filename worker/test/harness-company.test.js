@@ -532,6 +532,72 @@ test('agent and MCP calls use published actions and recheck app visibility',asyn
  expect((await callExecutionTool(env,actor,'run_app_action',{appId:app.id})).isError).toBe(true);
 });
 
+test('named action discovery reads only the requested App outside the 50-App listing', async () => {
+ const { callExecutionTool } = await import('../src/harness/executionTools.js');
+ await env.DB.prepare("INSERT INTO org_settings (org_id,mode,updated_at) VALUES (?1,'harness','now')").bind(orgId).run();
+ const insertApp = env.DB.prepare(`INSERT INTO hx_apps (id,org_id,name,table_id,definition,created_by,created_at,updated_at)
+   VALUES (?1,?2,?1,?1,'{}','1',?3,?3)`);
+ const otherIds = Array.from({ length: 51 }, (_, i) => `other-${i}`);
+ await env.DB.batch(otherIds.map((id, i) =>
+   insertApp.bind(id, orgId, `2000-01-01T00:00:00.${String(i).padStart(3, '0')}Z`)));
+ await env.DB.prepare(`INSERT INTO hx_app_actions (org_id,app_id,name,version,draft,published,published_version,updated_at)
+   VALUES (?1,?2,'published',3,'new draft','return input',2,'now'), (?1,?2,'draft_only',1,'unpublished',NULL,NULL,'now')`)
+   .bind(orgId, app.id).run();
+
+ let reads = 0;
+ const countingDb = { prepare(sql) { reads++; return env.DB.prepare(sql); } };
+ const actor = { orgId, githubId: '2' };
+ const named = await callExecutionTool({ DB: countingDb }, actor, 'list_app_actions', { appId: app.id });
+ expect(named.structuredContent.apps).toEqual([{
+   id: app.id, name: app.name,
+   actions: [{ name: 'published', language: 'javascript', publishedVersion: 2, code: 'return input' }],
+ }]);
+ expect(JSON.stringify(named)).not.toMatch(/new draft|draft_only|unpublished/);
+ expect(reads).toBeLessThanOrEqual(4);
+
+ const unfiltered = await callExecutionTool(env, actor, 'list_app_actions');
+ expect(unfiltered.structuredContent.apps.map(({ id }) => id)).toEqual(otherIds.slice(0, 50));
+ expect(await callExecutionTool(env, actor, 'list_app_actions', { appId: '' })).toEqual(unfiltered);
+});
+
+test('named action discovery scopes App lookups to visible live Apps in the workspace', async () => {
+ const { callExecutionTool } = await import('../src/harness/executionTools.js');
+ await env.DB.prepare("INSERT INTO org_settings (org_id,mode,updated_at) VALUES (?1,'harness','now')").bind(orgId).run();
+ await env.DB.prepare(`INSERT INTO hx_apps (id,org_id,name,table_id,definition,created_by,created_at,updated_at,deleted_at)
+   VALUES ('cross-tenant','other-org','Other','other-table','{}','1','now','now',NULL),
+          ('deleted',?1,'Deleted','deleted-table','{}','1','now','now','now')`).bind(orgId).run();
+ await env.DB.prepare("INSERT INTO hx_app_access (org_id,app_id,visibility,version) VALUES (?1,?2,'private',1)")
+   .bind(orgId, app.id).run();
+
+ const actor = { orgId, githubId: '2' };
+ for (const appId of [app.id, 'cross-tenant', 'deleted', 'missing', 123, {}]) {
+   const named = await callExecutionTool(env, actor, 'list_app_actions', { appId });
+   expect(named.structuredContent.apps).toEqual([]);
+ }
+ const asOwner = await callExecutionTool(env, { orgId, githubId: '1' }, 'list_app_actions', { appId: app.id });
+ expect(asOwner.structuredContent.apps).toEqual([{ id: app.id, name: app.name, actions: [] }]);
+});
+
+test('named action discovery stops when the App or permission read fails', async () => {
+ const { callExecutionTool } = await import('../src/harness/executionTools.js');
+ await env.DB.prepare("INSERT INTO org_settings (org_id,mode,updated_at) VALUES (?1,'harness','now')").bind(orgId).run();
+ for (const failedRead of ['FROM hx_apps WHERE', 'JOIN memberships']) {
+   const statements = [];
+   const DB = {
+     prepare(sql) {
+       statements.push(sql);
+       const statement = env.DB.prepare(sql);
+       if (!sql.includes(failedRead)) return statement;
+       const fail = async () => { throw new Error('Read dropped'); };
+       return { bind: () => ({ first: fail, all: fail }) };
+     },
+   };
+   await expect(callExecutionTool({ DB }, { orgId, githubId: '2' }, 'list_app_actions', { appId: app.id }))
+     .rejects.toThrow('Read dropped');
+   expect(statements.some(sql => sql.includes('FROM hx_app_actions'))).toBe(false);
+ }
+});
+
 test('encrypted credentials are context-bound and cleared when the API origin changes',async()=>{
  const {useSecretKey,isSealed}=await import('../src/secrets.js');
  const {saveConnection,connections}=await import('../src/harness/appCapabilities.js');
