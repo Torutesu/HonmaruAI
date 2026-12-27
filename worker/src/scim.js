@@ -63,11 +63,15 @@ function parseFilter(text) {
   return { attr: m[1].toLowerCase(), value: m[2].replace(/\\(.)/g, "$1") };
 }
 
-function listResponse(items, startIndex, count) {
-  const start = Math.max(1, parseInt(startIndex, 10) || 1);
-  const size = count === null || count === undefined || count === "" ? 100 : Math.max(0, Math.min(200, parseInt(count, 10) || 0));
-  const page = items.slice(start - 1, start - 1 + size);
-  return scim({ schemas: [LIST], totalResults: items.length, startIndex: start, itemsPerPage: page.length, Resources: page });
+function listPage(rows, params) {
+  const startIndex = Math.max(1, parseInt(params.get("startIndex"), 10) || 1);
+  const count = params.get("count");
+  const size = count === null || count === "" ? 100 : Math.max(0, Math.min(200, parseInt(count, 10) || 0));
+  return { totalResults: rows.length, startIndex, rows: rows.slice(startIndex - 1, startIndex - 1 + size) };
+}
+
+function listResponse({ totalResults, startIndex }, resources) {
+  return scim({ schemas: [LIST], totalResults, startIndex, itemsPerPage: resources.length, Resources: resources });
 }
 
 // ---- Users ----
@@ -95,7 +99,11 @@ async function verifiedDomains(db, orgId) {
 
 async function presentUser(env, base, row) {
   const user = await getUserByGithubId(env.DB, row.user_github_id).catch(() => null);
-  const name = user?.name || row.display_name || row.user_name;
+  return userResource(base, row, user?.name);
+}
+
+function userResource(base, row, accountName) {
+  const name = accountName || row.display_name || row.user_name;
   return {
     schemas: [USER],
     id: row.id,
@@ -107,6 +115,23 @@ async function presentUser(env, base, row) {
     active: Boolean(row.active),
     meta: { resourceType: "User", created: row.created_at, lastModified: row.updated_at, location: `${base}/Users/${row.id}` },
   };
+}
+
+async function presentUserPage(env, base, rows) {
+  if (rows.length === 0) return [];
+  let results;
+  try {
+    ({ results } = await env.DB.prepare(
+      "SELECT github_id, name FROM users WHERE github_id IN (SELECT value FROM json_each(?1))"
+    ).bind(JSON.stringify(rows.map((row) => row.user_github_id))).all());
+  } catch {
+    // A failed name lookup used to fall back separately for each user.
+    const resources = [];
+    for (const row of rows) resources.push(await presentUser(env, base, row));
+    return resources;
+  }
+  const names = new Map((results || []).map((user) => [user.github_id, user.name]));
+  return rows.map((row) => userResource(base, row, names.get(row.user_github_id)));
 }
 
 /// The account an address is: someone already here with it, or a new one.
@@ -201,9 +226,8 @@ async function users(request, env, url, key, base, rest, body) {
       else if (filter.attr === "id") rows = rows.filter((r) => r.id === filter.value);
       else return scimError(400, `Filtering by ${filter.attr} is not supported.`, "invalidFilter");
     }
-    const all = [];
-    for (const r of rows) all.push(await presentUser(env, base, r));
-    return listResponse(all, url.searchParams.get("startIndex"), url.searchParams.get("count"));
+    const page = listPage(rows, url.searchParams);
+    return listResponse(page, await presentUserPage(env, base, page.rows));
   }
   if (!rest && request.method === "POST") {
     const email = emailOf(body);
@@ -289,21 +313,49 @@ async function groupRow(db, orgId, id) {
   return db.prepare("SELECT * FROM scim_groups WHERE org_id = ?1 AND id = ?2").bind(orgId, id).first();
 }
 
+const GROUP_MEMBER_SOURCE = `FROM user_group_members g
+  JOIN users u ON u.login = g.login
+  JOIN scim_users s ON s.user_github_id = u.github_id AND s.org_id = g.org_id`;
+
 async function presentGroup(env, base, row) {
   const { results } = await env.DB.prepare(
-    `SELECT s.id, s.user_name FROM user_group_members g
-       JOIN users u ON u.login = g.login
-       JOIN scim_users s ON s.user_github_id = u.github_id AND s.org_id = g.org_id
-      WHERE g.org_id = ?1 AND g.handle = ?2 ORDER BY s.user_name`
+    `SELECT s.id, s.user_name ${GROUP_MEMBER_SOURCE}
+     WHERE g.org_id = ?1 AND g.handle = ?2 ORDER BY s.user_name`
   ).bind(row.org_id, row.handle).all();
+  return groupResource(base, row, results || []);
+}
+
+function groupResource(base, row, members) {
   return {
     schemas: [GROUP],
     id: row.id,
     ...(row.external_id ? { externalId: row.external_id } : {}),
     displayName: row.display_name,
-    members: (results || []).map((m) => ({ value: m.id, display: m.user_name, $ref: `${base}/Users/${m.id}` })),
+    ...(members && { members: members.map((m) => ({ value: m.id, display: m.user_name, $ref: `${base}/Users/${m.id}` })) }),
     meta: { resourceType: "Group", created: row.created_at, lastModified: row.updated_at, location: `${base}/Groups/${row.id}` },
   };
+}
+
+async function presentGroupPage(env, base, orgId, rows, excluded) {
+  if (excluded) return rows.map((row) => groupResource(base, row));
+  if (rows.length === 0) return [];
+  let results;
+  try {
+    ({ results } = await env.DB.prepare(
+      `SELECT g.handle, s.id, s.user_name ${GROUP_MEMBER_SOURCE}
+       WHERE g.org_id = ?1 AND g.handle IN (SELECT value FROM json_each(?2))
+       ORDER BY g.handle, s.user_name`
+    ).bind(orgId, JSON.stringify(rows.map((row) => row.handle))).all());
+  } catch {
+    // Large pages can exceed the size of one database response. Retry by
+    // group and let errors from those reads propagate as before.
+    const resources = [];
+    for (const row of rows) resources.push(await presentGroup(env, base, row));
+    return resources;
+  }
+  const members = new Map(rows.map((row) => [row.handle, []]));
+  for (const member of results || []) members.get(member.handle).push(member);
+  return rows.map((row) => groupResource(base, row, members.get(row.handle)));
 }
 
 /// Logins for SCIM user ids; people not provisioned here are left out.
@@ -345,13 +397,8 @@ async function groups(request, env, url, key, base, rest, body) {
       else return scimError(400, `Filtering by ${filter.attr} is not supported.`, "invalidFilter");
     }
     const excluded = fold(url.searchParams.get("excludedAttributes")).includes("members");
-    const all = [];
-    for (const r of rows) {
-      const g = await presentGroup(env, base, r);
-      if (excluded) delete g.members;
-      all.push(g);
-    }
-    return listResponse(all, url.searchParams.get("startIndex"), url.searchParams.get("count"));
+    const page = listPage(rows, url.searchParams);
+    return listResponse(page, await presentGroupPage(env, base, orgId, page.rows, excluded));
   }
   if (!rest && request.method === "POST") {
     const displayName = String(body.displayName || "").trim().slice(0, 120);
