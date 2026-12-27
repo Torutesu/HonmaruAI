@@ -1,5 +1,6 @@
 import {env} from 'cloudflare:test';
 import {beforeEach, expect, test} from 'vitest';
+import {MAX_MESSAGE_CHARS} from '../src/channels.js';
 import {conversationSource} from '../src/harness/appConversationFeatures.js';
 
 const org = 'source-picker';
@@ -143,4 +144,56 @@ test('a revocation during a later batch also removes earlier candidates', async 
   expect(candidates).toHaveLength(38);
   expect(candidates.map(({channel}) => channel)).not.toContain('b:room-00');
   expect(candidates.map(({channel}) => channel)).not.toContain('b:room-39');
+});
+
+test('mixed lists recheck DM, group and agent access at the final read', async () => {
+  await seedRooms(1);
+  const group = 'g:0123456789abcdef';
+  const dm = 'dm:peer|viewer';
+  const agent = 'ag:assigned|viewer';
+  await env.DB.batch([
+    join(group),
+    statement("INSERT INTO custom_agents(org_id,id,handle,name,instructions,owner_login,created_at,updated_at) VALUES(?,'assigned','assigned','Assigned','','peer',?,?)", org, at, at),
+    ...[group, dm, agent].flatMap(channel => [link(channel), message(channel)]),
+  ]);
+  const db = {
+    batch: stmts => env.DB.batch(stmts),
+    prepare(sql) {
+      const query = env.DB.prepare(sql);
+      if (!sql.startsWith('SELECT rooms.value AS channel')) return query;
+      return {bind(...args) {
+        const read = query.bind(...args);
+        return {async all() {
+          await env.DB.batch([
+            statement('DELETE FROM conversation_members WHERE org_id=? AND channel=?', org, group),
+            statement("DELETE FROM memberships WHERE org_id=? AND user_github_id='peer'", org),
+            statement("INSERT INTO hx_agent_profiles(org_id,agent_id,access,updated_at) VALUES(?,'assigned','private',?)", org, at),
+          ]);
+          return read.all();
+        }};
+      }};
+    },
+  };
+  expect((await pick(db)).candidates.map(row => row.channel)).toEqual(['b:room-00']);
+});
+
+test('a full batch bounds max-length bodies, including embedded NULs', async () => {
+  await seedRooms(32);
+  const body = '日'.repeat(118) + '\0🙂' + '日'.repeat(MAX_MESSAGE_CHARS - 121);
+  await statement(`WITH RECURSIVE messages(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM messages WHERE n<30)
+    INSERT INTO channel_messages(org_id,channel,id,body,created_at)
+    SELECT org_id,channel,channel||':'||n,?1,'2026-02-01' FROM hx_app_links CROSS JOIN messages
+    WHERE org_id=?2 AND app_id=?3`, body, org, app).run();
+  const db = {
+    prepare: sql => env.DB.prepare(sql),
+    async batch(stmts) {
+      const results = await env.DB.batch(stmts);
+      const bytes = new TextEncoder().encode(JSON.stringify(results)).length;
+      expect(bytes).toBeLessThan(1_100_000);
+      return results;
+    },
+  };
+  const {candidates} = await pick(db);
+  expect(candidates).toHaveLength(960);
+  expect(new Set(candidates.map(row => row.body))).toEqual(new Set([body.slice(0, 120)]));
 });

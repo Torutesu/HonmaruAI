@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import {currentSkillPolicy} from './skillPolicyProof.js';
 import {annotationProofRequiresIp} from './appReplyRequestProof.js';
 import {requestContext} from '../requestContext.js';
@@ -7,7 +8,7 @@ import { appConversation } from './appConversations.js';
 import { visibleAppNotifications,readAppActivity } from './appActivity.js';
 import { mayUseApp } from './resourceAccess.js';
 import { mayUseConversation } from './conversationAccess.js';
-import { isGroupKey } from '../access.js';
+import { nonBusinessConversationReadAuthority } from './conversationWriteAuthority.js';
 import { businessSlug } from '../db.js';
 import { listMembers } from '../team.js';
 import { mentionTokens, resolveMentions } from '../threads.js';
@@ -22,21 +23,17 @@ import { queueAppNotificationPush } from '../pushes.js';
 const scopeOf = input => ({ tableId: input.tableId || '', rowId: input.rowId || '' });
 const error = (message, status=400) => ({error:message,status});
 const SOURCE_ROOM_BATCH_SIZE = 32;
+const SOURCE_PREVIEW_LENGTH = 120;
 
-function isCanonicalSourceRoom(channel) {
-  if (typeof channel !== 'string') return false;
-  if (channel.startsWith('b:')) return businessSlug(channel.slice(2)) === channel.slice(2);
-  if (channel.startsWith('dm:')) {
-    const logins = channel.slice(3).split('|');
-    return logins.length === 2 && logins[0] < logins[1];
-  }
-  if (channel.startsWith('ag:')) return /^ag:[\w-]{1,80}\|[^|]+$/.test(channel);
-  return isGroupKey(channel);
+function isCanonicalBusinessRoom(channel) {
+  if (!channel.startsWith('b:')) return false;
+  const slug = channel.slice(2);
+  return businessSlug(slug) === slug;
 }
 
-// Only canonical keys reach these reads. Check live app, workspace and room
-// access in the same SQL statement that reads candidates.
-const sourceRoomAllowed = channel => `EXISTS (
+// Business rooms have a small indexed access predicate. Other rooms still
+// go through mayUseConversation and use shared SQL to fence the reads.
+const sourceRoomAllowed = (channel, businessOnly) => `EXISTS (
   SELECT 1 FROM hx_app_links link
   JOIN hx_apps app ON app.org_id=link.org_id AND app.id=link.app_id
   JOIN memberships member ON member.org_id=link.org_id AND member.user_github_id=?3
@@ -46,70 +43,71 @@ const sourceRoomAllowed = channel => `EXISTS (
     AND LOWER(TRIM(COALESCE(member.role,'guest')))!='guest'
     AND NOT EXISTS (SELECT 1 FROM workspace_tombstones t WHERE t.org_id=?1)
     AND NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.org_id=?1 AND d.purge_started_at IS NOT NULL)
-    AND CASE
-      WHEN substr(link.channel,1,2)='b:' THEN EXISTS (
-        SELECT 1 FROM businesses b WHERE b.org_id=?1 AND b.slug=substr(link.channel,3)
-          AND NOT EXISTS (SELECT 1 FROM hx_room_access tombstone
-            WHERE tombstone.org_id=?1 AND tombstone.channel=link.channel AND tombstone.deleted_at IS NOT NULL)
-          AND (b.private=0 OR EXISTS (SELECT 1 FROM conversation_members c
-            WHERE c.org_id=?1 AND c.channel=link.channel AND c.login=viewer.login)))
-      WHEN substr(link.channel,1,2)='g:' THEN EXISTS (
-        SELECT 1 FROM conversation_members c WHERE c.org_id=?1 AND c.channel=link.channel AND c.login=viewer.login)
-      WHEN substr(link.channel,1,3)='dm:' THEN EXISTS (
-        SELECT 1 FROM memberships peer
-        LEFT JOIN users person ON person.github_id=peer.user_github_id
-        WHERE peer.org_id=?1 AND link.channel IN (
-          'dm:'||viewer.login||'|'||COALESCE(person.login,peer.user_github_id),
-          'dm:'||COALESCE(person.login,peer.user_github_id)||'|'||viewer.login))
-      WHEN substr(link.channel,1,3)='ag:' THEN EXISTS (
-        SELECT 1 FROM custom_agents agent
-        LEFT JOIN hx_agent_profiles profile ON profile.org_id=agent.org_id AND profile.agent_id=agent.id
-        WHERE agent.org_id=?1 AND agent.id=substr(link.channel,4,instr(link.channel,'|')-4)
-          AND link.channel='ag:'||agent.id||'|'||viewer.login AND viewer.login!=''
-          AND agent.deleted_at IS NULL AND (agent.scope='team' OR agent.owner_login=viewer.login)
-          AND (agent.owner_login=viewer.login OR COALESCE(profile.access,'everyone') NOT IN ('private','people')
-            OR (profile.access='people' AND EXISTS (SELECT 1 FROM json_each(
-              CASE WHEN json_valid(profile.people) THEN profile.people ELSE '[]' END) person
-              WHERE typeof(person.key)='integer' AND person.type='text' AND person.value=viewer.login))
-            OR (agent.scope='team' AND profile.agent_id IS NOT NULL AND EXISTS (SELECT 1 FROM hx_agent_members role
-              WHERE role.org_id=?1 AND role.agent_id=agent.id AND role.user_id=?3 AND role.member_since=member.created_at))))
-      ELSE 0
+    AND CASE WHEN substr(link.channel,1,2)='b:' THEN EXISTS (
+      SELECT 1 FROM businesses b WHERE b.org_id=?1 AND b.slug=substr(link.channel,3)
+        AND NOT EXISTS (SELECT 1 FROM hx_room_access tombstone
+          WHERE tombstone.org_id=?1 AND tombstone.channel=link.channel AND tombstone.deleted_at IS NOT NULL)
+        AND (b.private=0 OR EXISTS (SELECT 1 FROM conversation_members c
+          WHERE c.org_id=?1 AND c.channel=link.channel AND c.login=viewer.login)))
+      ELSE ${businessOnly ? '0' : nonBusinessConversationReadAuthority('?1', 'link.channel', '?3')}
     END
 )`;
+
+// SQLite text slicing stops at an embedded NUL. For that case use a bounded
+// UTF-8 prefix. Four bytes per code point cover the existing JS preview slice.
+const earlyNul = `instr(body,char(0)) BETWEEN 1 AND ${SOURCE_PREVIEW_LENGTH}`;
+const sourceRoomQuery = businessOnly => `SELECT id,created_at AS createdAt,
+    CASE WHEN NOT (${earlyNul}) THEN substr(body,1,${SOURCE_PREVIEW_LENGTH}) END AS body,
+    CASE WHEN ${earlyNul} THEN hex(substr(CAST(body AS BLOB),1,${4 * SOURCE_PREVIEW_LENGTH})) END AS bodyHex
+  FROM channel_messages
+  WHERE org_id=?1 AND channel=(SELECT ?4 WHERE ${sourceRoomAllowed('?4', businessOnly)})
+    AND parent_id IS NULL AND deleted_at IS NULL
+  ORDER BY created_at DESC LIMIT 30`;
 
 function sourceReadRows(result) {
   if (result?.success !== true || !Array.isArray(result.results)) throw new Error('Unable to read app conversation sources.');
   return result.results;
 }
 
+function sourcePreviewRows(result, channel) {
+  return sourceReadRows(result).map(({id, body, bodyHex, createdAt}) => ({
+    id, body: (bodyHex === null ? body : Buffer.from(bodyHex, 'hex').toString('utf8')).slice(0, SOURCE_PREVIEW_LENGTH),
+    createdAt, channel,
+  }));
+}
+
 async function sourceCandidates(db, orgId, appId, userId) {
   const scope = [orgId, appId, String(userId)];
   const links = sourceReadRows(await db.prepare('SELECT channel FROM hx_app_links WHERE org_id=? AND app_id=?').bind(orgId,appId).all());
-  const channels = links.map(({channel}) => channel).filter(isCanonicalSourceRoom);
-  const candidates = [];
-  // Resolve the permitted index key before seeking into message history.
-  const query = `SELECT id,body,created_at AS createdAt FROM channel_messages
-    WHERE org_id=?1 AND channel=(SELECT ?4 WHERE ${sourceRoomAllowed('?4')})
-      AND parent_id IS NULL AND deleted_at IS NULL
-    ORDER BY created_at DESC LIMIT 30`;
-  for (let offset = 0; offset < channels.length; offset += SOURCE_ROOM_BATCH_SIZE) {
-    const batch = channels.slice(offset, offset + SOURCE_ROOM_BATCH_SIZE);
-    const reads = await db.batch(batch.map(channel => db.prepare(query).bind(...scope, channel)));
-    if (!Array.isArray(reads) || reads.length !== batch.length) throw new Error('Incomplete app conversation source batch.');
-    for (const [index, channel] of batch.entries()) {
-      for (const message of sourceReadRows(reads[index])) {
-        candidates.push({...message, body: message.body.slice(0, 120), channel});
-      }
+  const channels = links.map(({channel}) => channel).filter(channel => typeof channel === 'string' && channel);
+  const business = channels.filter(isCanonicalBusinessRoom);
+  const other = channels.filter(channel => !channel.startsWith('b:'));
+  const byRoom = new Map();
+  const readOther = sourceRoomQuery(false);
+  for (const channel of other) {
+    if (await mayUseConversation(db, orgId, userId, channel)) {
+      byRoom.set(channel, sourcePreviewRows(await db.prepare(readOther).bind(...scope, channel).all(), channel));
     }
   }
-  if (channels.length <= SOURCE_ROOM_BATCH_SIZE || !candidates.length) return candidates;
-  // A later batch may outlive access to an earlier one. Check all rooms
-  // contributing bodies against one current snapshot before returning them.
-  const contributing = [...new Set(candidates.map(candidate => candidate.channel))];
+  const readBusiness = sourceRoomQuery(true);
+  for (let offset = 0; offset < business.length; offset += SOURCE_ROOM_BATCH_SIZE) {
+    const batch = business.slice(offset, offset + SOURCE_ROOM_BATCH_SIZE);
+    const reads = await db.batch(batch.map(channel => db.prepare(readBusiness).bind(...scope, channel)));
+    if (!Array.isArray(reads) || reads.length !== batch.length) throw new Error('Incomplete app conversation source batch.');
+    for (const [index, channel] of batch.entries()) byRoom.set(channel, sourcePreviewRows(reads[index], channel));
+  }
+  const contributing = channels.filter(channel => byRoom.get(channel)?.length);
+  if (!contributing.length) return [];
+  const hasOtherCandidates = other.some(channel => byRoom.get(channel)?.length);
+  if (business.length <= SOURCE_ROOM_BATCH_SIZE && !hasOtherCandidates) {
+    return contributing.flatMap(channel => byRoom.get(channel));
+  }
+  // Recheck every contributing room and link in one current snapshot after
+  // multiple reads. Earlier batches may have outlived a grant.
   const allowed = sourceReadRows(await db.prepare(`SELECT rooms.value AS channel FROM json_each(?4) rooms
-    WHERE ${sourceRoomAllowed('rooms.value')}`).bind(...scope, JSON.stringify(contributing)).all());
+    WHERE ${sourceRoomAllowed('rooms.value', !hasOtherCandidates)}`).bind(...scope, JSON.stringify(contributing)).all());
   const visible = new Set(allowed.map(({channel}) => channel));
-  return candidates.filter(candidate => visible.has(candidate.channel));
+  return contributing.flatMap(channel => visible.has(channel) ? byRoom.get(channel) : []);
 }
 
 /// Deliver only a cache-invalidation signal, and only to people who can read
