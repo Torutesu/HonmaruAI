@@ -7,6 +7,7 @@ type Request = {
 }
 
 let sharedChecker: ReturnType<typeof createSharedChecker> | undefined
+let workerHasResponded = false
 
 export function createWorkflowSyntaxChecker() {
   return (sharedChecker ??= createSharedChecker()).open()
@@ -33,17 +34,30 @@ function createSharedChecker() {
     stopWorker()
   }
 
+  function startWorker() {
+    if (worker || !workerAvailable) return worker
+    try {
+      worker = new Worker(new URL('./workflowSyntax.worker.ts', import.meta.url), { type: 'module' })
+      worker.onmessage = ({ data }: MessageEvent<WorkflowSyntaxResult | undefined>) => {
+        if (!completeWorkerCheck) return
+        workerHasResponded = true
+        completeWorkerCheck(data)
+      }
+      worker.onerror = failWorker
+      worker.onmessageerror = failWorker
+    } catch {
+      failWorker()
+    }
+    return worker
+  }
+
   function checkInWorker(code: string) {
+    const target = startWorker()
+    if (!target) return undefined
     return new Promise<WorkflowSyntaxResult | undefined>(resolve => {
       completeWorkerCheck = resolve
       try {
-        if (!worker) {
-          worker = new Worker(new URL('./workflowSyntax.worker.ts', import.meta.url), { type: 'module' })
-          worker.onmessage = ({ data }: MessageEvent<WorkflowSyntaxResult | undefined>) => completeWorkerCheck?.(data)
-          worker.onerror = failWorker
-          worker.onmessageerror = failWorker
-        }
-        worker.postMessage(code)
+        target.postMessage(code)
       } catch {
         failWorker()
       }
@@ -81,6 +95,10 @@ function createSharedChecker() {
       const editor = Symbol()
       editors.add(editor)
       return {
+        prepare() {
+          // On reopen, overlap worker startup with the debounce once this page has used the compiler.
+          if (workerHasResponded) startWorker()
+        },
         check(code: string, signal: AbortSignal, publish: Request['publish']) {
           // App automations can show several programs. Keep one compiler and one waiting draft per editor.
           pending.set(editor, { code, signal, publish })

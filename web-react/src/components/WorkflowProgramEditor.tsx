@@ -39,6 +39,7 @@ export function WorkflowProgramEditor({api,step,onChange,sourceApps=[]}:{api:Har
  useEffect(()=>{
   const code=step.code||''
   if(!code.trim()||bytes>48000){setCompileState({status:'idle',diagnostics:[],output:''});return}
+  syntaxChecker.current?.prepare()
   const controller=new AbortController()
   const timer=setTimeout(()=>{
    setCompileState(previous=>({...previous,status:'checking'}))
