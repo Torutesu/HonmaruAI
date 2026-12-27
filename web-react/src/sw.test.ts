@@ -80,7 +80,8 @@ function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Exi
   }
   const push = (data: Record<string, unknown>) => fire('push', { data: { json: () => data, text: () => JSON.stringify(data) } })
   const click = (data: Record<string, unknown>) => fire('notificationclick', { notification: { data, close: () => {} } })
-  const startNavigation = (path: string, options: { mode?: string; cache?: string; signal?: AbortSignal; headers?: Headers } = {}) => {
+  type FetchOptions = { mode?: string; cache?: string; signal?: AbortSignal; headers?: Headers }
+  const dispatchFetch = (path: string, options: FetchOptions = {}) => {
     let answered: Promise<Response> | undefined
     let work: Promise<unknown> = Promise.resolve()
     handlers.fetch({
@@ -88,8 +89,12 @@ function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Exi
       respondWith: (p: Promise<Response>) => { answered = p },
       waitUntil: (p: Promise<unknown>) => { work = p },
     })
-    if (!answered) throw new Error(`${path} was not answered`)
     return { response: answered, work }
+  }
+  const startNavigation = (path: string, options: FetchOptions = {}) => {
+    const { response, work } = dispatchFetch(path, options)
+    if (!response) throw new Error(`${path} was not answered`)
+    return { response, work }
   }
   const navigate = async (path: string, mode = 'navigate') => {
     const { response, work } = startNavigation(path, { mode })
@@ -99,7 +104,7 @@ function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Exi
     return res
   }
   const cachedResponse = (path: string) => caches.match(path) as Promise<Response | undefined>
-  return { shown, opened, posted, focused, push, click, fire, subscribed, deleted, navigate, startNavigation, cachedResponse }
+  return { shown, opened, posted, focused, push, click, fire, subscribed, deleted, navigate, dispatchFetch, startNavigation, cachedResponse }
 }
 
 describe('a push, shown', () => {
@@ -397,6 +402,7 @@ describe('the offline shell', () => {
   it.each([
     { path: '/?lang=en' }, { path: '/?' }, { path: '/privacy' }, { path: '/auth/callback' },
     { cache: 'reload' }, { cache: 'no-cache' }, { headers: new Headers({ authorization: 'Bearer fixture' }) },
+    { headers: new Headers({ 'x-session-token': 'fixture' }) },
   ])('allows navigation to finish at the origin for %o', async ({ path = '/', ...options }) => {
     vi.useFakeTimers()
     const origin = deferred()
@@ -593,6 +599,11 @@ describe('the offline shell', () => {
 
 
 describe('asset cache content validation', () => {
+ it.each(['authorization', 'x-session-token'])('leaves same-origin account reads with %s to the network', async header => {
+   const w = worker({ cached: { 'honmaru-shell-v3': { '/me': new Response('old account') } } })
+   const { response } = w.dispatchFetch('/me', { mode: 'cors', headers: new Headers({ [header]: 'new-session' }) })
+   expect(response).toBeUndefined()
+ })
  it('does not retain HTML fallbacks under a missing JavaScript asset', async () => {
    const fetch = vi.fn().mockResolvedValue(new Response('<html>fallback</html>', {headers:{'content-type':'text/html'}}))
    const w = worker({fetch})

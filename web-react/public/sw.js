@@ -60,6 +60,10 @@ function isAppAddress(url) {
   return !url.href.split('#', 1)[0].includes('?') && (url.pathname === '/' || url.pathname === '/index.html')
 }
 
+function hasSessionHeaders(req) {
+  return req.headers.has('authorization') || req.headers.has('x-session-token')
+}
+
 function canSaveDocument(response) {
   const headers = response.headers
   return response.status === 200 && !response.redirected
@@ -183,7 +187,7 @@ function requestDeadline(req, ms) {
 async function offlineDocument(req, url, cache) {
   req.signal?.throwIfAborted()
   const document = await cache.then(async store => {
-    if (!store || req.headers.has('authorization')) return null
+    if (!store || hasSessionHeaders(req)) return null
     const own = isInfoAddress(url) ? await store.match(req) : null
     if (own) return own
     // HTML and assets can fail independently. After the document deadline,
@@ -200,7 +204,7 @@ async function offlineDocument(req, url, cache) {
 
 function serveNavigation(event, url) {
   const req = event.request
-  const publicRequest = !req.headers.has('authorization')
+  const publicRequest = !hasSessionHeaders(req)
   const app = publicRequest && isAppAddress(url)
   // Reloads must reach the origin, including the reload after a lazy chunk
   // disappears from a previous deploy.
@@ -270,6 +274,9 @@ self.addEventListener('fetch', (event) => {
     serveNavigation(event, url)
     return
   }
+
+  // A relay behind the app origin still needs to authenticate every read.
+  if (hasSessionHeaders(req)) return
 
   // Built assets carry a hash in their name and never change under it;
   // everything else on this origin is small and safe to keep. Cache first,

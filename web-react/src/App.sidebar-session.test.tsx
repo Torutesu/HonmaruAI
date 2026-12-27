@@ -28,7 +28,7 @@ function pendingQueue(workspace='org',token='old-token',user='reader') {
   return {q,get aborted(){return aborted}}
 }
 
-async function setup(orgs=[{id:'org'}]) {
+async function setup(orgs=[{id:'org'}], readMe?: (init?: RequestInit) => Promise<Response>) {
   const values=new Map([['sessionToken','old-token'],['userId','reader'],['orgId','org'],['host','synthetic.invalid']])
   const localStorage={getItem:(key:string)=>values.get(key)||null,setItem:(key:string,value:string)=>values.set(key,value),removeItem:(key:string)=>values.delete(key)}
   const listeners=new Map<string,Set<(e:any)=>void>>()
@@ -42,12 +42,47 @@ async function setup(orgs=[{id:'org'}]) {
   vi.stubGlobal('navigator',{onLine:true})
   vi.stubGlobal('window',{addEventListener:add,removeEventListener:remove,dispatchEvent:(event:Event)=>{for(const fn of listeners.get(event.type)||[])fn(event);return !event.defaultPrevented},confirm,location:{href:''}})
   vi.stubGlobal('document',{addEventListener:add,removeEventListener:remove,visibilityState:'visible'})
-  vi.stubGlobal('fetch',vi.fn(async (url:string)=>({ok:true,status:200,json:async()=>url.endsWith('/me')?{login:'reader',orgs}:{}})))
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (readMe && url.endsWith('/me')) return readMe(init)
+    return { ok: true, status: 200, json: async () => url.endsWith('/me') ? { login: 'reader', orgs } : {} }
+  }))
   let tree!:ReturnType<typeof create>
   await act(async()=>{tree=create(<App/>);await Promise.resolve();await Promise.resolve();await Promise.resolve()})
   return {tree,values,confirm,location,fire:(type:string,event:any)=>{for(const fn of listeners.get(type)||[])fn(event)}}
 }
 afterEach(()=>{clearSidebarSessionQueues();vi.unstubAllGlobals()})
+
+test('sign-out ends a pending session restore before the old response arrives', async () => {
+  let finish!: (response: Response) => void
+  const response = new Promise<Response>(resolve => { finish = resolve })
+  const ui = await setup([{ id: 'org' }], () => response)
+  await act(async () => {
+    for (const key of ['sessionToken', 'userId', 'orgId']) ui.values.delete(key)
+    ui.fire('storage', { key: 'sessionToken', newValue: null })
+  })
+  expect(JSON.stringify(ui.tree.toJSON())).toContain('welcome')
+  await act(async () => { finish(new Response(JSON.stringify({ login: 'reader', orgs: [{ id: 'org' }] }))) })
+  expect(ui.tree.root.findAllByProps({ 'data-logout': true })).toHaveLength(0)
+  expect(ui.values.has('userId')).toBe(false)
+  act(() => ui.tree.unmount())
+})
+
+test('an old restore refusal cannot clear a newer account before the storage event', async () => {
+  let finish!: (response: Response) => void
+  const response = new Promise<Response>(resolve => { finish = resolve })
+  const ui = await setup([{ id: 'org' }], async init => {
+    if (new Headers(init?.headers).get('x-session-token') === 'old-token') return response
+    return { ok: true, status: 200, json: async () => ({ login: 'next-reader', orgs: [{ id: 'next-org' }] }) } as Response
+  })
+  ui.values.set('sessionToken', 'next-token')
+  ui.values.set('userId', 'next-reader')
+  ui.values.set('orgId', 'next-org')
+  await act(async () => { finish(new Response(null, { status: 401 })) })
+  expect(ui.values.get('sessionToken')).toBe('next-token')
+  expect(ui.values.get('userId')).toBe('next-reader')
+  expect(ui.tree.root.findAllByProps({ 'data-logout': true }).length).toBeGreaterThan(0)
+  act(() => ui.tree.unmount())
+})
 
 test('explicit sign out can be canceled, then discards pending edits and warns',async()=>{
   const ui=await setup(), pending=pendingQueue()
