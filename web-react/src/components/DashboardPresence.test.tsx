@@ -240,6 +240,34 @@ test('a visible tab flushes presence without waiting for a throttled timer', asy
   expect(ui.renders()).toBe(renders)
 })
 
+test('resuming after hidden reconnects releases an empty presence window', async () => {
+  vi.useFakeTimers()
+  const ui = await mount()
+  ui.doc.visibilityState = 'hidden'
+  act(() => { ui.doc.dispatchEvent(new Event('visibilitychange')) })
+
+  let socket = ui.socket
+  for (const [index, delay] of [2000, 4000].entries()) {
+    act(() => socket.receive(`previous-${index}`))
+    act(() => socket.drop())
+    expect(ui.presence()).toEqual({})
+    advance(delay)
+    expect(sockets).toHaveLength(index + 2)
+    socket = sockets.at(-1)!
+    act(() => socket.open())
+  }
+
+  act(() => socket.receive('peer'))
+  advance(32)
+  expect(ui.presence()).toEqual({ peer: 'online' })
+  // Model suspension while an empty window's timer is still pending.
+  vi.setSystemTime(Date.now() + 60_001)
+  ui.doc.visibilityState = 'visible'
+  act(() => { ui.doc.dispatchEvent(new Event('visibilitychange')) })
+  act(() => socket.receive('peer', 'offline'))
+  expect(ui.presence()).toEqual({ peer: 'offline' })
+})
+
 test('the debug panel still records each presence event in order', async () => {
   vi.useFakeTimers()
   const ui = await mount('?debug')

@@ -442,8 +442,8 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       publishPresence()
     }
     const flushVisiblePresence = () => {
-      // Background timers can be throttled. Show the latest dots on return.
-      if (document.visibilityState === 'visible' && pendingPresence) flushPresence()
+      // Replace the throttled window on return, even if its batch is empty.
+      if (document.visibilityState === 'visible') flushPresence()
     }
     document.addEventListener('visibilitychange', flushVisiblePresence)
     let previousCards: AppState['cardsById'] | null = null
