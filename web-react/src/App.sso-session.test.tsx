@@ -121,7 +121,8 @@ test('an SSO callback started by a different account does not exchange or replac
  const store=storage()
  await bindSsoStart(store as unknown as Storage)
  store.values.set('sessionToken','new');store.values.set('userId','bob')
- const fetcher=vi.fn(async ()=>Response.json({login:'bob',orgs:[{id:'org'}]}))
+ const fetcher=vi.fn(async (url:string)=>Response.json(new URL(url).pathname==='/me'
+   ? {login:'bob',orgs:[{id:'org'}]} : {}))
  globals(store,'#/sso/done?code=old-code',fetcher as unknown as typeof fetch)
  let tree!:ReturnType<typeof create>
  await act(async()=>{tree=create(<App/>);await new Promise(resolve=>setTimeout(resolve,20))})
