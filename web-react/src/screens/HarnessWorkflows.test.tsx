@@ -31,6 +31,37 @@ async function open() {
   await act(async () => { tree = create(<HarnessWorkflows {...props} />) })
   await act(async () => { tree.root.findByProps({ 'data-workflow': workflow.id }).props.onClick() })
 }
+test('a failed workflow directory load stops loading and offers an explicit reload', async () => {
+  const updated = { ...workflow, name: 'Fresh workflow' }
+  state.api.workflows.mockRejectedValueOnce(new Error('Directory unavailable')).mockResolvedValueOnce({ workflows: [updated] })
+
+  await act(async () => { tree = create(<HarnessWorkflows {...props} />) })
+  expect(tree.root.findByProps({ role: 'alert' }).children).toContain('Directory unavailable')
+  expect(tree.root.findAllByProps({ className: 'empty' })).toHaveLength(0)
+  expect(state.api.workflows).toHaveBeenCalledTimes(1)
+
+  await act(async () => { await button('Reload workflows').props.onClick() })
+  expect(state.api.workflows).toHaveBeenCalledTimes(2)
+  expect(tree.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
+  expect(tree.root.findByProps({ 'data-workflow': workflow.id }).findByProps({ className: 'row-main' }).children).toContain(updated.name)
+})
+test('refreshing the workflow directory hides old rows until access is checked again', async () => {
+  await open()
+  let rejectRefresh!: (reason: Error) => void
+  state.api.workflows.mockReturnValueOnce(new Promise((_, reject) => { rejectRefresh = reject }))
+    .mockResolvedValueOnce({ workflows: [] })
+
+  await act(async () => { tree.root.findByProps({ 'aria-label': 'Back' }).props.onClick() })
+  const rowsWhileLoading = tree.root.findAllByProps({ 'data-workflow': workflow.id }).length
+  await act(async () => { rejectRefresh(new Error('Directory unavailable')) })
+  expect(rowsWhileLoading).toBe(0)
+  expect(tree.root.findAllByProps({ 'data-workflow': workflow.id })).toHaveLength(0)
+  expect(button('Edit workflow')).toBeUndefined()
+
+  await act(async () => { await button('Reload workflows').props.onClick() })
+  expect(tree.root.findAllByProps({ 'data-workflow': workflow.id })).toHaveLength(0)
+  expect(JSON.stringify(tree.toJSON())).toContain('No workflows yet.')
+})
 test('failed runs link to the source chat for recovery without rerunning the workflow',async()=>{
  const failed={id:'run_failed',workflowId:workflow.id,startedAt:'2026-10-24T10:00:00.000Z',status:'failed',trigger:'schedule',log:[],usage:null}
  state.api.workflow.mockResolvedValue({workflow,runs:[failed],summary:emptySummary,canEdit:true})

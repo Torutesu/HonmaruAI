@@ -318,6 +318,7 @@ const ScopedHarnessWorkflows: React.FC<WorkflowProps> = (props) => {
   const t = useT()
   const api = useApi(props)
   const [workflows, setWorkflows] = useState<Workflow[] | null>(null)
+  const [directoryError, setDirectoryError] = useState<string | null>(null)
   const [tables, setTables] = useState<Table[]>([])
   const [triggerApps,setTriggerApps]=useState<AppTriggerChoice[]>([])
   const [agents, setAgents] = useState<AgentFace[]>([])
@@ -390,7 +391,14 @@ const ScopedHarnessWorkflows: React.FC<WorkflowProps> = (props) => {
 
 
   const load = useCallback(() => act('load', async () => {
-    const [w, tb, appList] = await Promise.all([api.workflows(), api.tables(),api.apps?.().catch(()=>({apps:[]}))||Promise.resolve({apps:[]})])
+    setWorkflows(null)
+    const result = await Promise.all([api.workflows(), api.tables(),api.apps?.().catch(()=>({apps:[]}))||Promise.resolve({apps:[]})]).catch(error => {
+      setDirectoryError(error instanceof Error ? error.message : String(error))
+      return null
+    })
+    if (!result) return
+    const [w, tb, appList] = result
+    setDirectoryError(null)
     setWorkflows(w.workflows); setTables(tb.tables)
     const appChoices:Array<AppTriggerChoice|null>=[]
     for(let index=0;index<appList.apps.length;index+=6){
@@ -856,6 +864,10 @@ const ScopedHarnessWorkflows: React.FC<WorkflowProps> = (props) => {
         <button type="button" role="tab" aria-selected={showArchived} onClick={()=>setShowArchived(true)}>{t('Archived automations')}</button>
       </div>
       {(error||syncError) && <div className="form-error" role="alert">{error||syncError}</div>}
+      {directoryError !== null && <div>
+        <div className="form-error" role="alert">{directoryError}</div>
+        <button type="button" className="pill-btn quiet" disabled={!!busy} onClick={load}>{t('Reload workflows')}</button>
+      </div>}
       {hook && <div className="form-note">{t('Call this address to start it:')} <code className="hx-code">{hook}</code>{hookSecret && <> {t('Send this secret in the X-Hook-Secret header. It is shown only now:')} <code className="hx-code">{hookSecret}</code></>}</div>}
       {building && !manual && <section className="hx-generation hx-guided-setup" aria-label={t('Guided automation setup')}>
         {guidedMessages.length===0 ? <>
@@ -911,7 +923,7 @@ const ScopedHarnessWorkflows: React.FC<WorkflowProps> = (props) => {
           })}
         />
       )}
-      {workflows === null && <div className="empty">{t('Loading…')}</div>}
+      {workflows === null && (directoryError === null || busy === 'load') && <div className="empty">{t('Loading…')}</div>}
       {workflows && workflows.filter(w=>Boolean(w.archivedAt)===showArchived).length === 0 && !building && <div className="hx-resource-empty"><span className="hx-resource-symbol"><Icon name="zap" size={24} /></span><h2>{showArchived?t('No archived automations.'):t('No workflows yet.')}</h2><p>{showArchived?t('Archived automations keep their definitions and run history here.'):t('Automations do work on a schedule or when something happens in this room.')}</p>{!showArchived&&<button onClick={() => setBuilding(true)}>{t('Set up an automation')}</button>}</div>}
       <div className="rows">
         {workflows?.filter(w=>Boolean(w.archivedAt)===showArchived).map((w) => (
