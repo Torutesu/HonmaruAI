@@ -101,6 +101,17 @@ const roomsFound=async(search,query='violet')=>{
  return result.startsWith('{')?[...new Set(JSON.parse(result).messages.map(row=>row.room))].sort():result;
 };
 
+const interceptAudienceRead=(read)=>({
+ prepare(sql){
+  const statement=env.DB.prepare(sql);
+  if(!sql.includes('SELECT source.value AS channel FROM json_each(?2)'))return statement;
+  return {bind(...values){
+   const bound=statement.bind(...values);
+   return {all:()=>read(bound)};
+  }};
+ },
+});
+
 test('an answer in a public Room quotes only Rooms its whole audience can read',async()=>{
  const search=await shared('b:cafe');
  expect(search).toBeDefined();
@@ -130,6 +141,88 @@ test('a guest reading the answer narrows the sources to the Rooms they were let 
  expect(await roomsFound(await shared('b:cafe'))).toEqual(['b:cafe']);
  // A public Room the guest is not in is answered as before.
  expect(await roomsFound(await shared('b:other-room'))).toEqual(['b:cafe','b:other-room']);
+});
+
+test('public and private sources apply the original role and workspace rules to named readers',async()=>{
+ const group='g:0123456789abcdef';
+ for(const login of ['history-human','history-maker','history-guest','history-stale','history-deleted']){
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES(?1,?2,?3,?4)")
+   .bind(orgId,group,login,stamp).run();
+ }
+ for(const login of ['history-guest','history-stale']){
+  await upsertUser(env.DB,{githubId:login,login,name:login});
+ }
+ await env.DB.prepare(`INSERT INTO memberships(org_id,user_github_id,role,created_at)
+  VALUES(?1,'history-guest',' GuEsT ',?2),(?1,'history-deleted','guest',?2)`).bind(orgId,stamp).run();
+ await env.DB.prepare("UPDATE memberships SET role=?2 WHERE org_id=?1 AND user_github_id='history-maker'")
+  .bind(orgId,'\tguest\t').run();
+ await upsertMembership(env.DB,'another-workspace','history-stale','guest');
+ for(const [workspace,channel] of [[orgId,'b:cafe'],['another-workspace','b:other-room']]){
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES(?1,?2,'history-guest',?3)")
+   .bind(workspace,channel,stamp).run();
+ }
+ const search=await shared(group);
+ expect(await roomsFound(search)).toEqual(['b:cafe']);
+ await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES(?1,'b:private-room','history-guest',?2)")
+  .bind(orgId,stamp).run();
+ expect(await roomsFound(search)).toEqual(['b:cafe']);
+ await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES(?1,'b:private-room','history-maker',?2)")
+  .bind(orgId,stamp).run();
+ expect(await roomsFound(search)).toEqual(['b:cafe','b:private-room']);
+});
+
+test('a missing Room row permits only the current valid legacy Room until deletion',async()=>{
+ for(const channel of ['b:virtual-room','b:Invalid-room']){
+  await env.DB.prepare(`INSERT INTO channel_messages(id,org_id,channel,author_login,kind,body,created_at)
+   VALUES(?1,?2,?1,'history-human','message','legacy room marker',?3)`).bind(channel,orgId,stamp).run();
+ }
+ expect(await roomsFound(await shared('b:cafe'),'legacy room marker')).toBe('No matching messages in accessible Rooms.');
+ expect(await roomsFound(await shared('b:Invalid-room'),'legacy room marker')).toBe('No matching messages in accessible Rooms.');
+ const search=await shared('b:virtual-room');
+ expect(await roomsFound(search,'legacy room marker')).toEqual(['b:virtual-room']);
+ await env.DB.prepare("INSERT INTO hx_room_access(org_id,channel,version,deleted_at) VALUES(?1,'b:virtual-room',1,?2)")
+  .bind(orgId,stamp).run();
+ expect(await roomsFound(search,'legacy room marker')).toBe('No currently accessible Room history is available.');
+});
+
+test('a public Room search does bounded audience work before and after reading history',async()=>{
+ await env.DB.prepare(`WITH RECURSIVE member(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM member WHERE n<128)
+  INSERT INTO users(github_id,login,name,created_at)
+  SELECT 'reader-'||n,'reader-'||n,'Reader',?1 FROM member`).bind(stamp).run();
+ await env.DB.prepare(`INSERT INTO memberships(org_id,user_github_id,created_at)
+  SELECT ?1,github_id,?2 FROM users WHERE github_id GLOB 'reader-*'`).bind(orgId,stamp).run();
+ await env.DB.prepare(`WITH RECURSIVE room(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM room WHERE n<12)
+  INSERT INTO businesses(org_id,slug,name,created_at)
+  SELECT ?1,'public-'||n,'Public Room',?2 FROM room`).bind(orgId,stamp).run();
+
+ const audienceReads=[];
+ const DB=interceptAudienceRead(async(bound)=>{
+  const result=await bound.all();
+  audienceReads.push(result.meta.rows_read);
+  return result;
+ });
+ const search=agentRoomHistoryTools({...env,DB},{orgId,session,agentId,conversation:'b:cafe'}).search_room_history;
+ expect(await roomsFound(search)).toEqual(['b:cafe','b:other-room']);
+ expect(audienceReads).toHaveLength(2);
+ for(const reads of audienceReads)expect(reads).toBeLessThan(1500);
+});
+
+test.each([
+ [1,'No currently accessible Room history is available.'],
+ [2,'Search discarded: Agent or workspace access changed while it was running.'],
+])('a failed audience read at check %i withholds history',async(check,expected)=>{
+ let audienceReads=0;
+ let readsDelivered=0;
+ const DB=interceptAudienceRead(async(bound)=>{
+  if(++audienceReads===check)throw new Error('Synthetic audience read failure');
+  return bound.all();
+ });
+ const search=agentRoomHistoryTools({...env,DB},{
+  orgId,session,agentId,conversation:'b:cafe',onRead:()=>{readsDelivered++;},
+ }).search_room_history;
+ expect(await roomsFound(search)).toBe(expected);
+ expect(audienceReads).toBe(check);
+ expect(readsDelivered).toBe(0);
 });
 
 test('direct messages and groups are never sources',async()=>{

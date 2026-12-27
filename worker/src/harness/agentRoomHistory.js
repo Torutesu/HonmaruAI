@@ -49,14 +49,21 @@ async function currentRoomAccess(env, orgId, session, agentId, conversation) {
     try { audience = await audienceOf(env.DB, orgId, String(conversation)); } catch { return null; }
     if (Array.isArray(audience) && !audience.length) return null;
   }
-  const readable = await env.DB.prepare(`WITH reader AS (
+  // Only guests need a membership check for public sources. Build both reader
+  // lists once per query so public rooms do not rescan the whole answer audience.
+  const readable = await env.DB.prepare(`WITH reader AS MATERIALIZED (
       SELECT u.login, LOWER(TRIM(COALESCE(m.role,''))) AS role FROM memberships m JOIN users u ON u.github_id=m.user_github_id
-        WHERE m.org_id=?1 AND (?4=1 OR u.login IN (SELECT value FROM json_each(?3))))
+        WHERE m.org_id=?1 AND (?4=1 OR u.login IN (SELECT value FROM json_each(?3)))),
+    guest_reader AS MATERIALIZED (SELECT login FROM reader WHERE role='guest')
     SELECT source.value AS channel FROM json_each(?2) source
       LEFT JOIN businesses b ON b.org_id=?1 AND 'b:'||b.slug=source.value
-      WHERE NOT EXISTS (SELECT 1 FROM reader WHERE NOT (
-        (COALESCE(b.private,0)=0 AND reader.role!='guest')
-        OR EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id=?1 AND c.channel=source.value AND c.login=reader.login)))
+      WHERE CASE WHEN COALESCE(b.private,0)=0 THEN NOT EXISTS (
+        SELECT 1 FROM guest_reader WHERE NOT EXISTS (
+          SELECT 1 FROM conversation_members c WHERE c.org_id=?1 AND c.channel=source.value AND c.login=guest_reader.login))
+      ELSE NOT EXISTS (
+        SELECT 1 FROM reader WHERE NOT EXISTS (
+          SELECT 1 FROM conversation_members c WHERE c.org_id=?1 AND c.channel=source.value AND c.login=reader.login))
+      END
       ORDER BY source.value`)
     .bind(orgId, JSON.stringify(mine), JSON.stringify(audience || []), audience === null ? 1 : 0).all().catch(() => null);
   if (!readable) return null;
