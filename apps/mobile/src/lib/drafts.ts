@@ -27,13 +27,14 @@ async function index(): Promise<string[]> {
   }
 }
 
-let cleanup: Promise<boolean> | undefined
+type DraftCleanup = { done: Promise<boolean>, retry?: () => Promise<boolean> }
+let cleanup: DraftCleanup | undefined
 export async function loadDraft(orgId: string, channel: string, store: Store = 'chat'): Promise<string> {
   const key = keyOf(orgId, channel, store)
   if (current.has(key)) return current.get(key)!
   const signOut = cleanup
   if (signOut) {
-    const cleared = await signOut
+    const cleared = await signOut.done
     if (signOut !== cleanup) return ''
     const latest = current.get(key)
     if (latest !== undefined) return latest
@@ -77,10 +78,18 @@ export function saveDraft(orgId: string, channel: string, text: string, store: S
     if (!text) pending.delete(key)
     return waiting.done
   }
+  const signOut = cleanup
   const entry: Snapshot = {
     text,
     done: line.then(() => {
       if (pending.get(key) === entry) pending.delete(key)
+      // Retry before persisting new text. A later retry could erase that text.
+      if (entry.text && signOut?.retry) {
+        const retry = signOut.retry
+        signOut.retry = undefined
+        signOut.done = retry()
+        return signOut.done.then(() => write(key, entry.text))
+      }
       return write(key, entry.text)
     }).catch(() => {}),
   }
@@ -120,16 +129,25 @@ export function clearDrafts(): Promise<void> {
   current.clear()
   unreadableEarlierDrafts.clear()
   pending.clear()
-  cleanup = line.then(async () => {
-    const keys = await index().catch(() => knownKeys)
-    // Revoke access before deleting items. A restart during cleanup must
-    // leave any remaining values outside the index used by fresh readers.
-    const revoked = await revokeIndex().catch(() => false)
-    for (const key of keys) await deleteDraft(key, revoked).catch(() => {})
-    return revoked
-  }).catch(() => false)
-  line = cleanup.then(() => {})
+  const clear = () => clearStoredDrafts(knownKeys).catch(() => false)
+  const signOut: DraftCleanup = {
+    done: line.then(async () => {
+      const revoked = await clear()
+      if (!revoked) signOut.retry = clear
+      return revoked
+    }),
+  }
+  cleanup = signOut
+  line = signOut.done.then(() => {})
   return line
+}
+
+async function clearStoredDrafts(knownKeys: string[]): Promise<boolean> {
+  const keys = await index().catch(() => knownKeys)
+  // Revoke access before deleting items so a restart cannot restore leftovers.
+  const revoked = await revokeIndex().catch(() => false)
+  for (const key of keys) await deleteDraft(key, revoked).catch(() => {})
+  return revoked
 }
 
 async function deleteDraft(key: string, revoked: boolean | Promise<boolean>): Promise<void> {

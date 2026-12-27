@@ -133,6 +133,47 @@ test('sign-out orders old saves, cleanup and new saves even for a reused room ke
   assert.equal(JSON.parse(disk.get(indexKey)).length, 1)
 })
 
+test('queued edits after a failed sign-out can recover without reopening old drafts', async () => {
+  const { draft, fresh, intercept } = setup()
+  await draft.saveDraft('old-org', 'other room', 'old account text', 'v2')
+  await draft.saveDraft('shared-org', 'room', 'old text in the reused room', 'v2')
+  intercept((operation) => {
+    if (operation !== 'get') throw new Error('storage is temporarily read only')
+  })
+
+  const clear = draft.clearDrafts()
+  const recovered = clear.then(() => intercept(undefined))
+  const first = draft.saveDraft('shared-org', 'room', 'first edit', 'v2')
+  const latest = draft.saveDraft('shared-org', 'room', 'latest edit', 'v2')
+  const newWorkspace = draft.saveDraft('new-org', 'room', 'new workspace edit', 'v2')
+  await Promise.all([recovered, first, latest, newWorkspace])
+
+  const reopened = fresh()
+  assert.equal(await reopened.loadDraft('old-org', 'other room', 'v2'), '')
+  assert.equal(await reopened.loadDraft('shared-org', 'room', 'v2'), 'latest edit')
+  assert.equal(await reopened.loadDraft('new-org', 'room', 'v2'), 'new workspace edit')
+})
+
+test('later edits preserve new drafts when the sign-out retry fails too', async () => {
+  const { draft, fresh, intercept } = setup()
+  await draft.saveDraft('old-org', 'room', 'old text', 'v2')
+  intercept((operation, key, value) => {
+    if (operation === 'delete' || (operation === 'set' && (value === '' || (key === indexKey && value === '[]')))) {
+      throw new Error('cleanup unavailable')
+    }
+  })
+
+  await draft.clearDrafts()
+  await draft.saveDraft('new-org', 'room', 'first new draft', 'v2')
+  assert.equal(await fresh().loadDraft('new-org', 'room', 'v2'), 'first new draft')
+
+  intercept(undefined)
+  await draft.saveDraft('other-org', 'room', 'second new draft', 'v2')
+  const reopened = fresh()
+  assert.equal(await reopened.loadDraft('new-org', 'room', 'v2'), 'first new draft')
+  assert.equal(await reopened.loadDraft('other-org', 'room', 'v2'), 'second new draft')
+})
+
 test('a disk read started before sign-out cannot return the previous account’s draft', async () => {
   const { draft, fresh, disk } = setup()
   await draft.saveDraft('org', 'room', 'old')
