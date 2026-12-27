@@ -69,7 +69,9 @@ test('phone DMs reuse row formatting when opening a conversation and refresh whe
     activity = activity.map(item => item.channel === 'dm:Grace'
       ? { ...item, lastAt: '2025-01-02T00:00:00Z', lastBy: 'them', originalPreview: 'New activity' }
       : item)
-    await act(async () => window.dispatchEvent(new Event('honmaru:members-changed')))
+    await act(async () => {
+      window.dispatchEvent(new Event('honmaru:members-changed'))
+    })
     expect(rows()[1].findByType('b').children).toEqual(['Grace'])
     expect(rows()[1].props.className).toBe('cl-dm unread')
     expect(rows()[1].findByProps({ className: 'cl-dm-said' }).children).toEqual(['New activity'])
