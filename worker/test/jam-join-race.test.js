@@ -26,9 +26,12 @@ function fixture({onPut,turn=false}={}) {
     put:async(key,value)=>{entries.set(key,structuredClone(value));if(onPut)await onPut();},
     delete:async key=>entries.delete(key),
     transaction:async fn=>fn(storage),
+    getAlarm:async()=>null,
   };
-  const relay={constructor:OrgRelay,db:env.DB,env:turn?{...env,CF_TURN_KEY_ID:'fixture',CF_TURN_API_TOKEN:'fixture'}:env,
-    state:{storage,getWebSockets:()=>[ws],waitUntil:()=>{}},broadcast:()=>{},sendTo:()=>{}};
+  const relay=Object.assign(Object.create(OrgRelay.prototype),{
+    db:env.DB,env:turn?{...env,CF_TURN_KEY_ID:'fixture',CF_TURN_API_TOKEN:'fixture'}:env,
+    state:{storage,getWebSockets:()=>[ws],waitUntil:()=>{}},broadcast:()=>{},sendTo:()=>{},
+  });
   return {relay,ws,events,entries};
 }
 const remove=()=>removeBusiness(env.DB,org,'board',{actorId:'4101',createdAt,wasPrivate:true});
