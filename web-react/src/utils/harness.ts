@@ -183,7 +183,8 @@ export function harnessApi(httpBase: string, orgId: string, sessionToken: string
     members: () => call<{members:Array<{ref:string;name:string;avatarUrl?:string|null}>}>('GET','/members'),
     personalViews: (id:string) => call<PersonalViews>('GET', `/hx/personal-views/${id}`),
     savePersonalViews: (id:string, state:PersonalViews) => call<PersonalViews>('PUT', `/hx/personal-views/${id}`, {expectedRevision:state.revision,views:state.views,layouts:state.layouts,activeView:state.activeView}),
-    appPins: () => call<{pins:string[]}>('GET', '/hx/app-pins'),
+    appPins: (view?: 'rail', signal?: AbortSignal) => call<{ pins: string[]; apps?: Array<Pick<App, 'id' | 'name' | 'icon'>> }>(
+      'GET', '/hx/app-pins', undefined, view ? { view } : {}, signal),
     setAppPin: (appId:string,pinned:boolean) => call<{pins:string[]}>('PUT','/hx/app-pins',{appId,pinned}),
     gateways: () => call<{ gateways: Gateway[]; canManage: boolean }>('GET', '/gateways'),
     registerGateway: (name: string) => call<{ gateway: Gateway; token: string }>('POST', '/gateways', { name }),
@@ -204,7 +205,7 @@ export function harnessApi(httpBase: string, orgId: string, sessionToken: string
     revokeTemplateShare: (id: string, shareId: string) => call<{ revoked: boolean }>('POST', `/apps/${id}/template-shares/${encodeURIComponent(shareId)}/revoke`, {}),
     sharedTemplate: (token: string, signal?: AbortSignal) => call<{ snapshot: SharedTemplate; expiresAt: string }>('GET', `/template-shares/${encodeURIComponent(token)}`, undefined, undefined, signal),
     importSharedTemplate: (token: string, name?: string) => call<{ app: App; sourceVersion: number; expiresAt: string }>('POST', `/template-shares/${encodeURIComponent(token)}/import`, name ? { name } : {}),
-    apps: (channel?: string) => call<{ apps: App[] }>('GET', '/apps', undefined, channel ? { channel } : {}),
+    apps: (channel?: string, signal?: AbortSignal) => call<{ apps: App[] }>('GET', '/apps', undefined, channel ? { channel } : {}, signal),
     archivedApps: () => call<{ apps: ArchivedApp[] }>('GET', '/apps/archived'),
     restoreArchivedApp: (id:string, archivedAt:string) => call<{restored:boolean;app:App}>('POST', `/apps/${id}/restore`, {archivedAt}),
     app: (id: string) => call<{ app: App; table: Table; rows: Row[]; views: View[]; canCustomize: boolean }>('GET', `/apps/${id}`),

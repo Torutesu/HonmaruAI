@@ -586,7 +586,10 @@ export async function handleHarness(request, env, url, context = {}) {
     return response;
   }
   if (url.pathname === '/hx/app-pins') {
-    if (request.method === 'GET') return json(await appPins(env.DB,orgId,me));
+    if (request.method === 'GET') {
+      const display = url.searchParams.get('view') === 'rail';
+      return json(await appPins(env.DB, orgId, me, { display }));
+    }
     if (request.method === 'PUT') { const r=await setAppPin(env.DB,orgId,me,input.appId,input.pinned); return r.error ? fail(r) : json(r); }
     return json({message:'Method not allowed.'},405);
   }

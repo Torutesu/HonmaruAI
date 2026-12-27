@@ -1,5 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 const EVENT = 'honmaru:app-pins'
+
+export function subscribeAppPinRefresh(refresh: (pinsChanged: boolean) => void) {
+  const whenVisible = () => {
+    if (document.visibilityState !== 'hidden') refresh(false)
+  }
+  const onPinsChanged = () => {
+    if (document.visibilityState !== 'hidden') refresh(true)
+  }
+  whenVisible()
+  const timer = window.setInterval(whenVisible, 30000)
+  window.addEventListener(EVENT, onPinsChanged)
+  window.addEventListener('focus', whenVisible)
+  document.addEventListener('visibilitychange', whenVisible)
+  return () => {
+    window.clearInterval(timer)
+    window.removeEventListener(EVENT, onPinsChanged)
+    window.removeEventListener('focus', whenVisible)
+    document.removeEventListener('visibilitychange', whenVisible)
+  }
+}
+
 export function readAppPins(orgId: string): string[] {
   try { const value = JSON.parse(localStorage.getItem(`hx.appPins:${orgId}`) || '[]'); return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && /^[\w-]{1,80}$/.test(id)).slice(0, 8) : [] } catch { return [] }
 }
@@ -17,15 +38,12 @@ export function useAppPins(orgId: string, api: Pick<import('./harness').HarnessA
     let live=true, sequence=0
     setPins([]); setPending(false); setLoaded(false); setLoadedApi(null); setLoadedOrg(null); setError(''); generation.current++
     const refresh=async () => {
-      if(document.visibilityState==='hidden') return
       const request=++sequence
       try { const result=await api.appPins(); if(live && request===sequence) { setPins(result.pins);setLoadedApi(api);setLoadedOrg(orgId);setLoaded(true);setError('') } }
       catch { if(live && request===sequence) setError('固定状態を同期できません。接続を確認してください。') }
     }
-    void refresh()
-    const timer=window.setInterval(refresh,30000)
-    window.addEventListener(EVENT,refresh);window.addEventListener('focus',refresh);document.addEventListener('visibilitychange',refresh)
-    return () => {live=false;generation.current++;window.clearInterval(timer);window.removeEventListener(EVENT,refresh);window.removeEventListener('focus',refresh);document.removeEventListener('visibilitychange',refresh)}
+    const unsubscribe = subscribeAppPinRefresh(refresh)
+    return () => {live=false;generation.current++;unsubscribe()}
   },[orgId,api])
   const toggle=useCallback(async(id:string)=>{
     if(!loaded || loadedApi!==api || loadedOrg!==orgId || pending) throw new Error('固定状態を同期中です。しばらく待って再試行してください。')
