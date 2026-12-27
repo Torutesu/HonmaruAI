@@ -83,6 +83,7 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
   const [resourcePage, setResourcePage] = useState<{ file: string | null; record: string | null } | null>(null)
   const [nextFileCursor, setNextFileCursor] = useState<string | null>(null)
   const [nextRecordCursor, setNextRecordCursor] = useState<string | null>(null)
+  const [searchAttempt, setSearchAttempt] = useState(0)
   const [searchProgress, setSearchProgress] = useState<WorkspaceSearchProgressState|null>(null)
   const [searchError,setSearchError] = useState('')
   const [answerLoading,setAnswerLoading] = useState(false)
@@ -319,7 +320,7 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
       }
     }, 250)
     return () => { ignore = true; abort.abort(); clearTimeout(id) }
-  }, [query, httpBase, orgId, sessionToken, t, resourcePage, showSearchProgress])
+  }, [query, httpBase, orgId, sessionToken, t, resourcePage, showSearchProgress, searchAttempt])
 
   const items = useMemo(() => filtered ? [...said, ...resources] : [...jumps, ...here, ...said, ...resources, ...past, ...actions], [jumps, here, said, resources, past, actions, filtered])
   useEffect(() => { setCursor(0) }, [q, items.length])
@@ -401,7 +402,15 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
           ))}
           <span className="palette-filter-hint" title={t('search.syntax')}>{t('"exact words" · -without · on:2026-09-01 · in:@name')}</span>
         </div>
-        {showSearchProgress && searchProgress && query.trim().length >= 2 && <WorkspaceFindProgress progress={searchProgress} error={searchError}/>}
+        {showSearchProgress && searchProgress && query.trim().length >= 2 && <>
+          <WorkspaceFindProgress progress={searchProgress} error={searchError}/>
+          {searchProgress.step === 'error' && <button type="button" className="palette-foot" onClick={() => {
+            setSearchProgress({ step: 'messages' })
+            setResourcePage(null)
+            setSearchAttempt(attempt => attempt + 1)
+            input.current?.focus()
+          }}>{t('Retry')}</button>}
+        </>}
         {showSearchProgress && searchProgress?.step === 'done' && (said.length + resources.length > 0) && <div className="palette-answer">
           <button type="button" className="palette-answer-ask" onClick={askWorkspace} disabled={answerLoading}>{answerLoading ? t('Thinking…') : t('Ask AI about these results')}</button>
           {workspaceAnswer && <>

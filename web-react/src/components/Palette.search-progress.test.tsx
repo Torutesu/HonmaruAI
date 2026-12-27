@@ -51,6 +51,7 @@ async function search(query: string) {
 const status = () => view.root.findByProps({ role: 'status' })
 const hitIds = () => view.root.findAllByProps({ role: 'option' }).map(node => node.props.id)
 const more = () => view.root.findAllByType('button').find(node => node.props.children === 'More content matches')
+const retry = () => view.root.findAllByType('button').find(node => node.props.children === 'Retry')
 
 it('keeps the latest results and status when an abandoned stream delivers a permission error', async () => {
   let oldStream!: ReadableStreamDefaultController<Uint8Array>
@@ -121,4 +122,71 @@ it('clears earlier message and resource hits when the active page fails its fina
   expect(searches.mock.calls[2][0].searchParams.has('fileCursor')).toBe(false)
   expect(status().props['data-search-step']).toBe('done')
   expect(hitIds()).toContain('palette-m:fresh')
+})
+
+it('ignores early closure from abandoned pagination after the query changes', async () => {
+  let oldPage!: ReadableStreamDefaultController<Uint8Array>
+  const truncated = new ReadableStream<Uint8Array>({ start: controller => { oldPage = controller } })
+  const searches = mockSearch(url => {
+    if (url.searchParams.has('fileCursor')) return new Response(truncated)
+    return url.searchParams.get('q') === 'older'
+      ? new Response(complete('older', 'next-file'))
+      : new Response(complete('latest'))
+  })
+
+  await search('older')
+  act(() => more()!.props.onClick())
+  await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+  expect(hitIds()).toContain('palette-m:older')
+
+  await search('latest')
+  expect(searches.mock.calls[1][1].aborted).toBe(true)
+  await act(async () => {
+    oldPage.enqueue(new TextEncoder().encode(event('progress', { step: 'resources' })))
+    oldPage.close()
+  })
+
+  expect(status().props['data-search-step']).toBe('done')
+  expect(hitIds()).toContain('palette-m:latest')
+  expect(hitIds()).not.toContain('palette-m:older')
+  expect(searches).toHaveBeenCalledTimes(3)
+})
+
+it.each([
+  ['an explicit error', event('error', { message: failed })],
+  ['a truncated frame', 'event: complete\ndata: {"messages":'],
+])('lets the user retry the same query after %s on a resource page', async (_, response) => {
+  let attempt = 0
+  const searches = mockSearch(url => {
+    attempt += 1
+    return url.searchParams.has('fileCursor') || attempt === 3
+      ? new Response(response)
+      : new Response(complete('authorized', 'next-file'))
+  })
+
+  await search('NeedleStar')
+  act(() => more()!.props.onClick())
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  expect(hitIds()).not.toContain('palette-m:authorized')
+  expect(searches).toHaveBeenCalledTimes(2)
+  expect(retry()).toBeDefined()
+
+  act(() => retry()!.props.onClick())
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+
+  expect(searches).toHaveBeenCalledTimes(3)
+  expect(status().props['data-search-step']).toBe('error')
+  expect(retry()).toBeDefined()
+
+  act(() => retry()!.props.onClick())
+  await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+
+  expect(searches).toHaveBeenCalledTimes(4)
+  for (const [url] of searches.mock.calls.slice(2)) {
+    expect(url.searchParams.get('q')).toBe('NeedleStar')
+    expect(url.searchParams.has('fileCursor')).toBe(false)
+  }
+  expect(status().props['data-search-step']).toBe('done')
+  expect(hitIds()).toContain('palette-m:authorized')
+  expect(retry()).toBeUndefined()
 })
