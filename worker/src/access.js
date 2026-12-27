@@ -42,7 +42,7 @@ export async function accessFor(db, orgId, login) {
   };
 }
 
-const isGuestRole = (role) => String(role || "").trim().toLowerCase() === "guest";
+export const isGuestRole = role => String(role || "").trim().toLowerCase() === "guest";
 
 /// Whether this person is a guest here: in only the channels they were let
 /// into.
