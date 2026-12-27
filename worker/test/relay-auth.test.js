@@ -96,16 +96,9 @@ function deliverySocket(userId, { orgId = ORG, authed = true, readyState = WebSo
   };
 }
 
-function namedDeliveryFixture(sockets) {
-  const reads = [];
-  let socketScans = 0;
-  const relay = new OrgRelay({ getWebSockets() { socketScans++; return [...sockets]; } }, {
-    ...env,
-    DB: { prepare(sql) { reads.push(sql); return env.DB.prepare(sql); } },
-  });
+function namedDeliveryFixture(sockets, db = env.DB) {
+  const relay = new OrgRelay({ getWebSockets: () => [...sockets] }, { ...env, DB: db });
   return {
-    reads,
-    get socketScans() { return socketScans; },
     async deliver(deliveries) {
       const response = await relay.fetch(new Request(`https://relay.internal${EVENTS_PATH}?orgId=${encodeURIComponent(ORG)}`, {
         method: "POST", body: JSON.stringify({ deliveries }),
@@ -115,25 +108,28 @@ function namedDeliveryFixture(sockets) {
   };
 }
 
-test("named room delivery skips D1 when the recipient has no open, authenticated socket in the workspace", async () => {
+test("named room delivery reaches a recipient who joins during the access read", async () => {
+  const { upsertBusiness } = await import("../src/db.js");
+  await upsertBusiness(env.DB, ORG, { name: "Named live room", createdBy: "2001" });
+
+  const joined = deliverySocket("alice");
   const sockets = [
     deliverySocket("alice", { readyState: WebSocket.CLOSED }),
     deliverySocket("alice", { orgId: "other/workspace" }),
     deliverySocket("alice", { authed: false }),
     deliverySocket("bob"),
   ];
-  const fixture = namedDeliveryFixture(sockets);
+  const db = {
+    prepare(sql) {
+      if (sql.includes("FROM json_each(?3) AS candidate")) queueMicrotask(() => sockets.push(joined));
+      return env.DB.prepare(sql);
+    },
+  };
+  const { deliver } = namedDeliveryFixture(sockets, db);
+  await deliver([namedMessage("alice", "scoped", { inboxScoped: true })]);
 
-  await fixture.deliver([
-    namedMessage("alice", "ordinary"),
-    namedMessage("alice", "scoped", { inboxScoped: true }),
-    namedInbox("alice", "inbox"),
-    namedInbox("offline", "absent"),
-  ]);
-
-  expect(sockets.flatMap(socket => socket.received)).toEqual([]);
-  expect(fixture.reads).toHaveLength(0);
-  expect(fixture.socketScans).toBe(1);
+  expect(joined.received).toEqual(["scoped"]);
+  expect(sockets.filter(socket => socket !== joined).flatMap(socket => socket.received)).toEqual([]);
 });
 
 test("named room delivery rechecks sockets per recipient and sends ordered events to every eligible device", async () => {
@@ -155,7 +151,7 @@ test("named room delivery rechecks sockets per recipient and sends ordered event
     sockets.push(guest);
   } });
   const sockets = [phone, laptop, denied, staleGuest, departed];
-  const { deliver, reads } = namedDeliveryFixture(sockets);
+  const { deliver } = namedDeliveryFixture(sockets);
 
   await deliver([
     namedInbox("offline", "initially-offline"),
@@ -174,7 +170,6 @@ test("named room delivery rechecks sockets per recipient and sends ordered event
   expect(staleGuest.received).toEqual([]);
   expect(departed.received).toEqual([]);
   expect(denied.received).toEqual([]);
-  expect(reads.filter(sql => sql.includes("FROM json_each(?3) AS candidate"))).toHaveLength(3);
 });
 
 test("named room delivery skips a socket with an unreadable attachment", async () => {
