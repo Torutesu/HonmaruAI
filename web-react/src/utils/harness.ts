@@ -208,6 +208,7 @@ export function harnessApi(httpBase: string, orgId: string, sessionToken: string
     archivedApps: () => call<{ apps: ArchivedApp[] }>('GET', '/apps/archived'),
     restoreArchivedApp: (id:string, archivedAt:string) => call<{restored:boolean;app:App}>('POST', `/apps/${id}/restore`, {archivedAt}),
     app: (id: string) => call<{ app: App; table: Table; rows: Row[]; views: View[]; canCustomize: boolean }>('GET', `/apps/${id}`),
+    appCard: (id: string) => call<{ app: App; table: Table; rows: Row[] }>('GET', `/apps/${id}`, undefined, { preview: 'card' }),
     createFromTemplate: (template: string, channel?: string) => call<{ app: App }>('POST', '/apps', { template, channel }),
     // Never fall back to the older route: an older Worker ignores sampleCount.
     generate: (prompt: string, channel?: string, generation?: {requestId:string;captureSource?:boolean;sourceThreadId?:string;sampleCount?:number}) => call<{ app: App; source: 'model' | 'template'; room: string | null }>('POST', '/app-generation-v2', { prompt, channel, ...generation }).catch(error => {

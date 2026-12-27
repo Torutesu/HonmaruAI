@@ -3,6 +3,7 @@ import { CustomAppFrame } from './CustomApp'
 import { cellText, type App, type AppEntity, type HarnessApi, type Row } from '../utils/harness'
 
 type RelationEntity=AppEntity & {rows:Row[]}
+type PreviewData = Awaited<ReturnType<HarnessApi['appCard']>> & { relationEntities?: RelationEntity[] }
 function previewCellText(column:{id:string;type:string;targetEntity?:string},value:unknown,entities:RelationEntity[]){
   if(column.type!=='relation')return cellText(column as Parameters<typeof cellText>[0],value)
   const target=entities.find(entity=>entity.key===column.targetEntity)
@@ -14,7 +15,7 @@ function previewCellText(column:{id:string;type:string;targetEntity?:string},val
 export function HarnessAppPreview({ app, api, httpBase }: { app: App; api: HarnessApi; httpBase: string }) {
   const host = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(false)
-  const [data, setData] = useState<(Awaited<ReturnType<HarnessApi['app']>> & {relationEntities?:RelationEntity[]}) | null>(null)
+  const [data, setData] = useState<PreviewData | null>(null)
   const [error, setError] = useState(false)
   useEffect(() => {
     if (!host.current) return
@@ -26,7 +27,7 @@ export function HarnessAppPreview({ app, api, httpBase }: { app: App; api: Harne
   useEffect(() => {
     let live = true
     setData(null); setError(false)
-    if (visible) api.app(app.id).then(async result => {
+    if (visible) api.appCard(app.id).then(async result => {
       const targetKeys=new Set(result.table.columns.filter(column=>column.type==='relation'&&column.targetEntity).map(column=>column.targetEntity!))
       if(!targetKeys.size||typeof api.appDatabase!=='function'){if(live)setData(result);return}
       const database=await api.appDatabase(app.id).catch(()=>null)
@@ -46,7 +47,7 @@ export function HarnessAppPreview({ app, api, httpBase }: { app: App; api: Harne
 }
 
 
-export function HarnessAppPreviewContent({data,httpBase}:{data:Awaited<ReturnType<HarnessApi['app']>> & {relationEntities?:RelationEntity[]};httpBase:string}) {
+export function HarnessAppPreviewContent({data,httpBase}:{data:PreviewData;httpBase:string}) {
   return <>{data.app.definition.custom?.published ? <CustomAppFrame decorative html={data.app.definition.custom.published} table={data.table} rows={data.rows} httpBase={httpBase} /> : <span className="hx-preview-table-surface">
         <strong>{data.table.name}</strong>
         <table className="hx-table"><thead><tr>{data.table.columns.slice(0, 6).map(column => <th key={column.id}>{column.name}</th>)}</tr></thead><tbody>{data.rows.slice(0, 6).map(row => <tr key={row.id}>{data.table.columns.slice(0, 6).map(column => <td key={column.id}>{previewCellText(column, row.values[column.id],data.relationEntities||[]) || '—'}</td>)}</tr>)}</tbody></table>

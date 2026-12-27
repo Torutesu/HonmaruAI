@@ -11,7 +11,7 @@ import { SYSTEM_COLUMN_IDS, isSystemTimestamp, queryValue } from './systemColumn
 // without one it still lands on the closest template.
 
 import { TEMPLATES, matchTemplate } from "./templates.js";
-import { prepareTable, getTable, listRows, cleanValues, normalizeColumns, planTableUpdate, MAX_ROWS } from "./tables.js";
+import { prepareTable, getTable, listOrderedTableRows, cleanValues, normalizeColumns, planTableUpdate, MAX_ROWS } from "./tables.js";
 import { normalizeMemberFields } from "./memberFields.js";
 import { dateInTimeZone, isValidDateOnly, parseRfc3339, validTimeZone } from './temporal.js';
 
@@ -552,15 +552,20 @@ export async function moveAppLink(db, orgId, id, source, destination, by, expect
   return {error:'The app link, room access, or destination changed. Reload and try again.',status:409};
 }
 
-/// The app with every view worked out, ready to draw.
-export async function renderApp(db, orgId, id) {
+/// The app with computed views, or the data needed to draw a directory card.
+export async function renderApp(db, orgId, id, { card = false } = {}) {
   const app = await getApp(db, orgId, id);
   if (!app) return { error: "No such app.", status: 404 };
-  const { table, rows } = await listRows(db, orgId, app.tableId, { limit: MAX_ROWS });
+  const table = await getTable(db, orgId, app.tableId);
+  if (!table) return { error: "No such table.", status: 404 };
+  // Custom frames and relation labels can use rows beyond the six visible
+  // in a plain card. Decide from the app and schema read for this request.
+  const plainCard = card && !app.definition.custom?.published && !table.columns.some(column => column.type === "relation");
+  const rows = await listOrderedTableRows(db, orgId, table.id, plainCard ? 6 : MAX_ROWS);
   const { results: links } = await db.prepare("SELECT channel,created_at AS createdAt FROM hx_app_links WHERE app_id = ?1 AND org_id = ?2").bind(id, orgId).all();
   app.channels = (links || []).map((l) => l.channel);
   app.channelLinkVersions = Object.fromEntries((links || []).map(link=>[link.channel,link.createdAt]));
-  return { app, table, rows, views: app.definition.views.map((v) => computeView(v, table, rows)) };
+  return { app, table, rows, views: plainCard ? [] : app.definition.views.map((v) => computeView(v, table, rows)) };
 }
 
 const VIEW_TERMS = {
