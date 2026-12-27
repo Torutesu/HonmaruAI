@@ -22,9 +22,9 @@ function deployStatements(sql) {
   return sql.split("\n").filter((line) => DEPLOY_STATEMENT.test(line)).map((l) => l.trim());
 }
 
-async function applyDeploy(db) {
+async function applyDeploy(db, statements = deployStatements(migrationsSql)) {
   await db.exec(schemaSql.replace(/\n/g, " "));
-  for (const sql of deployStatements(migrationsSql)) {
+  for (const sql of statements) {
     try {
       await db.exec(sql);
     } catch (err) {
@@ -279,6 +279,12 @@ test("replaying the deploy is safe", async () => {
 });
 
 test("deploy upgrades legacy messages and recreates the live pin index on replay", async () => {
+  // Replay the full schema and the message table migrations in deploy order.
+  // The other deploy tests cover running the complete migration file.
+  const messageMigrations = deployStatements(migrationsSql).filter(sql =>
+    sql.startsWith("ALTER TABLE channel_messages ") ||
+    /^CREATE (?:UNIQUE )?INDEX\b.*\bON channel_messages\s*\(/.test(sql));
+
   await env.DB.exec("DROP TABLE channel_messages");
   await env.DB.exec(`CREATE TABLE channel_messages (
     id TEXT PRIMARY KEY, org_id TEXT NOT NULL, channel TEXT NOT NULL,
@@ -286,10 +292,10 @@ test("deploy upgrades legacy messages and recreates the live pin index on replay
     card_id TEXT, created_at TEXT NOT NULL
   )`.replace(/\n/g, " "));
   await env.DB.exec("INSERT INTO channel_messages(id,org_id,channel,body,created_at) VALUES('legacy-root','legacy-org','b:general','Keep this message','2026-01-01')");
-  await applyDeploy(env.DB);
+  await applyDeploy(env.DB, messageMigrations);
   await env.DB.exec("UPDATE channel_messages SET pinned_at='2026-01-02' WHERE org_id='legacy-org' AND id='legacy-root'");
   await env.DB.exec("DROP INDEX idx_channel_pins");
-  await applyDeploy(env.DB);
+  await applyDeploy(env.DB, messageMigrations);
   expect(await env.DB.prepare("SELECT body,pinned_at,deleted_at FROM channel_messages WHERE org_id='legacy-org' AND id='legacy-root'").first())
     .toEqual({ body: "Keep this message", pinned_at: "2026-01-02", deleted_at: null });
 
