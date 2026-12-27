@@ -444,12 +444,12 @@ const UNPLAYABLE = 4
 /// A video or a song, played where it is with the browser's own controls,
 /// and under it its name and a way to save it. A video is drawn at the
 /// shape it was measured at, so the list does not move when it loads, and
-/// asked for its first frame, which an iPhone does not draw unasked; a
+/// asked for its first frame when visible or focused; a
 /// song loads nothing until it is played. One this browser cannot play
 /// becomes the card that saves it.
 ///
-/// It plays from the address it was first given. A file's signed address
-/// is a new one each day, and the message read again brings it; handed to
+/// Once a player has a source, it holds onto that address. A file's signed
+/// address is a new one each day, and the message read again brings it; handed to
 /// the player, that would stop what is playing and take it back to the
 /// start, though the old address is good for a day yet. The new one is
 /// taken up only when the old one fails.
@@ -461,7 +461,14 @@ const UNPLAYABLE = 4
 const Player: React.FC<{ file: FileRef; kind: 'video' | 'audio'; src: string; onStale?: () => void }> = ({ file, kind, src, onStale }) => {
   const t = useT()
   const [broken, setBroken] = useState(false)
-  const [from, setFrom] = useState(src)
+  const [from, setFrom] = useState(() =>
+    kind === 'video' && typeof IntersectionObserver !== 'undefined' ? null : src)
+  const latestSrc = useRef(src)
+  useEffect(() => { latestSrc.current = src }, [src])
+  const startVideo = useCallback(() => {
+    const address = latestSrc.current
+    setFrom((current) => current ?? address)
+  }, [])
   const video = useRef<HTMLVideoElement>(null)
   const [fullscreenError, setFullscreenError] = useState(false)
   /// How many times the connection has gone from under it.
@@ -472,8 +479,8 @@ const Player: React.FC<{ file: FileRef; kind: 'video' | 'audio'; src: string; on
   /// from there when it comes.
   const waiting = useRef(false)
   useEffect(() => {
-    if (kind === 'video' && video.current && !broken) return watchAttachmentVideo(video.current)
-  }, [kind, drops, broken])
+    if (kind === 'video' && video.current && !broken) return watchAttachmentVideo(video.current, startVideo)
+  }, [kind, drops, broken, startVideo])
   useEffect(() => {
     if (!waiting.current || src === from) return
     waiting.current = false
@@ -505,8 +512,9 @@ const Player: React.FC<{ file: FileRef; kind: 'video' | 'audio'; src: string; on
       </div>
       <div className="att-media-actions">
         <FileConversationButton fileId={file.id}/>
-        {kind === 'video' && <button type="button" className="att-media-save" aria-label={t('Full screen')} title={t('Full screen')} onClick={() => {
+        {kind === 'video' && <button type="button" className="att-media-save" aria-label={t('Full screen')} title={t('Full screen')} onFocus={startVideo} onClick={() => {
           if (!video.current) return
+          startVideo()
           setFullscreenError(false)
           void toggleVideoFullscreen(video.current).catch(() => setFullscreenError(true))
         }}><Icon name="maximize" size={16} /></button>}
@@ -521,7 +529,9 @@ const Player: React.FC<{ file: FileRef; kind: 'video' | 'audio'; src: string; on
     const box = videoBox(file.width, file.height)
     return (
       <figure className="att-media video" style={{ width: `min(100%, ${box.width}px)` }} data-file={file.name}>
-        <video key={drops} ref={video} src={firstFrameUrl(from)} controls preload={drops ? 'none' : 'metadata'} playsInline aria-label={file.name} style={{ aspectRatio: String(box.ratio) }} onError={failed} onLoadedMetadata={resume} />
+        <video key={drops} ref={video} src={from === null ? undefined : firstFrameUrl(from)}
+          controls preload={drops ? 'none' : 'metadata'} playsInline aria-label={file.name}
+          style={{ aspectRatio: String(box.ratio) }} onFocus={startVideo} onError={failed} onLoadedMetadata={resume} />
         {about}
       </figure>
     )
@@ -529,7 +539,7 @@ const Player: React.FC<{ file: FileRef; kind: 'video' | 'audio'; src: string; on
   return (
     <figure className="att-media audio" data-file={file.name}>
       {about}
-      <audio key={drops} src={from} controls preload="none" aria-label={file.name} onError={failed} onLoadedMetadata={resume} />
+      <audio key={drops} src={from ?? src} controls preload="none" aria-label={file.name} onError={failed} onLoadedMetadata={resume} />
     </figure>
   )
 }

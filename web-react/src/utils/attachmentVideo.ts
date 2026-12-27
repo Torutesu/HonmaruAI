@@ -8,9 +8,10 @@ type SafariVideo = HTMLVideoElement & {
 const attachments = new Set<HTMLVideoElement>()
 const fullscreen = (video: SafariVideo) => video.ownerDocument.fullscreenElement === video || !!video.webkitDisplayingFullscreen
 
-export function watchAttachmentVideo(video: HTMLVideoElement): () => void {
+export function watchAttachmentVideo(video: HTMLVideoElement, onFirstVisible?: () => void): () => void {
   attachments.add(video)
   let visible = true
+  let load = onFirstVisible
   const pauseIfHidden = () => { if (!visible && !fullscreen(video) && !video.paused) video.pause() }
   const play = () => {
     for (const other of attachments) if (other !== video && !other.paused) other.pause()
@@ -20,10 +21,16 @@ export function watchAttachmentVideo(video: HTMLVideoElement): () => void {
   video.addEventListener('webkitendfullscreen', pauseIfHidden)
   video.ownerDocument.addEventListener('fullscreenchange', pauseIfHidden)
   // The viewport root also clips against each ancestor scroll container.
-  const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(([entry]) => {
+  // A second threshold catches the first sliver after zero-area edge contact.
+  const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
+    const entry = entries[entries.length - 1]
     visible = entry.isIntersecting && entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0
+    if (visible) {
+      load?.()
+      load = undefined
+    }
     pauseIfHidden()
-  })
+  }, { threshold: [0, 0.0001] })
   observer?.observe(video)
   return () => {
     observer?.disconnect()

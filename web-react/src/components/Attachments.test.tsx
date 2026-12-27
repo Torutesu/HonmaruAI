@@ -329,6 +329,46 @@ describe('MessageFiles, read again', () => {
     close()
   })
 
+  it('waits for a visible video, loads the latest address, and keeps that source after leaving', () => {
+    let visibility: IntersectionObserverCallback
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback) { visibility = callback }
+      observe() {}
+      disconnect() {}
+    })
+    const showVideo = (shown: boolean, width: number) => flushSync(() => visibility([{
+      isIntersecting: shown, intersectionRect: { width, height: 100 },
+    } as IntersectionObserverEntry], {} as IntersectionObserver))
+    const clip = file('f_v', 'clip.mp4', 'video/mp4')
+    const { box, show, close } = drawn([clip])
+    try {
+      const [video] = box.all('video')
+      expect(video.attrs.src).toBeUndefined()
+      showVideo(false, 0)
+      showVideo(true, 0)
+      expect(video.attrs.src).toBeUndefined()
+      show([later(clip)])
+      expect(video.attrs.src).toBeUndefined()
+      expect(box.all('a')[0].attrs.href).toBe(`${BASE}/files/f_v?e=2&s=xyz&download=1`)
+      showVideo(true, 200)
+      const loadedSource = `${BASE}/files/f_v?e=2&s=xyz#t=0.001`
+      expect(video.attrs.src).toBe(loadedSource)
+      video.currentTime = 12
+      video.paused = false
+      show([clip])
+      expect(video.paused).toBe(false)
+      expect(box.all('video')[0]).toBe(video)
+      showVideo(false, 0)
+      expect(video.paused).toBe(true)
+      showVideo(true, 200)
+      expect(video.attrs.src).toBe(loadedSource)
+      expect(video.currentTime).toBe(12)
+    } finally {
+      close()
+      vi.stubGlobal('IntersectionObserver', undefined)
+    }
+  })
+
   it('goes on playing a song from the address it started at', () => {
     const memo = file('f_a', 'memo.m4a', 'audio/x-m4a')
     const { box, show, close } = drawn([memo])
