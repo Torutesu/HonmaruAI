@@ -353,3 +353,43 @@ test("a socket that does not join in time is closed", async () => {
   expect(heard).toEqual([]);
   expect(member.ws.readyState).toBe(WebSocket.OPEN);
 });
+
+test("named room policy checks each delivery and uses the current guest role", async () => {
+  const { EVENTS_PATH } = await import("../src/announce.js");
+  const { OrgRelay } = await import("../src/relay.js");
+  const channel = "b:delivery-policy";
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO businesses(org_id,slug,name,created_at) VALUES (?1,'delivery-policy','Room','now')").bind(ORG),
+    env.DB.prepare("UPDATE memberships SET role=?2 WHERE org_id=?1 AND user_github_id='2002'").bind(ORG, "\t GuEsT \u00a0"),
+  ]);
+
+  const received = [];
+  const sockets = ["alice", "bob"].map(userId => ({
+    readyState: WebSocket.OPEN,
+    deserializeAttachment: () => ({ userId, orgId: ORG, authed: true }),
+    send: text => received.push([userId, JSON.parse(text).value.message.id]),
+  }));
+  let reads = 0;
+  const relay = new OrgRelay({ getWebSockets: () => sockets }, {
+    ...env,
+    DB: { prepare(sql) { reads++; return env.DB.prepare(sql); } },
+  });
+  const deliver = async (...targets) => {
+    const deliveries = targets.map(([to, id]) => ({
+      to, event: { name: "channel_message", value: { message: { id, channel } } },
+    }));
+    const response = await relay.fetch(new Request(`https://relay.internal${EVENTS_PATH}?orgId=${encodeURIComponent(ORG)}`, {
+      method: "POST", body: JSON.stringify({ deliveries }),
+    }));
+    expect(response.status).toBe(200);
+  };
+
+  await deliver(["alice", "first"], ["bob", "uninvited"], ["mallory", "offline"], ["alice", "again"]);
+  expect(received).toEqual([["alice", "first"], ["alice", "again"]]);
+  expect(reads).toBe(4);
+
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?1,?2,'bob','now')").bind(ORG, channel).run();
+  await deliver(["bob", "invited"]);
+  expect(received.at(-1)).toEqual(["bob", "invited"]);
+  expect(reads).toBe(5);
+});
