@@ -12,8 +12,8 @@ vi.mock('./FloatingAppWorkspace', () => ({
   FloatingAppWorkspace: ({ children }: React.PropsWithChildren) => children,
 }))
 vi.mock('./ClassicList', () => ({
-  ClassicList: ({ presence }: { presence: Presence }) => {
-    React.useLayoutEffect(() => { observePresence?.(presence) }, [presence])
+  ClassicList: ({ presence, api }: { presence: Presence; api: { sessionToken: string } }) => {
+    React.useLayoutEffect(() => { observePresence?.(presence, api.sessionToken) }, [presence, api.sessionToken])
     return null
   },
 }))
@@ -49,7 +49,7 @@ class Socket {
 const sockets: Socket[] = []
 const callbacks = { onLeft() {}, onLogout() {}, onSwitchOrg() {} }
 let tree: ReactTestRenderer | undefined
-let observePresence: ((presence: Presence) => void) | undefined
+let observePresence: ((presence: Presence, sessionToken: string) => void) | undefined
 
 async function mount(search = '') {
   const location = { hash: '#/list', search }
@@ -204,6 +204,24 @@ test('workspace, account, and token changes discard pending presence', async () 
   advance(32)
   expect(ui.renders()).toBe(renders)
   expect(vi.getTimerCount()).toBe(0)
+})
+
+test('the first commit with a new session hides the previous presence', async () => {
+  vi.useFakeTimers()
+  const ui = await mount()
+  act(() => ui.socket.receive('old-visible'))
+  act(() => ui.socket.receive('old-pending'))
+  expect(ui.presence()).toEqual({ 'old-visible': 'online' })
+
+  const committed: Presence[] = []
+  observePresence = (presence, token) => {
+    if (token === 'new-session') committed.push(presence)
+  }
+  const next = await ui.render('one', 'reader', 'new-session')
+  expect(committed[0]).toEqual({})
+  act(() => next.receive('new-visible'))
+  advance(32)
+  expect(ui.presence()).toEqual({ 'new-visible': 'online' })
 })
 
 test('a visible tab flushes presence without waiting for a throttled timer', async () => {

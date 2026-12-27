@@ -11,7 +11,7 @@ import { setQuietState, getQuietState, onQuietChange, type QuietState } from '..
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { WebSocketClient } from '../services/WebSocketClient'
 import { Feed } from './Feed'
-import { ClassicList, type Presence } from './ClassicList'
+import { ClassicList, type Presence as PresenceByUser } from './ClassicList'
 import { WorkspaceSwitcher, workspaceLabel, type Workspace } from './WorkspaceSwitcher'
 import { Inbox } from './Inbox'
 import { Palette } from './Palette'
@@ -107,6 +107,8 @@ const DECIDED_WORD: Record<string, string> = {
 /// telling your AI something, what you sent, what you decided, the team —
 /// is a sheet over it that closes back to the feed.
 const HARNESS_SCREENS = new Set<Screen>(['home', 'harness', 'apps', 'workflows', 'approvals', 'skills', 'hxagents', 'gateways'])
+type Presence = { scope: symbol; entries: PresenceByUser } | { scope?: undefined }
+const EMPTY_PRESENCE: PresenceByUser = {}
 const PRESENCE_BATCH_MS = 32
 const PRESENCE_FIRST_FLUSH_MS = 8
 
@@ -302,6 +304,11 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
   const wsClientRef = useRef<WebSocketClient | null>(null)
   if (wsClientRef.current === null) wsClientRef.current = new WebSocketClient()
 
+  // Hide the old socket's dots as soon as the session changes, before the
+  // socket effect runs its cleanup and starts the next connection.
+  const presenceScope = useMemo(() => Symbol(), [relayUrl, userId, orgId, sessionToken])
+  const currentPresence = presence.scope === presenceScope ? presence.entries : EMPTY_PRESENCE
+
   const addDebugLog = useCallback((message: string) => {
     if (!debugEnabled()) return
     setDebugLog((logs) => [...logs.slice(-199), { timestamp: new Date().toLocaleTimeString(), message }])
@@ -400,7 +407,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
     const wsClient = wsClientRef.current!
     let ignore = false
     let presenceConnected = false
-    let pendingPresence: Presence | null = null
+    let pendingPresence: PresenceByUser | null = null
     let presenceTimer: ReturnType<typeof setTimeout> | null = null
     const clearPresenceTimer = () => {
       if (presenceTimer !== null) clearTimeout(presenceTimer)
@@ -414,7 +421,12 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       const batch = pendingPresence
       pendingPresence = null
       if (ignore || !batch) return
-      setPresence((prev) => Object.keys(batch).some((who) => prev[who] !== batch[who]) ? { ...prev, ...batch } : prev)
+      setPresence((previous) => {
+        const entries = previous.scope === presenceScope ? previous.entries : EMPTY_PRESENCE
+        return Object.keys(batch).some((who) => entries[who] !== batch[who])
+          ? { scope: presenceScope, entries: { ...entries, ...batch } }
+          : previous
+      })
     }
     const flushPresence = () => {
       clearPresenceTimer()
@@ -632,7 +644,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       window.removeEventListener('honmaru:typing-send', typingSend)
       wsClient.disconnect()
     }
-  }, [relayUrl, userId, orgId, sessionToken, addDebugLog, onLeft, resetHistory, removeHistoryCard])
+  }, [relayUrl, userId, orgId, sessionToken, presenceScope, addDebugLog, onLeft, resetHistory, removeHistoryCard])
 
   // Using the app, here: the relay is told at most every thirty seconds, so
   // a message for you reaches your phone only when you are not at a screen.
@@ -1308,7 +1320,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
           decided={decidedCards}
           olderDecisions={olderDecisions}
           businesses={businesses}
-          presence={presence}
+          presence={currentPresence}
           onOpen={(id) => { try { localStorage.setItem('mode', 'cards') } catch {}; navigate(hashForCard(id)) }}
           onNudge={handleNudge}
           onDecide={(id, action) => handleDecision(id, action)}
