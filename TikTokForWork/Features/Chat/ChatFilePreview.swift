@@ -9,6 +9,7 @@ struct ChatFilePreview: View {
     /// Asks for a new address for the file now, for a player whose address
     /// stopped opening: nil when there is none newer.
     var onExpired: (@MainActor () async -> URL?)? = nil
+    var preparePhoto: (@MainActor () async throws -> URL)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -17,7 +18,8 @@ struct ChatFilePreview: View {
                 if file.type.hasPrefix("video/") || file.type.hasPrefix("audio/") {
                     ChatMediaPlayer(url: url, onExpired: onExpired)
                 } else {
-                    ChatDocumentPreview(file: file, url: url)
+                    ChatDocumentPreview(file: file, url: url, preparePhoto: preparePhoto)
+                        .id(preparePhoto == nil ? nil : url)
                 }
             }
             .navigationTitle(file.name)
@@ -124,10 +126,11 @@ private struct ChatMediaPlayer: View {
 }
 
 /// Quick Look reads a temporary local file, supporting image zoom and documents
-/// without passing a signed storage URL to Safari. Downloads go to disk, not Data.
+/// without passing a signed storage URL to Safari.
 private struct ChatDocumentPreview: View {
     let file: ChatFile
     let url: URL
+    let preparePhoto: (@MainActor () async throws -> URL)?
     @State private var localURL: URL?
     @State private var directory: URL?
     @State private var failed = false
@@ -162,17 +165,23 @@ private struct ChatDocumentPreview: View {
         guard localURL == nil else { return }
         failed = false
         do {
-            let (download, response) = try await URLSession.shared.download(from: url)
-            defer { try? FileManager.default.removeItem(at: download) }
-            try Task.checkCancellation()
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { throw URLError(.badServerResponse) }
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("honmaru-preview-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let name = (file.name as NSString).lastPathComponent
-            let target = folder.appendingPathComponent(name.isEmpty || name == "." || name == ".." ? "attachment" : name)
-            do { try FileManager.default.moveItem(at: download, to: target) }
-            catch { try? FileManager.default.removeItem(at: folder); throw error }
-            directory = folder
+            let target: URL
+            if let preparePhoto {
+                target = try await preparePhoto()
+            } else {
+                let (download, response) = try await URLSession.shared.download(from: url)
+                defer { try? FileManager.default.removeItem(at: download) }
+                try Task.checkCancellation()
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    throw URLError(.badServerResponse)
+                }
+                target = try await ChatPreviewFile.prepare(name: file.name, source: .download(download))
+            }
+            if Task.isCancelled {
+                ChatPreviewFile.remove(target)
+                return
+            }
+            directory = target.deletingLastPathComponent()
             localURL = target
         } catch {
             if !Task.isCancelled { failed = true }
@@ -183,6 +192,150 @@ private struct ChatDocumentPreview: View {
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
         localURL = nil
+    }
+}
+
+enum ChatPreviewFile {
+    enum Source: Sendable {
+        case original(Data)
+        case download(URL)
+    }
+
+    // File creation and writes run off the main actor.
+    nonisolated static func prepare(name: String, source: Source) async throws -> URL {
+        try Task.checkCancellation()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("honmaru-preview-\(UUID().uuidString)", isDirectory: true)
+        let leaf = (name as NSString).lastPathComponent
+        let target = folder.appendingPathComponent(leaf.isEmpty || leaf == "." || leaf == ".." ? "attachment" : leaf)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            switch source {
+            case .original(let bytes): try bytes.write(to: target, options: .atomic)
+            case .download(let download): try FileManager.default.moveItem(at: download, to: target)
+            }
+            try Task.checkCancellation()
+            return target
+        } catch {
+            remove(target)
+            throw error
+        }
+    }
+
+    static func remove(_ target: URL) {
+        try? FileManager.default.removeItem(at: target.deletingLastPathComponent())
+    }
+}
+
+struct ChatPhotoOriginal {
+    let id = UUID()
+    let source: URL
+    let tag: String
+    let data: Data
+
+    init?(data: Data, response: HTTPURLResponse, source: URL) {
+        guard response.statusCode == 200, response.url == source, !data.isEmpty,
+              data.count <= ChatPhotoOriginals.entryByteLimit,
+              let tag = response.value(forHTTPHeaderField: "ETag"),
+              tag.utf8.count <= 256, tag.utf8.count >= 2,
+              tag.utf8.first == 34, tag.utf8.last == 34,
+              tag.utf8.dropFirst().dropLast().allSatisfy({ $0 == 33 || (35...126).contains($0) })
+        else { return nil }
+        self.source = source
+        self.tag = tag
+        self.data = data
+    }
+}
+
+struct ChatPhotoOriginals {
+    // The decoded image cache reserves this much for compressed originals.
+    static let byteLimit = 8 * 1024 * 1024
+    static let entryByteLimit = 5 * 1024 * 1024
+    private var entries: [(fileID: String, original: ChatPhotoOriginal)] = []
+    private var bytes = 0
+
+    struct Validator {
+        let id: UUID
+        let tag: String
+        let source: URL
+    }
+
+    mutating func insert(_ original: ChatPhotoOriginal, for fileID: String) {
+        remove(fileID)
+        while bytes + original.data.count > Self.byteLimit || entries.count >= 8 {
+            bytes -= entries.removeFirst().original.data.count
+        }
+        entries.append((fileID, original))
+        bytes += original.data.count
+    }
+
+    mutating func remove(_ fileID: String, matching id: UUID? = nil) {
+        guard let index = entries.firstIndex(where: { $0.fileID == fileID && (id == nil || $0.original.id == id) }) else { return }
+        bytes -= entries.remove(at: index).original.data.count
+    }
+
+    func validator(for fileID: String, source: URL) -> Validator? {
+        guard let original = entries.first(where: { $0.fileID == fileID })?.original,
+              original.source == source else { return nil }
+        return Validator(id: original.id, tag: original.tag, source: source)
+    }
+
+    func confirmed(for fileID: String, validator: Validator, response: HTTPURLResponse) -> Data? {
+        guard response.statusCode == 304, response.url == validator.source,
+              response.value(forHTTPHeaderField: "ETag") == validator.tag,
+              let original = entries.first(where: { $0.fileID == fileID && $0.original.id == validator.id })?.original
+        else { return nil }
+        return original.data
+    }
+}
+
+@MainActor
+enum ChatPhotoPreview {
+    static func prepare(
+        name: String, request: URLRequest, session: URLSession,
+        validateLease: () throws -> Void, confirmedOriginal: (HTTPURLResponse) -> Data?
+    ) async throws -> URL {
+        try validateLease()
+        var request = request
+        if request.value(forHTTPHeaderField: "If-None-Match") != nil {
+            // A redirect cannot vouch for bytes served at the original address.
+            let (download, response) = try await session.download(for: request, delegate: RejectRedirects())
+            defer { try? FileManager.default.removeItem(at: download) }
+            try validateLease()
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            let original = confirmedOriginal(http)
+            if http.statusCode == 200 {
+                return try await ChatPreviewFile.prepare(name: name, source: .download(download))
+            }
+            if let original {
+                let target = try await ChatPreviewFile.prepare(name: name, source: .original(original))
+                do {
+                    try validateLease()
+                    if confirmedOriginal(http) != nil { return target }
+                } catch {
+                    ChatPreviewFile.remove(target)
+                    throw error
+                }
+                ChatPreviewFile.remove(target)
+            }
+            guard (300...399).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+            request.setValue(nil, forHTTPHeaderField: "If-None-Match")
+        }
+
+        try validateLease()
+        let (download, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: download) }
+        try validateLease()
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try await ChatPreviewFile.prepare(name: name, source: .download(download))
+    }
+
+    private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
     }
 }
 

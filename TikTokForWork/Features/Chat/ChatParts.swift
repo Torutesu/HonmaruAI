@@ -560,14 +560,15 @@ final class ChatMediaURLs: ObservableObject {
     /// Files the server would not renew, by the expiry they had then.
     @Published private var refused: [String: Double] = [:]
     private var orgId: String?
-    private var generation = UUID()
+    @Published private(set) var generation = UUID()
     @Published private var sessionRejected = false
     var onSessionRejected: (() -> Void)?
     private let photos = NSCache<NSString, UIImage>()
     private var photoLoads: [String: (source: URL, task: Task<UIImage?, Never>)] = [:]
+    private var originals = ChatPhotoOriginals()
 
     init() {
-        photos.totalCostLimit = 64 * 1024 * 1024
+        photos.totalCostLimit = 64 * 1024 * 1024 - ChatPhotoOriginals.byteLimit
         photos.countLimit = 128
     }
 
@@ -577,6 +578,7 @@ final class ChatMediaURLs: ObservableObject {
         photoLoads.values.forEach { $0.task.cancel() }
         photoLoads.removeAll()
         photos.removeAllObjects()
+        originals = ChatPhotoOriginals()
         asked = [:]; failures = [:]; refused = [:]; fresh = [:]; orgId = nil
     }
 
@@ -597,7 +599,12 @@ final class ChatMediaURLs: ObservableObject {
         return address(file, base: base)
     }
 
-    func photo(_ file: ChatFile, base: URL, fetch: @escaping (URL) async -> UIImage? = ChatMediaURLs.downloadPhoto) async -> UIImage? {
+    struct PhotoDownload {
+        let image: UIImage
+        var original: ChatPhotoOriginal? = nil
+    }
+
+    func photo(_ file: ChatFile, base: URL, fetch: @escaping (URL) async -> PhotoDownload? = ChatMediaURLs.downloadPhoto) async -> UIImage? {
         guard let source = photoSource(file, base: base) else { return nil }
         let key = file.id as NSString
         if let saved = photos.object(forKey: key) { return saved }
@@ -607,11 +614,15 @@ final class ChatMediaURLs: ObservableObject {
             loading = pending
         } else {
             let task = Task<UIImage?, Never> {
-                let image = await fetch(source)
+                let download = await fetch(source)
                 guard !Task.isCancelled, generation == started else { return nil }
                 photoLoads[file.id] = nil
+                let image = download?.image
                 if let image, let pixels = image.cgImage {
                     photos.setObject(image, forKey: key, cost: pixels.bytesPerRow * pixels.height)
+                }
+                if let original = download?.original, photoSource(file, base: base) == source {
+                    originals.insert(original, for: file.id)
                 }
                 return image
             }
@@ -625,11 +636,48 @@ final class ChatMediaURLs: ObservableObject {
         return image
     }
 
-    nonisolated private static func downloadPhoto(_ url: URL) async -> UIImage? {
+    nonisolated private static func downloadPhoto(_ url: URL) async -> PhotoDownload? {
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         guard let (data, response) = try? await photoSession.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-        return UIImage(data: data)
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let image = UIImage(data: data) else { return nil }
+        return PhotoDownload(image: image, original: ChatPhotoOriginal(data: data, response: http, source: url))
+    }
+
+    func preparePhotoPreview(_ file: ChatFile, base: URL, url: URL, generation: UUID) async throws -> URL {
+        func checkLease() throws {
+            try Task.checkCancellation()
+            guard self.generation == generation, photoSource(file, base: base) == url else {
+                throw URLError(.noPermissionsToReadFile)
+            }
+        }
+
+        try checkLease()
+        let validator = originals.validator(for: file.id, source: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        if let validator { request.setValue(validator.tag, forHTTPHeaderField: "If-None-Match") }
+        do {
+            let target = try await ChatPhotoPreview.prepare(
+                name: file.name, request: request, session: Self.photoSession,
+                validateLease: checkLease
+            ) { response in
+                guard let validator else { return nil }
+                let original = originals.confirmed(for: file.id, validator: validator, response: response)
+                if original == nil { originals.remove(file.id, matching: validator.id) }
+                return original
+            }
+            do {
+                try checkLease()
+                return target
+            } catch {
+                ChatPreviewFile.remove(target)
+                throw error
+            }
+        } catch {
+            if let validator { originals.remove(file.id, matching: validator.id) }
+            throw error
+        }
     }
 
     nonisolated private static let photoSession: URLSession = {
@@ -642,6 +690,7 @@ final class ChatMediaURLs: ObservableObject {
     private func refuse(_ file: ChatFile) {
         photoLoads.removeValue(forKey: file.id)?.task.cancel()
         photos.removeObject(forKey: file.id as NSString)
+        originals.remove(file.id)
         refused[file.id] = expiry(file) ?? 0
     }
 
@@ -789,6 +838,7 @@ private struct ChatPhoto: View {
 struct ChatAttachments: View {
     let files: [ChatFile]
     @State private var preview: ChatFile?
+    @State private var previewGeneration: UUID?
     @Environment(\.chatAssets) private var assets
     @ObservedObject private var media = ChatMediaURLs.shared
 
@@ -803,7 +853,10 @@ struct ChatAttachments: View {
             ForEach(files) { f in
                 if let base = assets.base, let url = media.address(f, base: base) {
                     Button {
-                        if previewAddress(f) != nil { preview = f }
+                        if previewAddress(f) != nil {
+                            previewGeneration = media.generation
+                            preview = f
+                        }
                     } label: {
                         if f.isPicture {
                             Group {
@@ -853,6 +906,7 @@ struct ChatAttachments: View {
         .onChange(of: previewURL) { _, next in
             if next == nil { preview = nil }
         }
+        .onChange(of: media.generation) { _, _ in preview = nil }
         .task(id: previewURL) {
             guard previewURL != nil, let file = preview, file.isPicture,
                   let current = files.first(where: { $0.id == file.id }), let expiry = media.expiry(current) else { return }
@@ -860,14 +914,24 @@ struct ChatAttachments: View {
             if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
             if !Task.isCancelled, let selected = preview, previewAddress(selected) == nil { preview = nil }
         }
-        .sheet(item: $preview) { file in
-            if let url = previewAddress(file) {
-                ChatFilePreview(file: file, url: url) {
-                    guard let base = assets.base else { return nil }
-                    return await media.renewNow(file, base: base)
-                }
-            }
+        .sheet(item: $preview, content: previewSheet)
+    }
+
+    @ViewBuilder
+    private func previewSheet(_ file: ChatFile) -> some View {
+        if let generation = previewGeneration, generation == media.generation,
+           let base = assets.base, let current = files.first(where: { $0.id == file.id }),
+           let url = media.previewAddress(current, base: base) {
+            ChatFilePreview(file: current, url: url, onExpired: {
+                await media.renewNow(current, base: base)
+            }, preparePhoto: photoPreparation(current, base: base, url: url, generation: generation))
         }
+    }
+
+    private func photoPreparation(_ file: ChatFile, base: URL, url: URL, generation: UUID)
+        -> (@MainActor () async throws -> URL)? {
+        guard file.isPicture, media.expiry(file) != nil else { return nil }
+        return { try await media.preparePhotoPreview(file, base: base, url: url, generation: generation) }
     }
 }
 
