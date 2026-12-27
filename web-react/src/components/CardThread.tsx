@@ -143,15 +143,18 @@ export const CardThread: React.FC<Props> = ({ httpBase, orgId, sessionToken, car
 
   useEffect(() => {
     if (!open) return
+    // Rapid Inbox selections can leave both reads from each previous card in flight.
+    const controller = alwaysOpen ? new AbortController() : undefined
+    const signal = controller?.signal
     let ignore = false
     const org = encodeURIComponent(orgId)
     const id = encodeURIComponent(cardId)
     Promise.all([
-      fetch(`${httpBase}/cards/${id}/events?orgId=${org}`, { headers }).then(async (r) => {
+      fetch(`${httpBase}/cards/${id}/events?orgId=${org}`, { headers, signal }).then(async (r) => {
         if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || t('Could not load what happened.'))
         return r.json()
       }),
-      fetch(`${httpBase}/cards/${id}/comments?orgId=${org}`, { headers }).then((r) => (r.ok ? r.json() : { comments: [], reactions: [], available: [] })),
+      fetch(`${httpBase}/cards/${id}/comments?orgId=${org}`, { headers, signal }).then((r) => (r.ok ? r.json() : { comments: [], reactions: [], available: [] })),
     ])
       .then(([ev, th]) => {
         if (ignore) return
@@ -163,9 +166,12 @@ export const CardThread: React.FC<Props> = ({ httpBase, orgId, sessionToken, car
         setError(null)
       })
       .catch((err) => { if (!ignore) setError(err instanceof Error ? err.message : String(err)) })
-    return () => { ignore = true }
+    return () => {
+      ignore = true
+      controller?.abort()
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, httpBase, orgId, sessionToken, cardId, version, t])
+  }, [open, alwaysOpen, httpBase, orgId, sessionToken, cardId, version, t])
 
   // Somebody else's comment or reaction, as it lands.
   useEffect(() => {
