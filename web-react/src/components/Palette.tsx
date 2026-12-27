@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Business, DecisionCard } from '../types/card'
 import { getLocale } from '../utils/locale'
 import { displayName } from '../utils/names'
@@ -48,6 +48,7 @@ interface Props {
 interface Item { key: string; group: 'places' | 'actions' | 'cards' | 'past' | 'messages' | 'files' | 'records'; label: string; meta?: string; place?: Place; action: PaletteAction }
 
 const NONE: never[] = []
+const SEARCH_RETRY_SILENCE_MS = 30_000
 
 /// Whether the pointer really moved, rather than the list scrolling under a
 /// pointer left resting on it — which a browser also reports as a move, at
@@ -84,6 +85,7 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
   const [nextFileCursor, setNextFileCursor] = useState<string | null>(null)
   const [nextRecordCursor, setNextRecordCursor] = useState<string | null>(null)
   const [searchAttempt, setSearchAttempt] = useState(0)
+  const [searchRetryAvailable, setSearchRetryAvailable] = useState(false)
   const [searchProgress, setSearchProgress] = useState<WorkspaceSearchProgressState|null>(null)
   const [searchError,setSearchError] = useState('')
   const [answerLoading,setAnswerLoading] = useState(false)
@@ -194,11 +196,34 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
     return () => { ignore = true; clearTimeout(id) }
   }, [q, httpBase, orgId, sessionToken, cards, t])
 
+  const clearWorkspaceHits = useCallback(() => {
+    setSaid([])
+    setResources([])
+    setNextFileCursor(null)
+    setNextRecordCursor(null)
+    setResourceTruncated(false)
+    answerRequest.current += 1
+    setWorkspaceAnswer(null)
+    setAnswerLoading(false)
+  }, [])
+
   // What was said in channels and DMs, from the Worker.
   useEffect(() => {
-    answerRequest.current += 1
-    setSaid([]); setResources([]); setResourcePage(null); setNextFileCursor(null); setNextRecordCursor(null); setResourceTruncated(false); setSearchProgress(null); setSearchError(''); setWorkspaceAnswer(null); setAnswerLoading(false)
-  }, [query])
+    clearWorkspaceHits()
+    setResourcePage(null)
+    setSearchProgress(null)
+    setSearchError('')
+  }, [query, clearWorkspaceHits])
+
+  const retryWorkspaceSearch = () => {
+    clearWorkspaceHits()
+    setSearchProgress({ step: 'messages' })
+    setSearchError('')
+    setSearchRetryAvailable(false)
+    setResourcePage(null)
+    setSearchAttempt(attempt => attempt + 1)
+    input.current?.focus()
+  }
 
   const askWorkspace = async () => {
     const raw = query.trim()
@@ -227,22 +252,29 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
   }
 
   useEffect(() => {
+    setSearchRetryAvailable(false)
     const raw = query.trim()
     if (raw.length < 2) { setSaid([]); setResources([]); setResourceTruncated(false); setSearchProgress(null); return }
     let ignore = false
     const abort = new AbortController()
+    let silenceTimer: ReturnType<typeof setTimeout> | undefined
+    const stopSilenceTimer = () => {
+      clearTimeout(silenceTimer)
+      setSearchRetryAvailable(false)
+    }
+    const noteStreamActivity = () => {
+      stopSilenceTimer()
+      // Slow searches can still finish. Only the user can start a retry.
+      silenceTimer = setTimeout(() => {
+        if (!ignore) setSearchRetryAvailable(true)
+      }, SEARCH_RETRY_SILENCE_MS)
+    }
     const reportSearchFailure = () => {
       if (ignore) return
       if (showSearchProgress) {
+        stopSilenceTimer()
         // Earlier pages may contain hits whose access could not be verified.
-        setSaid([])
-        setResources([])
-        setNextFileCursor(null)
-        setNextRecordCursor(null)
-        setResourceTruncated(false)
-        answerRequest.current += 1
-        setWorkspaceAnswer(null)
-        setAnswerLoading(false)
+        clearWorkspaceHits()
       }
       setSearchError(t('Could not finish the workspace search. Try again.'))
       setSearchProgress({ step: 'error' })
@@ -283,9 +315,11 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
         }
         if (showSearchProgress) {
           setSearchProgress({step:'messages'})
+          noteStreamActivity()
           const res = await fetch(`${httpBase}/channels/search/progress?${params}`, { headers: { 'x-session-token': sessionToken }, signal: abort.signal })
           if (ignore) return
           if (!res.ok || !res.body) throw new Error('Search is unavailable')
+          noteStreamActivity()
           const reader = res.body.getReader(), decoder = new TextDecoder()
           let buffer = ''
           let receivedTerminalEvent = false
@@ -300,8 +334,10 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
             if (event === 'progress') setSearchProgress({step:data.step, ...data.stats})
             else if (event === 'complete' || event === 'error') {
               receivedTerminalEvent = true
-              if (event === 'complete') applyResults(data)
-              else reportSearchFailure()
+              if (event === 'complete') {
+                stopSilenceTimer()
+                applyResults(data)
+              } else reportSearchFailure()
             }
           }
           setSearchError('')
@@ -309,6 +345,7 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
             const {value,done} = await reader.read()
             if (ignore) return
             if (done) break
+            if (!receivedTerminalEvent && value?.byteLength) noteStreamActivity()
             buffer += decoder.decode(value, {stream:true})
             const blocks = buffer.split(/\r?\n\r?\n/); buffer = blocks.pop() || ''
             for (const block of blocks) readEvent(block)
@@ -326,8 +363,13 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
         if (!(error instanceof DOMException && error.name === 'AbortError')) reportSearchFailure()
       }
     }, 250)
-    return () => { ignore = true; abort.abort(); clearTimeout(id) }
-  }, [query, httpBase, orgId, sessionToken, t, resourcePage, showSearchProgress, searchAttempt])
+    return () => {
+      ignore = true
+      abort.abort()
+      clearTimeout(id)
+      clearTimeout(silenceTimer)
+    }
+  }, [query, httpBase, orgId, sessionToken, t, resourcePage, showSearchProgress, searchAttempt, clearWorkspaceHits])
 
   const items = useMemo(() => filtered ? [...said, ...resources] : [...jumps, ...here, ...said, ...resources, ...past, ...actions], [jumps, here, said, resources, past, actions, filtered])
   useEffect(() => { setCursor(0) }, [q, items.length])
@@ -411,12 +453,8 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
         </div>
         {showSearchProgress && searchProgress && query.trim().length >= 2 && <>
           <WorkspaceFindProgress progress={searchProgress} error={searchError}/>
-          {searchProgress.step === 'error' && <button type="button" className="palette-foot" onClick={() => {
-            setSearchProgress({ step: 'messages' })
-            setResourcePage(null)
-            setSearchAttempt(attempt => attempt + 1)
-            input.current?.focus()
-          }}>{t('Retry')}</button>}
+          {(searchProgress.step === 'error' || searchRetryAvailable) &&
+            <button type="button" className="palette-foot" onClick={retryWorkspaceSearch}>{t('Retry')}</button>}
         </>}
         {showSearchProgress && searchProgress?.step === 'done' && (said.length + resources.length > 0) && <div className="palette-answer">
           <button type="button" className="palette-answer-ask" onClick={askWorkspace} disabled={answerLoading}>{answerLoading ? t('Thinking…') : t('Ask AI about these results')}</button>

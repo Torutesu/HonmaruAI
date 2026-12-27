@@ -255,3 +255,78 @@ it('aborts an unfinished search when the palette unmounts', async () => {
 
   expect(searches).toHaveBeenCalledTimes(1)
 })
+
+it('offers Retry after 30 seconds without frames and still accepts a long valid result', async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const encoder = new TextEncoder()
+  const response = new ReadableStream<Uint8Array>({ start: controller => { stream = controller } })
+  const searches = mockSearch(() => new Response(response))
+
+  await search('NeedleStar')
+  await act(async () => { await vi.advanceTimersByTimeAsync(29_000) })
+  expect(retry()).toBeUndefined()
+  await act(async () => { stream.enqueue(encoder.encode(event('progress', { step: 'resources' }))) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(29_999) })
+  expect(retry()).toBeUndefined()
+  await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+  expect(retry()).toBeDefined()
+  expect(status().props['data-search-step']).toBe('resources')
+
+  await act(async () => { stream.enqueue(encoder.encode(event('progress', { step: 'resources' }))) })
+  expect(retry()).toBeUndefined()
+  await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
+  expect(retry()).toBeDefined()
+  expect(searches.mock.calls[0][1].aborted).toBe(false)
+  expect(searches).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    stream.enqueue(encoder.encode(complete('slow-but-valid')))
+    stream.close()
+  })
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  expect(status().props['data-search-step']).toBe('done')
+  expect(hitIds()).toContain('palette-m:slow-but-valid')
+  expect(retry()).toBeUndefined()
+  expect(searches).toHaveBeenCalledTimes(1)
+})
+
+it('retries silent pagination on request and clears its earlier hits and cursor', async () => {
+  let oldPage!: ReadableStreamDefaultController<Uint8Array>
+  const encoder = new TextEncoder()
+  const stalled = new ReadableStream<Uint8Array>({
+    start(controller) {
+      oldPage = controller
+      controller.enqueue(encoder.encode(event('progress', { step: 'resources' })))
+    },
+  })
+  let attempt = 0
+  const searches = mockSearch(url => {
+    attempt += 1
+    if (url.searchParams.has('fileCursor')) return new Response(stalled)
+    return new Response(attempt === 1 ? complete('older', 'next-file') : complete('fresh'))
+  })
+
+  await search('NeedleStar')
+  act(() => more()!.props.onClick())
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_250) })
+  expect(retry()).toBeDefined()
+  expect(hitIds()).toContain('palette-m:older')
+  expect(searches).toHaveBeenCalledTimes(2)
+  expect(searches.mock.calls[1][1].aborted).toBe(false)
+
+  act(() => retry()!.props.onClick())
+  expect(searches.mock.calls[1][1].aborted).toBe(true)
+  expect(hitIds().filter(id => /^palette-[mfr]:/.test(id))).toEqual([])
+  expect(hitIds()).toContain('palette-p:decision')
+  expect(retry()).toBeUndefined()
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+  expect(searches).toHaveBeenCalledTimes(3)
+  expect(searches.mock.calls[2][0].searchParams.get('q')).toBe('NeedleStar')
+  expect(searches.mock.calls[2][0].searchParams.has('fileCursor')).toBe(false)
+  await act(async () => {
+    oldPage.enqueue(encoder.encode(complete('abandoned')))
+    oldPage.close()
+  })
+  expect(status().props['data-search-step']).toBe('done')
+  expect(hitIds().filter(id => /^palette-m:/.test(id))).toEqual(['palette-m:fresh'])
+})
