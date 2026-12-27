@@ -80,12 +80,12 @@ function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Exi
   }
   const push = (data: Record<string, unknown>) => fire('push', { data: { json: () => data, text: () => JSON.stringify(data) } })
   const click = (data: Record<string, unknown>) => fire('notificationclick', { notification: { data, close: () => {} } })
-  type FetchOptions = { mode?: string; cache?: string; signal?: AbortSignal; headers?: Headers }
+  type FetchOptions = { mode?: string; destination?: string; cache?: string; signal?: AbortSignal; headers?: Headers }
   const dispatchFetch = (path: string, options: FetchOptions = {}) => {
     let answered: Promise<Response> | undefined
     let work: Promise<unknown> = Promise.resolve()
     handlers.fetch({
-      request: { url: `https://app.example${path}`, method: 'GET', mode: 'navigate', cache: 'default', headers: new Headers(), ...options },
+      request: { url: `https://app.example${path}`, method: 'GET', mode: 'navigate', destination: 'document', cache: 'default', headers: new Headers(), ...options },
       respondWith: (p: Promise<Response>) => { answered = p },
       waitUntil: (p: Promise<unknown>) => { work = p },
     })
@@ -401,6 +401,7 @@ describe('the offline shell', () => {
 
   it.each([
     { path: '/?lang=en' }, { path: '/?' }, { path: '/privacy' }, { path: '/auth/callback' },
+    { destination: 'iframe' }, { destination: 'frame' },
     { cache: 'reload' }, { cache: 'no-cache' }, { headers: new Headers({ authorization: 'Bearer fixture' }) },
     { headers: new Headers({ 'x-session-token': 'fixture' }) },
   ])('allows navigation to finish at the origin for %o', async ({ path = '/', ...options }) => {
@@ -423,6 +424,22 @@ describe('the offline shell', () => {
       expect(await w.startNavigation('/').response).toBe(origin)
     },
   )
+
+  it('does not extend the grace for a top-level launch after a frame redirect', async () => {
+    vi.useFakeTimers()
+    const fetch = vi.fn().mockResolvedValueOnce(Response.redirect('https://app.example/frame-next'))
+      .mockImplementation(() => new Promise<Response>(() => {}))
+    const w = worker({ cached: warmed(), fetch })
+    const frame = w.startNavigation('/', { destination: 'iframe' })
+    expect((await frame.response).status).toBe(302)
+    await frame.work
+
+    const top = w.startNavigation('/')
+    const answered = vi.fn()
+    void top.response.then(answered)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(answered).toHaveBeenCalledTimes(1)
+  })
 
   it('lets a recently observed slow redirect win on the next normal launch', async () => {
     vi.useFakeTimers()

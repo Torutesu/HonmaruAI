@@ -205,7 +205,9 @@ async function offlineDocument(req, url, cache) {
 function serveNavigation(event, url) {
   const req = event.request
   const publicRequest = !hasSessionHeaders(req)
-  const app = publicRequest && isAppAddress(url)
+  // Embedded navigations must see the origin's frame policy or redirect.
+  const topLevel = !req.destination || req.destination === 'document'
+  const app = publicRequest && topLevel && isAppAddress(url)
   // Reloads must reach the origin, including the reload after a lazy chunk
   // disappears from a previous deploy.
   const fastShell = app && req.cache === 'default' && !req.headers.has('cache-control') && !req.headers.has('pragma')
