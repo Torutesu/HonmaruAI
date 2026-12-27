@@ -36,11 +36,26 @@ import {rememberExternalThreadAuthReturn,takeExternalThreadAuthReturn} from './u
 import {PublicAppShare} from './screens/PublicAppShare'
 import {connectionFailed,connectionRecovered} from './utils/connectionFailures'
 
-let dashboardModule: Promise<{ default: typeof import('./components/Dashboard').Dashboard }> | undefined
-function loadDashboard() {
-  return dashboardModule ??= import('./components/Dashboard').then(({ Dashboard }) => ({ default: Dashboard }))
+// Wait for a usable session before importing. A failed import is cached for
+// the life of the page and could otherwise break the next sign-in.
+const Dashboard = lazy(() => import('./components/Dashboard').then(({ Dashboard }) => ({ default: Dashboard })))
+
+function DashboardLoading() {
+  const [showReload, setShowReload] = useState(false)
+  useEffect(() => {
+    // Match the startup panel's grace period without interrupting a slow load.
+    const timer = setTimeout(() => setShowReload(true), 12_000)
+    return () => clearTimeout(timer)
+  }, [])
+  return (
+    <div className="screen">
+      <div className="screen-body boot-body">
+        <p role="status">{t('Loading…')}</p>
+        {showReload && <button className="btn btn-primary" onClick={() => window.location.reload()}>{t('Reload')}</button>}
+      </div>
+    </div>
+  )
 }
-const Dashboard = lazy(loadDashboard)
 
 // The web client talks to the backend over HTTP for auth and WebSocket for the
 // feed. We store one base host and derive both.
@@ -216,9 +231,6 @@ function AccountApp() {
     setRestoreError(false)
     if (!savedToken || !savedUser) { warnDiscardedSidebar(clearSidebarSessionQueues()); setRestoring(false); return () => controller.abort() }
     setRestoring(true)
-    // Overlap the download with session verification. The render below still
-    // owns load failures, and only mounts after restoring the session.
-    void loadDashboard().catch(() => {})
     let answered = false
     // Nothing in fifteen seconds is an outage of its own kind (recorded,
     // not acted on: the request keeps waiting).
@@ -842,7 +854,7 @@ function AccountApp() {
           one with a different orgId. State, the synced flag and the card
           cache all restart, so nothing of one workspace is ever held — or
           written to the cache — under the name of another. */}
-      <Suspense fallback={<div className="screen"><div className="screen-body boot-body"><p role="status">{t('Loading…')}</p></div></div>}>
+      <Suspense fallback={<DashboardLoading />}>
         <Dashboard
           // A new person in the same workspace (an SSO sign-in that came back
           // as someone else) starts a new Dashboard: nothing of the last one's —
