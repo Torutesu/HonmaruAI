@@ -14,7 +14,7 @@ export default function createLoader(bindings) {
   const {
     api, here, channel, thread, threadId, token, isCurrentToken, selected, generation,
     focused, pending, history, setMessages, setMore, setCursor, setError, setLoading,
-    setAction, setThread, ApiError, coversOldest, threadRows, threadCursor,
+    setAction, setThread, setKeepHistoryPosition, ApiError, coversOldest, threadRows, threadCursor,
     firstReplyLimit, olderReplyLimit, useCallback, useLayoutEffect, useFocusEffect
   } = bindings
   ${source.slice(start, end)}
@@ -43,7 +43,7 @@ function deferred() {
 }
 
 function opened(here = 'workspace-a') {
-  const state = { messages: [parent, recent], cursor: 'older-cursor', error: null }
+  const state = { messages: [parent, recent], cursor: 'older-cursor', error: null, keepHistoryPosition: false }
   const thread = { id: parent.id, fromReply: false }
   const requests = []
   let activeToken = 'account-a'
@@ -61,6 +61,7 @@ function opened(here = 'workspace-a') {
     setMessages: update => { state.messages = typeof update === 'function' ? update(state.messages) : update },
     setCursor: value => { state.cursor = value },
     setError: value => { state.error = value },
+    setKeepHistoryPosition: value => { state.keepHistoryPosition = value },
     setLoading: () => {}, setAction: () => {}, setMore: () => {}, setThread: () => {},
     useCallback: callback => callback,
     useLayoutEffect: setup => { dispose = setup() },
@@ -135,6 +136,19 @@ test('load all retries without the page limit and leaves read receipts alone', a
   assert.deepEqual(view.state.messages, [parent, older, recent])
   assert.equal(view.state.cursor, null)
   assert.equal(view.requests.length, 2)
+})
+
+test('an older page keeps its scroll policy through the data update and a refresh restores following', async () => {
+  const view = opened()
+  const paging = view.load({ before: view.state.cursor })
+  assert.equal(view.state.keepHistoryPosition, true)
+  view.requests[0].resolve({ parent, replies: [older], more: false })
+  await paging
+  assert.equal(view.state.keepHistoryPosition, true)
+  const refresh = view.load()
+  assert.equal(view.state.keepHistoryPosition, false)
+  view.requests[1].resolve(complete)
+  await refresh
 })
 
 test('a refresh racing load all still loads the full history and drops the stale response', async () => {

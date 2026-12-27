@@ -69,6 +69,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
   const [cursor, setCursor] = useState<string | null>(null)
   const [error, setError] = useState<{ message: string; before?: string; all?: boolean } | null>(null)
   const [loading, setLoading] = useState(true)
+  const [keepHistoryPosition, setKeepHistoryPosition] = useState(false)
   const generation = useRef(0)
   const focused = useRef(false)
   const scrolled = useRef<ThreadSelection | null>(null)
@@ -87,6 +88,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
     selected.current = next
     pending.current = null
     history.current = { cursor: null, expanded: false }
+    setKeepHistoryPosition(false)
     setMessages([]); setLoading(true); setMore(false); setCursor(null); setError(null); setAction(undefined); setThread(next)
   }
 
@@ -101,6 +103,9 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
     const request = ++generation.current
     const isCurrent = () => request === generation.current && isCurrentToken(token)
     pending.current = complete ? 'complete' : 'page'
+    // Start before the reply arrives so scrolling during the request cannot
+    // queue a near-bottom snap. Keep it through the FlashList data update.
+    setKeepHistoryPosition(Boolean(thread && intent))
     setLoading(true); setError(null)
     const scope = { orgId: here, channel }
     try {
@@ -221,7 +226,10 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
             </View>}
           </>
         ) : undefined}
-        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 0.2, startRenderingFromBottom: true }}
+        maintainVisibleContentPosition={{
+          autoscrollToBottomThreshold: keepHistoryPosition ? 0 : 0.2,
+          startRenderingFromBottom: true,
+        }}
         onScrollBeginDrag={() => { scrolled.current = thread }}
         onStartReached={() => {
           if (loading) return
