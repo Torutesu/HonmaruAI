@@ -1,0 +1,5 @@
+.hx-custom-frame { display: block; width: 100%; min-height: 540px; border: 1px solid var(--hx-hover); border-radius: 10px; background: var(--hx-surface); margin-top: 16px; }
+.hx-custom-approval { position: sticky; top: 0; z-index: 3; padding: 20px; margin: 12px 0; border: 2px solid var(--hx-action); border-radius: 12px; background: var(--hx-surface); color: var(--hx-text); }
+.hx-custom-approval pre { max-height: 220px; overflow: auto; white-space: pre-wrap; }
+.hx-custom-approval button { padding: 10px 16px; margin-right: 10px; border-radius: 8px; border: 1px solid var(--hx-action); background: var(--hx-action); color: var(--hx-action-text); cursor: pointer; }
+.hx-custom-status{display:flex;align-items:center;justify-content:center;gap:12px;padding:16px;color:var(--text-secondary);font-size:13px}.hx-custom-status button{border:1px solid var(--border-subtle);border-radius:8px;padding:6px 12px;background:var(--surface);color:var(--text-primary);cursor:pointer}

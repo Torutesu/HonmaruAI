@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { expect, test } from 'vitest'
 
 const harnessCss = readFileSync(new URL('./Harness.css', import.meta.url), 'utf8')
-const workspaceCss = readFileSync(new URL('../components/HarnessWorkspace.css', import.meta.url), 'utf8')
+const themeCss = readFileSync(new URL('../harnessTheme.css', import.meta.url), 'utf8')
 
 test('legacy Harness surfaces follow the Harness theme without changing Simple colors', () => {
   const scope = harnessCss.match(/\.hx-screen\s*\{([^}]+)\}/)?.[1] || ''
@@ -12,5 +12,5 @@ test('legacy Harness surfaces follow the Harness theme without changing Simple c
   expect(scope).toMatch(/--mist:\s*var\(--hx-hover/)
   expect(scope).toMatch(/--ash:\s*var\(--hx-muted/)
   expect(harnessCss).toMatch(/\.hx-danger\s*\{\s*color:\s*var\(--hx-danger/)
-  expect(workspaceCss).toMatch(/:root\[data-theme="dark"\]\s*\{[^}]*--hx-surface:\s*#191a1c/)
+  expect(themeCss).toMatch(/:root\[data-theme="dark"\]\s*\{[^}]*--hx-surface:\s*#191a1c/)
 })

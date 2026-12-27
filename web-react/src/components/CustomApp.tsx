@@ -6,6 +6,7 @@ import type { App, AppAction, AppConnection, AppFork, AppEntity, HarnessApi, Row
 
 import {MAX_PREVIEW_SOURCE} from '../utils/customAppLimits'
 import { AppViewportPreview } from './AppViewportPreview'
+import './CustomApp.css'
 
 // Generated apps often refer to a field by the label a person sees, while the
 // database API stores values by immutable column ID. Keep IDs intact and add

@@ -1,7 +1,6 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
+import React, { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react'
 import { ReauthDialog } from './components/ReauthDialog'
 import { DlpDialog } from './components/DlpDialog'
-import { Dashboard } from './components/Dashboard'
 import { ExternalGuestApp } from './components/ExternalGuestApp'
 import { Welcome } from './screens/Welcome'
 import { SignIn } from './screens/SignIn'
@@ -36,6 +35,12 @@ import {externalThreadAccessFromInvite,externalThreadHash} from './utils/externa
 import {rememberExternalThreadAuthReturn,takeExternalThreadAuthReturn} from './utils/externalThreadAuthReturn'
 import {PublicAppShare} from './screens/PublicAppShare'
 import {connectionFailed,connectionRecovered} from './utils/connectionFailures'
+
+let dashboardModule: Promise<{ default: typeof import('./components/Dashboard').Dashboard }> | undefined
+function loadDashboard() {
+  return dashboardModule ??= import('./components/Dashboard').then(({ Dashboard }) => ({ default: Dashboard }))
+}
+const Dashboard = lazy(loadDashboard)
 
 // The web client talks to the backend over HTTP for auth and WebSocket for the
 // feed. We store one base host and derive both.
@@ -211,6 +216,9 @@ function AccountApp() {
     setRestoreError(false)
     if (!savedToken || !savedUser) { warnDiscardedSidebar(clearSidebarSessionQueues()); setRestoring(false); return () => controller.abort() }
     setRestoring(true)
+    // Overlap the download with session verification. The render below still
+    // owns load failures, and only mounts after restoring the session.
+    void loadDashboard().catch(() => {})
     let answered = false
     // Nothing in fifteen seconds is an outage of its own kind (recorded,
     // not acted on: the request keeps waiting).
@@ -834,20 +842,22 @@ function AccountApp() {
           one with a different orgId. State, the synced flag and the card
           cache all restart, so nothing of one workspace is ever held — or
           written to the cache — under the name of another. */}
-      <Dashboard
-        // A new person in the same workspace (an SSO sign-in that came back
-        // as someone else) starts a new Dashboard: nothing of the last one's —
-        // its unsent messages above all — may carry over.
-        key={`${orgId}:${userId}`}
-        userId={userId}
-        orgId={orgId}
-        relayUrl={wsBase(host)}
-        sessionToken={sessionToken}
-        onLogout={handleLogout}
-        onAccountDeleted={() => logout(true)}
-        onSwitchOrg={switchOrg}
-        onLeft={onLeft}
-      />
+      <Suspense fallback={<div className="screen"><div className="screen-body boot-body"><p role="status">{t('Loading…')}</p></div></div>}>
+        <Dashboard
+          // A new person in the same workspace (an SSO sign-in that came back
+          // as someone else) starts a new Dashboard: nothing of the last one's —
+          // its unsent messages above all — may carry over.
+          key={`${orgId}:${userId}`}
+          userId={userId}
+          orgId={orgId}
+          relayUrl={wsBase(host)}
+          sessionToken={sessionToken}
+          onLogout={handleLogout}
+          onAccountDeleted={() => logout(true)}
+          onSwitchOrg={switchOrg}
+          onLeft={onLeft}
+        />
+      </Suspense>
     </div>
   )
 }
