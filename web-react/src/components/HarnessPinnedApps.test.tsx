@@ -74,6 +74,40 @@ test('legacy Worker fallback reads the apps directory only for nonempty pins', a
   expect(fetchMock).toHaveBeenCalledTimes(3)
 })
 
+test.each(['compact', 'legacy'])('a stalled %s refresh expires and late replies are ignored', async mode => {
+  const legacy = mode === 'legacy'
+  const pins = (app: typeof one) => Response.json(legacy ? { pins: [app.id] } : { pins: [app.id], apps: [app] })
+  fetchMock.mockResolvedValueOnce(pins(one))
+  if (legacy) fetchMock.mockResolvedValueOnce(Response.json({ apps: [one] }))
+  await render()
+  expect(titles()).toEqual(['First'])
+
+  let finishStalled!: (response: Response) => void
+  if (legacy) fetchMock.mockResolvedValueOnce(pins(one))
+  fetchMock.mockImplementationOnce(() => new Promise(resolve => { finishStalled = resolve }))
+  await act(async () => { vi.advanceTimersByTime(30000) })
+  const stalled = fetchMock.mock.calls.at(-1)?.[1]?.signal
+  expect(stalled?.aborted).toBe(false)
+
+  let finishRetry!: (response: Response) => void
+  fetchMock.mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve }))
+  await act(async () => {
+    vi.advanceTimersByTime(30000)
+    windowEvents.dispatchEvent(new Event('focus'))
+    documentEvents.dispatchEvent(new Event('visibilitychange'))
+  })
+  expect(titles()).toEqual([])
+  expect(stalled?.aborted).toBe(true)
+  expect(fetchMock).toHaveBeenCalledTimes(legacy ? 5 : 3)
+
+  if (legacy) fetchMock.mockResolvedValueOnce(Response.json({ apps: [two] }))
+  await act(async () => { finishRetry(pins(two)) })
+  expect(titles()).toEqual(['Second'])
+  await act(async () => { finishStalled(legacy ? Response.json({ apps: [one] }) : pins(one)) })
+  expect(titles()).toEqual(['Second'])
+  expect(fetchMock).toHaveBeenCalledTimes(legacy ? 6 : 3)
+})
+
 test('account changes, failed refreshes and stale responses cannot retain private pins', async () => {
   fetchMock.mockResolvedValueOnce(Response.json({ pins: ['one'], apps: [one] }))
   await render()

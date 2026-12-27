@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { harnessApi, type App } from '../utils/harness'
-import { subscribeAppPinRefresh } from '../utils/appPins'
+import { APP_PIN_REFRESH_MS, subscribeAppPinRefresh } from '../utils/appPins'
 import { hashForApp } from '../utils/route'
 import { HarnessAppIcon } from './HarnessAppIcon'
 
@@ -11,13 +11,19 @@ export function HarnessPinnedApps({ httpBase, orgId, sessionToken }: { httpBase:
   const [display, setDisplay] = useState<{ api: typeof api; apps: PinDisplay[] } | null>(null)
 
   useEffect(() => {
-    let active: AbortController | undefined
+    let active: { controller: AbortController; startedAt: number } | undefined
     setDisplay(null)
     const unsubscribe = subscribeAppPinRefresh(async pinsChanged => {
-      if (active && !pinsChanged) return
-      active?.abort()
+      const now = performance.now()
+      if (active) {
+        const stalled = now - active.startedAt >= APP_PIN_REFRESH_MS
+        if (!pinsChanged && !stalled) return
+        // A stalled refresh cannot confirm that the displayed pins are still readable.
+        if (stalled) setDisplay(null)
+        active.controller.abort()
+      }
       const request = new AbortController()
-      active = request
+      active = { controller: request, startedAt: now }
       try {
         const { pins, apps } = await api.appPins('rail', request.signal)
         if (request.signal.aborted) return
@@ -37,12 +43,12 @@ export function HarnessPinnedApps({ httpBase, orgId, sessionToken }: { httpBase:
       } catch {
         if (!request.signal.aborted) setDisplay(null)
       } finally {
-        if (active === request) active = undefined
+        if (active?.controller === request) active = undefined
       }
     })
     return () => {
       unsubscribe()
-      active?.abort()
+      active?.controller.abort()
     }
   }, [api])
 

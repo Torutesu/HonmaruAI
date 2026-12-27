@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 const EVENT = 'honmaru:app-pins'
+export const APP_PIN_REFRESH_MS = 30000
 
 export function subscribeAppPinRefresh(refresh: (pinsChanged: boolean) => void) {
   const whenVisible = () => {
@@ -9,7 +10,7 @@ export function subscribeAppPinRefresh(refresh: (pinsChanged: boolean) => void) 
     if (document.visibilityState !== 'hidden') refresh(true)
   }
   whenVisible()
-  const timer = window.setInterval(whenVisible, 30000)
+  const timer = window.setInterval(whenVisible, APP_PIN_REFRESH_MS)
   window.addEventListener(EVENT, onPinsChanged)
   window.addEventListener('focus', whenVisible)
   document.addEventListener('visibilitychange', whenVisible)
