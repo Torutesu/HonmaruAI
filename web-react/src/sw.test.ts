@@ -22,7 +22,11 @@ const keyOf = (key: CacheKey) => {
 }
 const answer = (value: unknown) => (typeof value === 'string' ? { text: async () => value } : value)
 
-function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Existing[]; cached?: Record<string, Record<string, unknown>>; subscribed?: boolean; fetch?: (req: { url: string }, options?: { signal: AbortSignal }) => Promise<Response> } = {}) {
+function worker(opts: {
+  windows?: Array<Record<string, unknown>>; existing?: Existing[]; cached?: Record<string, Record<string, unknown>>; subscribed?: boolean
+  fetch?: (req: { url: string }, options?: { signal: AbortSignal }) => Promise<Response>
+  beforeCacheMatch?: (path: string) => Promise<void> | void
+} = {}) {
   const handlers: Record<string, Handler> = {}
   const shown: Shown[] = []
   const subscribed: unknown[] = []
@@ -33,7 +37,11 @@ function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Exi
       if (!store.has(name)) store.set(name, new Map())
       const entries = store.get(name)!
       return {
-        match: async (key: CacheKey) => (entries.has(keyOf(key)) ? answer(entries.get(keyOf(key))) : undefined),
+        match: async (key: CacheKey) => {
+          const path = keyOf(key)
+          if (opts.beforeCacheMatch) await opts.beforeCacheMatch(path)
+          return entries.has(path) ? answer(entries.get(path)) : undefined
+        },
         put: async (key: CacheKey, value: unknown) => { entries.set(keyOf(key), value) },
         addAll: async () => {},
       }
@@ -557,6 +565,36 @@ describe('the offline shell', () => {
     await first.work
     expect(await (await w.startNavigation('/').response).text()).toBe(fresh)
   })
+
+  it('uses the shell published while a warm launch was checking the previous files', async () => {
+    vi.useFakeTimers()
+    let markReading!: () => void
+    let finishOldRead!: () => void
+    const reading = new Promise<void>(resolve => { markReading = resolve })
+    const held = new Promise<void>(resolve => { finishOldRead = resolve })
+    const fresh = built.replace(entry, '/assets/index-new.js')
+    const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockImplementation(async (request: { url: string }) =>
+        new URL(request.url).pathname === '/' ? page(fresh) : assets[entry].clone())
+    const w = worker({
+      cached: { 'honmaru-shell-v3': { ...assets, '/__honmaru_cached_document__': page(built) } },
+      fetch,
+      beforeCacheMatch: path => {
+        if (path === entry) {
+          markReading()
+          return held
+        }
+      },
+    })
+
+    const warmLaunch = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(200)
+    await reading
+    await w.startNavigation('/', { cache: 'reload' }).work
+    finishOldRead()
+    expect(await (await warmLaunch.response).text()).toBe(fresh)
+  })
+
   it('uses the saved shell when the network never answers', async () => {
     vi.useFakeTimers()
     const request = vi.fn((_req: { url: string }, _options?: { signal: AbortSignal }) => new Promise<Response>(() => {}))

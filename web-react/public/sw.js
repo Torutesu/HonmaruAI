@@ -127,6 +127,7 @@ async function cachedAppDocument(cache, repairSignal) {
 
 let nextNavigation = 0
 let latestOriginResponse = 0
+let publishedShellVersion = 0
 let shellWrite = Promise.resolve()
 const redirectRecheckUntil = new Map()
 
@@ -142,6 +143,7 @@ async function refreshShell(cache, document, version, signal, assetOptions) {
     const missing = await missingShellAssets(cache, assets)
     if (!missing.length && !signal.aborted && version === latestOriginResponse) {
       await cache.put(APP_DOCUMENT, document)
+      publishedShellVersion = version
     }
   })
   shellWrite = write.catch(() => {})
@@ -234,7 +236,12 @@ function serveNavigation(event, url) {
     // page. Give that path longer to answer while keeping a stalled launch bounded.
     const graceMs = (redirectRecheckUntil.get(url.pathname) ?? 0) > Date.now() ? REDIRECT_GRACE_MS : DOCUMENT_GRACE_MS
     const warm = new Promise(resolve => { grace = setTimeout(resolve, graceMs) })
-      .then(() => cache.then(cachedAppDocument)).catch(() => null)
+      .then(() => cache.then(async store => {
+        const version = publishedShellVersion
+        const hit = await cachedAppDocument(store)
+        // Another tab may publish a ready shell while this lookup checks the old files.
+        return version === publishedShellVersion ? hit : cachedAppDocument(store)
+      })).catch(() => null)
       .then(document => document || response)
     selected = Promise.race([response, warm])
   }
