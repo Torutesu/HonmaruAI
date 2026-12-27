@@ -183,6 +183,21 @@ export async function callContentTool(env, actor, name, args = {}, request, ctx)
     if (args.cursor) { try { after = JSON.parse(atob(args.cursor)); } catch { throw new McpInputError('Invalid file cursor.'); } }
     if (typeof after !== 'string') throw new McpInputError('Invalid file cursor.');
     const escaped = (args.query || '').replace(/[\\%_]/g, ch => `\\${ch}`);
+    // Build both DM key orders from live membership once for a workspace search.
+    // A scoped search keeps its direct check and skips building the key list.
+    const dmAllowed = !context.resolved && actor.scopes.includes('chat:dm')
+      ? `f.channel IN (
+          SELECT 'dm:' || ?2 || '|' || u.login
+          FROM memberships ms JOIN users u ON u.github_id=ms.user_github_id
+          WHERE ms.org_id=?1 AND u.login!=?2
+          UNION ALL
+          SELECT 'dm:' || u.login || '|' || ?2
+          FROM memberships ms JOIN users u ON u.github_id=ms.user_github_id
+          WHERE ms.org_id=?1 AND u.login!=?2)`
+      : `EXISTS (
+          SELECT 1 FROM memberships ms JOIN users u ON u.github_id=ms.user_github_id
+          WHERE ms.org_id=?1 AND u.login!=?2
+            AND (f.channel='dm:' || ?2 || '|' || u.login OR f.channel='dm:' || u.login || '|' || ?2))`;
     const rows = (await env.DB.prepare(`SELECT f.* FROM message_files f
       WHERE f.org_id=?1 AND f.id>?3 AND f.name LIKE ?4 ESCAPE '\\' AND (?5 IS NULL OR f.channel=?5)
         AND ${mcpAudienceSql(actor.scopes, 'f')}
@@ -191,10 +206,7 @@ export async function callContentTool(env, actor, name, args = {}, request, ctx)
             SELECT 1 FROM businesses b WHERE b.org_id=?1 AND 'b:' || b.slug=f.channel AND b.archived_at IS NULL
               AND (b.private=0 OR EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id=?1 AND c.channel=f.channel AND c.login=?2))))
           OR (f.channel LIKE 'g:%' AND EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id=?1 AND c.channel=f.channel AND c.login=?2))
-          OR (f.channel LIKE 'dm:%' AND EXISTS (
-            SELECT 1 FROM memberships ms JOIN users u ON u.github_id=ms.user_github_id
-            WHERE ms.org_id=?1 AND u.login!=?2
-              AND (f.channel='dm:' || ?2 || '|' || u.login OR f.channel='dm:' || u.login || '|' || ?2))))
+          OR (f.channel LIKE 'dm:%' AND ${dmAllowed}))
         AND ((f.message_id IS NULL AND f.uploader=?2) OR EXISTS (
           SELECT 1 FROM channel_messages m WHERE m.org_id=f.org_id AND m.id=f.message_id AND m.channel=f.channel
             AND m.deleted_at IS NULL AND (m.parent_id IS NULL OR EXISTS (

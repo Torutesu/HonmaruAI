@@ -231,6 +231,69 @@ test('workspace file search applies audience and current access before paginatio
   await expect(run('search_files', {}, all)).rejects.toThrow('Workspace access');
 });
 
+test('workspace file search skips repeated roster scans for files in other DMs', async () => {
+  const now = new Date().toISOString();
+  const ids = JSON.stringify(Array.from({ length: 128 }, (_, index) => `fixture-${index}`));
+  await env.DB.prepare(`INSERT INTO users (github_id,login,created_at)
+    SELECT value,value,?2 FROM json_each(?1)`).bind(ids, now).run();
+  await env.DB.prepare(`INSERT INTO memberships (org_id,user_github_id,role,created_at)
+    SELECT ?2,value,'member',?3 FROM json_each(?1)`).bind(ids, orgId, now).run();
+  await env.DB.prepare(`INSERT INTO message_files (id,org_id,channel,uploader,name,type,size,created_at)
+    SELECT value,?2,'dm:fixture-0|fixture-1',?3,'report.txt','text/plain',1,?4
+    FROM json_each(?1)`).bind(ids, orgId, actor.login, now).run();
+
+  const reads = [];
+  const DB = { prepare(sql) {
+    const statement = env.DB.prepare(sql);
+    if (!sql.includes('FROM message_files f')) return statement;
+    return { bind: (...values) => ({ async all() {
+      const result = await statement.bind(...values).all();
+      reads.push(result.meta.rows_read);
+      return result;
+    } }) };
+  } };
+  const who = { ...actor, scopes: [...actor.scopes, 'chat:dm'] };
+  const result = await callContentTool({ ...env, DB }, who, 'search_files', { query: 'report' }, request);
+  expect(result.structuredContent).toEqual({ files: [], nextCursor: null });
+  expect(reads).toHaveLength(1);
+  expect(reads[0]).toBeLessThan(2500);
+});
+
+test('file search matches complete DM keys and checks peer membership when the files are read', async () => {
+  const now = new Date().toISOString();
+  const peer = 'u:two_%|雪@example.test';
+  await upsertUser(env.DB, { githubId: '7103', login: peer, name: 'Peer', locale: 'en' });
+  await upsertMembership(env.DB, orgId, '7103', 'member');
+  const who = { ...actor, scopes: [...actor.scopes, 'chat:dm'] };
+  const fixtures = [
+    ['01-first', `dm:${actor.login}|${peer}`, 'literal_%\\.txt'],
+    ['02-reversed', `dm:${peer}|${actor.login}`, 'literal_%\\.txt'],
+    ['03-self', `dm:${actor.login}|${actor.login}`, 'literal_%\\.txt'],
+    ['04-similar-peer', `dm:${actor.login}|${peer.replace('_%', 'xy')}`, 'literal_%\\.txt'],
+    ['05-similar-name', `dm:${actor.login}|${peer}`, 'literal-xy.txt'],
+  ];
+  const insert = env.DB.prepare(`INSERT INTO message_files (id,org_id,channel,uploader,name,type,size,created_at)
+    VALUES (?1,?2,?3,?4,?5,'text/plain',1,?6)`);
+  for (const [id, channel, name] of fixtures) await insert.bind(id, orgId, channel, actor.login, name, now).run();
+
+  const args = { query: '_%\\', limit: 1 };
+  const first = await run('search_files', args, who);
+  expect(first.files.map(file => file.id)).toEqual(['01-first']);
+  expect(first.nextCursor).toBeTruthy();
+  const next = { ...args, cursor: first.nextCursor };
+  expect((await run('search_files', next, who)).files.map(file => file.id)).toEqual(['02-reversed']);
+  const DB = { prepare(sql) {
+    const statement = env.DB.prepare(sql);
+    if (!sql.includes('FROM message_files f')) return statement;
+    return { bind: (...values) => ({ async all() {
+      await env.DB.prepare('DELETE FROM memberships WHERE org_id=?1 AND user_github_id=?2').bind(orgId, '7103').run();
+      return statement.bind(...values).all();
+    } }) };
+  } };
+  const result = await callContentTool({ ...env, DB }, who, 'search_files', next, request);
+  expect(result.structuredContent).toEqual({ files: [], nextCursor: null });
+});
+
 test('workspace file search excludes deleted sources, missing parents and other users unshared uploads', async () => {
   const now = new Date().toISOString();
   await env.DB.prepare("INSERT INTO channel_messages (id,org_id,channel,author_login,body,created_at,deleted_at) VALUES ('gone-parent',?1,'b:general',?2,'deleted',?3,?3)").bind(orgId, actor.login, now).run();
