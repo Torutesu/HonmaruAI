@@ -155,6 +155,7 @@ it('ignores early closure from abandoned pagination after the query changes', as
 it.each([
   ['an explicit error', event('error', { message: failed })],
   ['a truncated frame', 'event: complete\ndata: {"messages":'],
+  ['EOF after progress', event('progress', { step: 'resources' })],
 ])('lets the user retry the same query after %s on a resource page', async (_, response) => {
   let attempt = 0
   const searches = mockSearch(url => {
@@ -189,4 +190,68 @@ it.each([
   expect(status().props['data-search-step']).toBe('done')
   expect(hitIds()).toContain('palette-m:authorized')
   expect(retry()).toBeUndefined()
+})
+
+it('recovers on manual retry when the initial stream closes after progress', async () => {
+  let attempt = 0
+  const searches = mockSearch(() => new Response(++attempt === 1
+    ? event('progress', { step: 'resources' })
+    : complete('recovered')))
+
+  await search('NeedleStar')
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+
+  expect(status().props['data-search-step']).toBe('error')
+  expect(status().findByType('span').children).toContain(failed)
+  expect(retry()).toBeDefined()
+  expect(searches).toHaveBeenCalledTimes(1)
+
+  act(() => retry()!.props.onClick())
+  await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+
+  expect(searches).toHaveBeenCalledTimes(2)
+  expect(searches.mock.calls[1][0].searchParams.get('q')).toBe('NeedleStar')
+  expect(status().props['data-search-step']).toBe('done')
+  expect(hitIds()).toContain('palette-m:recovered')
+})
+
+it.each([
+  ['complete', complete('buffered').trimEnd(), 'done'],
+  ['error', event('error', { message: failed }).trimEnd(), 'error'],
+])('accepts a buffered %s event without a trailing separator', async (_, terminal, step) => {
+  const searches = mockSearch(() => new Response(event('progress', { step: 'resources' }) + terminal))
+
+  await search('NeedleStar')
+
+  expect(status().props['data-search-step']).toBe(step)
+  if (step === 'done') {
+    expect(hitIds()).toContain('palette-m:buffered')
+    expect(retry()).toBeUndefined()
+  } else {
+    expect(status().findByType('span').children).toContain(failed)
+    expect(retry()).toBeDefined()
+  }
+  expect(searches).toHaveBeenCalledTimes(1)
+})
+
+it('aborts an unfinished search when the palette unmounts', async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const response = new ReadableStream<Uint8Array>({
+    start(controller) {
+      stream = controller
+      controller.enqueue(new TextEncoder().encode(event('progress', { step: 'resources' })))
+    },
+  })
+  const searches = mockSearch(() => new Response(response))
+
+  await search('NeedleStar')
+  expect(status().props['data-search-step']).toBe('resources')
+  act(() => view.unmount())
+  expect(searches.mock.calls[0][1].aborted).toBe(true)
+  await act(async () => {
+    stream.close()
+    await vi.advanceTimersByTimeAsync(30_000)
+  })
+
+  expect(searches).toHaveBeenCalledTimes(1)
 })

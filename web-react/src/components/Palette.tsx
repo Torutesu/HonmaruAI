@@ -286,7 +286,9 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
           const res = await fetch(`${httpBase}/channels/search/progress?${params}`, { headers: { 'x-session-token': sessionToken }, signal: abort.signal })
           if (ignore) return
           if (!res.ok || !res.body) throw new Error('Search is unavailable')
-          const reader = res.body.getReader(), decoder = new TextDecoder(); let buffer = ''
+          const reader = res.body.getReader(), decoder = new TextDecoder()
+          let buffer = ''
+          let receivedTerminalEvent = false
           const readEvent = (block: string) => {
             let event = 'message', payload = ''
             for (const line of block.split(/\r?\n/)) {
@@ -296,8 +298,11 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
             if (!payload) return
             const data = JSON.parse(payload)
             if (event === 'progress') setSearchProgress({step:data.step, ...data.stats})
-            else if (event === 'complete') applyResults(data)
-            else if (event === 'error') reportSearchFailure()
+            else if (event === 'complete' || event === 'error') {
+              receivedTerminalEvent = true
+              if (event === 'complete') applyResults(data)
+              else reportSearchFailure()
+            }
           }
           setSearchError('')
           for (;;) {
@@ -308,7 +313,9 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
             const blocks = buffer.split(/\r?\n\r?\n/); buffer = blocks.pop() || ''
             for (const block of blocks) readEvent(block)
           }
-          buffer += decoder.decode(); if (buffer.trim()) readEvent(buffer)
+          buffer += decoder.decode()
+          if (buffer.trim()) readEvent(buffer)
+          if (!receivedTerminalEvent) reportSearchFailure()
           return
         }
         const res = await fetch(`${httpBase}/channels/search?${params}`, { headers: { 'x-session-token': sessionToken }, signal: abort.signal })
