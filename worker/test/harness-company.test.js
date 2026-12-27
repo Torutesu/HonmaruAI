@@ -344,24 +344,78 @@ test('action publication, exact revision, idempotency and app/caller job isolati
  expect((await (await run('actions')).json()).actions[0].published).toBe(draft.code);
  expect(JSON.parse((await env.DB.prepare('SELECT payload FROM hx_gateway_jobs WHERE id=?1').bind(job.id).first()).payload).code).toBe(draft.code);
 });
-test('App action runtime logs stream to their creator and stop when App access is revoked',async()=>{
+async function queueAppRuntimeLogJob() {
  await run('actions',{action:'draft',name:'report',version:0,code:'console.log("started"); return input'});
  await run('actions',{action:'publish',name:'report',version:1});
  const gateway=(await(await call('/gateways',owner,{name:'Runtime log node'})).json());
  const requested=await(await run('actions',{action:'run',name:'report',version:2,gatewayId:gateway.gateway.id,input:{ok:true},requestId:'runtime-log'},member)).json();
  const nodeCall=(path,body)=>worker.fetch(new Request(`https://example.com/gateways${path}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${gateway.token}`},body:JSON.stringify({orgId,...body})}),{...env});
+ return { id: requested.job.id, nodeCall };
+}
+test('App action runtime logs stream to their creator and stop when App access is revoked',async()=>{
+ const { id, nodeCall } = await queueAppRuntimeLogJob();
  const claimed=await(await nodeCall('/claim',{})).json();
- expect(claimed.job).toMatchObject({id:requested.job.id,payload:{appAction:true}});
- expect((await nodeCall(`/jobs/${requested.job.id}/log`,{lease:claimed.job.lease,sequence:1,text:'started\nstep 1'})).status).toBe(200);
- expect((await nodeCall(`/jobs/${requested.job.id}/log`,{lease:claimed.job.lease,sequence:2,text:'started\nstep 1\nstep 2'})).status).toBe(200);
- expect((await nodeCall(`/jobs/${requested.job.id}/log`,{lease:claimed.job.lease,sequence:1,text:'replayed'})).status).toBe(409);
- const visible=await(await run(`actions?jobId=${requested.job.id}`,undefined,member)).json();
+ expect(claimed.job).toMatchObject({id:id,payload:{appAction:true}});
+ expect((await nodeCall(`/jobs/${id}/log`,{lease:claimed.job.lease,sequence:1,text:'started\nstep 1'})).status).toBe(200);
+ expect((await nodeCall(`/jobs/${id}/log`,{lease:claimed.job.lease,sequence:2,text:'started\nstep 1\nstep 2'})).status).toBe(200);
+ expect((await nodeCall(`/jobs/${id}/log`,{lease:claimed.job.lease,sequence:1,text:'replayed'})).status).toBe(409);
+ const visible=await(await run(`actions?jobId=${id}`,undefined,member)).json();
  expect(visible.job.runtimeLog).toBe('started\nstep 1\nstep 2');
- expect((await run(`actions?jobId=${requested.job.id}`,undefined,owner)).status).toBe(404);
+ expect((await run(`actions?jobId=${id}`,undefined,owner)).status).toBe(404);
  const revoked=await worker.fetch(new Request(`https://example.com/apps/${app.id}/access`,{method:'PUT',headers:{'content-type':'application/json','x-session-token':owner},body:JSON.stringify({orgId,version:0,visibility:'private'})}),{...env});
  expect(revoked.status).toBe(200);
- expect((await nodeCall(`/jobs/${requested.job.id}/log`,{lease:claimed.job.lease,sequence:3,text:'must not be stored'})).status).toBe(409);
- expect((await run(`actions?jobId=${requested.job.id}`,undefined,member)).status).toBe(404);
+ expect((await nodeCall(`/jobs/${id}/log`,{lease:claimed.job.lease,sequence:3,text:'must not be stored'})).status).toBe(409);
+ expect((await nodeCall(`/jobs/${id}/finish`,{lease:claimed.job.lease,status:'succeeded',stdout:'done',
+   runtimeLog:{sequence:3,text:'must not be stored'}})).status).toBe(409);
+ expect(await env.DB.prepare('SELECT status,runtime_log_seq FROM hx_gateway_jobs WHERE org_id=?1 AND id=?2').bind(orgId,id).first())
+   .toEqual({ status: 'running', runtime_log_seq: 2 });
+ expect((await run(`actions?jobId=${id}`,undefined,member)).status).toBe(404);
+});
+test('App action finish saves the sanitized terminal log and rejects late live logs and replay edits', async () => {
+ const { id, nodeCall } = await queueAppRuntimeLogJob();
+ const { job } = await (await nodeCall('/claim', {})).json();
+ const finish = { lease: job.lease, status: 'succeeded', stdout: 'done', exitCode: 0 };
+ const runtimeLog = { sequence: 2, text: '\x1b[31m' + 'あ'.repeat(3993) + '\0!' };
+ expect(job.runtimeLogOnFinish).toBe(true);
+ expect((await nodeCall(`/jobs/${id}/finish`, { ...finish, lease: 'wrong-lease', runtimeLog })).status).toBe(409);
+ expect((await nodeCall(`/jobs/${id}/log`, { lease: job.lease, sequence: 1, text: 'started' })).status).toBe(200);
+ expect((await nodeCall(`/jobs/${id}/finish`, { ...finish, runtimeLog })).status).toBe(200);
+ expect((await nodeCall(`/jobs/${id}/log`, { lease: job.lease, sequence: 3, text: 'late' })).status).toBe(409);
+ const replay = await nodeCall(`/jobs/${id}/finish`, { ...finish, runtimeLog: { sequence: 4, text: 'changed' } });
+ expect(replay.status).toBe(409);
+ expect(await replay.json()).toMatchObject({ code: 'already_finished' });
+ const { job: visible } = await (await run(`actions?jobId=${id}`, undefined, member)).json();
+ expect(visible).toMatchObject({ status: 'succeeded', result: { stdout: 'done' }, runtimeLog: 'あ'.repeat(3993) + ' !' });
+ expect(visible.runtimeLogAt).toBe(visible.finishedAt);
+});
+
+test('an older gateway can still finish an App action after uploading its final log', async () => {
+ const { id, nodeCall } = await queueAppRuntimeLogJob();
+ const { job } = await (await nodeCall('/claim', {})).json();
+ expect((await nodeCall(`/jobs/${id}/log`, { lease: job.lease, sequence: 1, text: 'legacy snapshot' })).status).toBe(200);
+ expect((await nodeCall(`/jobs/${id}/finish`, { lease: job.lease, status: 'succeeded', stdout: 'done', exitCode: 0 })).status).toBe(200);
+ const { job: visible } = await (await run(`actions?jobId=${id}`, undefined, member)).json();
+ expect(visible).toMatchObject({ status: 'succeeded', result: { stdout: 'done' }, runtimeLog: 'legacy snapshot' });
+});
+
+test.each(['stale', 'invalid', 'oversized', 'write failure', 'App permission denied'])('App action finish ignores an optional %s log', async reason => {
+ const { id, nodeCall } = await queueAppRuntimeLogJob();
+ const { job } = await (await nodeCall('/claim', {})).json();
+ expect((await nodeCall(`/jobs/${id}/log`, { lease: job.lease, sequence: 2, text: 'last live log' })).status).toBe(200);
+ const runtimeLog = { sequence: reason === 'stale' ? 1 : 3, text: 'terminal' };
+ if (reason === 'invalid') runtimeLog.sequence = -1;
+ if (reason === 'oversized') runtimeLog.text = 'x'.repeat(4001);
+ if (reason === 'write failure') {
+   await env.DB.exec("CREATE TRIGGER fail_terminal_log BEFORE UPDATE OF runtime_log ON hx_gateway_jobs BEGIN SELECT RAISE(ABORT,'fixture failure'); END;");
+ }
+ if (reason === 'App permission denied') {
+   await env.DB.prepare("INSERT INTO hx_app_person_access (org_id,app_id,user_github_id,permission,updated_at) VALUES (?1,?2,'2','none','now')")
+     .bind(orgId, app.id).run();
+   expect((await nodeCall(`/jobs/${id}/log`, { lease: job.lease, ...runtimeLog })).status).toBe(409);
+ }
+ expect((await nodeCall(`/jobs/${id}/finish`, { lease: job.lease, status: 'succeeded', stdout: 'done', exitCode: 0, runtimeLog })).status).toBe(200);
+ expect(await env.DB.prepare('SELECT status,runtime_log,runtime_log_seq FROM hx_gateway_jobs WHERE org_id=?1 AND id=?2').bind(orgId,id).first())
+   .toEqual({ status: 'succeeded', runtime_log: 'last live log', runtime_log_seq: 2 });
 });
 test('app action history is paged, creator scoped, retained, and omits job payload and result until detail is requested',async()=>{
  await run('actions',{action:'draft',name:'report',version:0,code:'return input.secret'});

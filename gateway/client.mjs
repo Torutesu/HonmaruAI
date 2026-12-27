@@ -116,6 +116,8 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
   let checking = false, leaseLost = false, refused = false, browserAuthorizationLost = false, lastHeartbeatAt = Date.now();
   let controlAuthorizationLost = false;
   let runtimeLogSequence = 0, runtimeLogText = '', runtimeLogPending = '', runtimeLogAvailable = job.payload?.appAction === true;
+  const runtimeLogStop = runtimeLogAvailable && job.runtimeLogOnFinish === true ? new AbortController() : null;
+  const runtimeLogSignal = runtimeLogStop ? AbortSignal.any([cancel.signal, runtimeLogStop.signal]) : cancel.signal;
   const runtimeLogSecrets = [...new Set(Object.values(job.environment || {}).filter(value => typeof value === 'string' && value.length > 0))];
   const runtimeLogLookbehind = Math.max(0, ...runtimeLogSecrets.map(secret => secret.length - 1));
   let runtimeLogTail = Promise.resolve(), runtimeLogTimer = null, runtimeLogDirty = false, runtimeLogLastSentAt = 0;
@@ -125,22 +127,29 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
     const sequence = ++runtimeLogSequence;
     const text = runtimeLogText;
     runtimeLogLastSentAt = Date.now();
-    runtimeLogTail = runtimeLogTail.then(() => call(`jobs/${job.id}/log`,{lease:job.lease,sequence,text},{signal:cancel.signal}))
+    runtimeLogTail = runtimeLogTail.then(() => {
+      if (!runtimeLogStop?.signal.aborted) return call(`jobs/${job.id}/log`, { lease: job.lease, sequence, text }, { signal: runtimeLogSignal });
+    })
       .catch(() => { runtimeLogAvailable = false; });
     return runtimeLogTail;
   };
   const reportAppOutput = runtimeLogAvailable ? event => {
-    if (!runtimeLogAvailable) return runtimeLogTail;
+    if (!runtimeLogAvailable && !runtimeLogStop) return runtimeLogTail;
     if (event?.flush === true) {
       clearTimeout(runtimeLogTimer); runtimeLogTimer = null;
       appendSafeRuntimeLog('', true);
+      if (runtimeLogStop) {
+        // The finish request carries the terminal snapshot even if live uploads stalled.
+        runtimeLogStop.abort();
+        return;
+      }
       return sendRuntimeLog();
     }
     const {stream,text}=event||{};
     if (!['stdout','stderr'].includes(stream) || typeof text !== 'string' || !text) return runtimeLogTail;
     appendSafeRuntimeLog((stream === 'stderr' ? '[stderr] ' : '') + text);
     runtimeLogDirty = true;
-    if (!runtimeLogTimer) {
+    if (runtimeLogAvailable && !runtimeLogTimer) {
       const delay = Math.max(0, 250 - (Date.now() - runtimeLogLastSentAt));
       runtimeLogTimer = setTimeout(() => { runtimeLogTimer = null; void sendRuntimeLog(); }, delay);
     }
@@ -304,14 +313,18 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
     catch { result = { status: 'failed', stdout: '', stderr: 'The local runtime could not start this execution.', exitCode: null }; }
     controlStop.abort();
     if(controlPump)await controlPump.catch(()=>{});
+    // The runner can throw before calling its output flush.
+    if (runtimeLogStop && !runtimeLogStop.signal.aborted) reportAppOutput({ flush: true });
     if (leaseLost || browserAuthorizationLost) return true;
+    const finish = { lease: job.lease, ...result };
+    if (runtimeLogStop && runtimeLogText) finish.runtimeLog = { sequence: ++runtimeLogSequence, text: runtimeLogText };
     // The result is kept until the server has it. A failed upload is tried
     // again, the heartbeat holding the lease meanwhile, rather than the job
     // left to expire as a failure; the code is never run again for it. A
     // refusal (cancelled, revoked, the lease gone) ends it at once, and a
     // reply saying the result is already in counts as delivered.
     for (let attempt = 0; ; attempt += 1) {
-      try { await call(`jobs/${job.id}/finish`, { lease: job.lease, ...result }); return true; }
+      try { await call(`jobs/${job.id}/finish`, finish); return true; }
       catch (error) {
         if (error.code === 'already_finished') return true;
         if (!transient(error) || refused || attempt >= retryMs.length || signal?.aborted) throw error;
