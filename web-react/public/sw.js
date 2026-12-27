@@ -252,8 +252,10 @@ function serveNavigation(event, url) {
   event.waitUntil(network.then(async document => {
     const cacheable = publicRequest && canSaveDocument(document)
     if (app && version >= latestOriginResponse && !signal.aborted) {
-      latestOriginResponse = version
-      if (document.type === 'opaqueredirect' || document.redirected || [301, 302, 303, 307, 308].includes(document.status)) {
+      const redirected = document.type === 'opaqueredirect' || document.redirected || [301, 302, 303, 307, 308].includes(document.status)
+      // A server error cannot supersede a usable release another tab is staging.
+      if (document.status < 500 || redirected) latestOriginResponse = version
+      if (redirected) {
         redirectRecheckUntil.set(url.pathname, Date.now() + REDIRECT_MEMORY_MS)
       } else if (cacheable) {
         redirectRecheckUntil.delete(url.pathname)

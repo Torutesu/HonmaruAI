@@ -566,6 +566,34 @@ describe('the offline shell', () => {
     expect(await (await w.startNavigation('/').response).text()).toBe(fresh)
   })
 
+  it('publishes a complete rollback when a concurrent tab gets a server error', async () => {
+    const rollback = built.replace(entry, '/assets/index-rollback.js')
+    const asset = deferred()
+    let markRequested!: () => void
+    const requested = new Promise<void>(resolve => { markRequested = resolve })
+    let documents = 0
+    const w = worker({
+      cached: { 'honmaru-shell-v3': { ...assets, '/__honmaru_cached_document__': page(built) } },
+      fetch: async req => {
+        if (new URL(req.url).pathname === '/') {
+          if (documents++ === 0) return page(rollback)
+          return new Response(null, { status: 503 })
+        }
+        markRequested()
+        return asset.response
+      },
+    })
+
+    const first = w.startNavigation('/', { cache: 'reload' })
+    await requested
+    const unavailable = w.startNavigation('/', { cache: 'reload' })
+    expect((await unavailable.response).status).toBe(503)
+    await unavailable.work
+    asset.deliver(assets[entry].clone())
+    await first.work
+    expect(await (await w.cachedResponse('/__honmaru_cached_document__'))?.clone().text()).toBe(rollback)
+  })
+
   it('uses the shell published while a warm launch was checking the previous files', async () => {
     vi.useFakeTimers()
     let markReading!: () => void
