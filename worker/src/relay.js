@@ -1533,6 +1533,8 @@ export class OrgRelay {
     const now = Date.now();
     let next = null;
     const soonest = (at) => { if (!next || at < next) next = at; };
+    const due = [];
+    // Finish deadlines known locally before a session lookup can stall.
     for (const ws of this.state.getWebSockets()) {
       const att = ws.deserializeAttachment() || {};
       if (!att.authed && att.openedAt) {
@@ -1550,31 +1552,46 @@ export class OrgRelay {
       }
       if (att.deadline) soonest(att.deadline);
       if (!att.authed || !att.session) continue;
-      if ((att.checkedAt || 0) + RECHECK_EVERY_MS <= now) {
-        const still = await this.stillSignedIn(att.orgId, att);
-        // Another event may evict this socket's Jam or reauthenticate it
-        // while the session lookup is pending. Preserve its latest state and
-        // do not apply the old session's result to a new identity.
-        const current = ws.deserializeAttachment() || {};
-        if ((typeof ws.readyState === 'number' && ws.readyState !== 1) || !current.authed) continue;
-        if (current.orgId !== att.orgId || current.session !== att.session ||
-            current.userId !== att.userId || current.githubId !== att.githubId) {
-          if (current.deadline) soonest(current.deadline);
-          if (current.session) soonest(Math.max(Date.now() + 1, (current.checkedAt || 0) + RECHECK_EVERY_MS));
-          continue;
-        }
-        if (!still.ok) { this.refuse(ws, current.agui, ...OrgRelay.signedOut(still.here)); continue; }
-        const checkedAt = Date.now();
-        if (current.deadline && current.deadline <= checkedAt) {
-          this.refuse(ws, current.agui, "This workspace asks you to sign in again.", "session-policy");
-          continue;
-        }
-        ws.serializeAttachment({ ...current, checkedAt: Math.max(current.checkedAt || 0, checkedAt) });
-        if (current.deadline) soonest(current.deadline);
-        soonest(checkedAt + RECHECK_EVERY_MS);
-      } else soonest(att.checkedAt + RECHECK_EVERY_MS);
+      const recheckAt = (att.checkedAt || 0) + RECHECK_EVERY_MS;
+      if (recheckAt <= now) due.push(ws);
+      else soonest(recheckAt);
     }
-    if (next) await this.state.storage.setAlarm(next).catch(() => {});
+    for (const ws of due) {
+      // Earlier reads may have given this socket time to reauthenticate.
+      if (typeof ws.readyState === 'number' && ws.readyState !== 1) continue;
+      const att = ws.deserializeAttachment() || {};
+      if (!att.authed || !att.session) continue;
+      if (att.deadline) soonest(att.deadline);
+      const recheckAt = (att.checkedAt || 0) + RECHECK_EVERY_MS;
+      if (recheckAt > now) {
+        soonest(recheckAt);
+        continue;
+      }
+      const still = await this.stillSignedIn(att.orgId, att);
+      // A Jam or identity may change while this read is pending.
+      const current = ws.deserializeAttachment() || {};
+      if ((typeof ws.readyState === 'number' && ws.readyState !== 1) || !current.authed) continue;
+      if (current.orgId !== att.orgId || current.session !== att.session ||
+          current.userId !== att.userId || current.githubId !== att.githubId) {
+        if (current.deadline) soonest(current.deadline);
+        if (current.session) soonest(Math.max(Date.now() + 1, (current.checkedAt || 0) + RECHECK_EVERY_MS));
+        continue;
+      }
+      if (!still.ok) { this.refuse(ws, current.agui, ...OrgRelay.signedOut(still.here)); continue; }
+      const checkedAt = Date.now();
+      if (current.deadline && current.deadline <= checkedAt) {
+        this.refuse(ws, current.agui, "This workspace asks you to sign in again.", "session-policy");
+        continue;
+      }
+      ws.serializeAttachment({ ...current, checkedAt: Math.max(current.checkedAt || 0, checkedAt) });
+      if (current.deadline) soonest(current.deadline);
+      soonest(checkedAt + RECHECK_EVERY_MS);
+    }
+    if (next) {
+      // A socket may have scheduled an earlier wake while a read was pending.
+      if (due.length) await this.wakeBy(next);
+      else await this.state.storage.setAlarm(next).catch(() => {});
+    }
   }
 
   /// A connection has gone: closed, refused, or broken. Its person is
