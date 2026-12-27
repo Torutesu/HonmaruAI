@@ -43,8 +43,15 @@ export async function loadDraft(orgId: string, channel: string, store: Store = '
     index().catch(() => null),
     SecureStore.getItemAsync(key).catch(() => null),
   ])
+  const verifiedKeys = keys === null && saved && signOut === cleanup && !current.has(key)
+    ? await index().catch(() => null)
+    : keys
   if (signOut !== cleanup) return ''
-  return current.get(key) ?? (keys?.includes(key) ? saved ?? '' : '')
+  const latest = current.get(key)
+  if (latest !== undefined || !saved) return latest ?? ''
+  // An empty result can be saved back by the composer when it restores a draft.
+  if (verifiedKeys === null) throw new Error('Cannot read draft index')
+  return verifiedKeys.includes(key) ? saved : ''
 }
 
 let line: Promise<void> = Promise.resolve()

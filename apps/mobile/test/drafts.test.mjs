@@ -208,6 +208,23 @@ test('a mixed index preserves its valid draft keys and sign-out touches only dra
   assert.deepEqual([...disk], [['unrelated.storage', 'keep']])
 })
 
+test('a cold read distinguishes a temporarily unavailable index from an empty draft', async () => {
+  const { draft, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'kept draft', 'v2')
+  let failures = 1
+  intercept((operation, key) => {
+    if (operation === 'get' && key === indexKey && failures > 0) {
+      failures--
+      throw new Error('index unavailable')
+    }
+  })
+
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'kept draft')
+  failures = 2
+  await assert.rejects(fresh().loadDraft('org', 'room', 'v2'), /draft index/)
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'kept draft')
+})
+
 test('sign-out hides the previous draft on restart while its deletion is still pending', async () => {
   const { draft, disk, fresh, intercept } = setup()
   await draft.saveDraft('org', 'room', 'previous account')
