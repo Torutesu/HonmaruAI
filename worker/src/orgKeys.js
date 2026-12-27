@@ -108,9 +108,24 @@ export async function listOrgKeys(db, orgId) {
     `SELECT id, prefix, name, scopes, allowed_ips, expires_at, created_by, created_at, last_used_at, last_used_ip, revoked_at
        FROM org_keys WHERE org_id = ?1 ORDER BY created_at DESC`
   ).bind(orgId).all();
+  if (!results?.length) return [];
+
+  let creatorNames;
+  try {
+    const creatorIds = [...new Set(results.map((row) => String(row.created_by)))];
+    const { results: creators } = await db.prepare(
+      "SELECT github_id, name FROM users WHERE github_id IN (SELECT value FROM json_each(?1))"
+    ).bind(JSON.stringify(creatorIds)).all();
+    creatorNames = new Map(creators.map(({ github_id, name }) => [github_id, name]));
+  } catch {
+    // Retry individually so a failed profile read only hides that creator's name.
+  }
+
   const out = [];
-  for (const r of results || []) {
-    const maker = await getUserByGithubId(db, r.created_by).catch(() => null);
+  for (const r of results) {
+    const creatorName = creatorNames
+      ? creatorNames.get(String(r.created_by))
+      : (await getUserByGithubId(db, r.created_by).catch(() => null))?.name;
     out.push({
       id: r.id,
       prefix: r.prefix,
@@ -118,7 +133,7 @@ export async function listOrgKeys(db, orgId) {
       scopes: JSON.parse(r.scopes || "[]"),
       allowedIps: r.allowed_ips ? JSON.parse(r.allowed_ips) : null,
       expiresAt: r.expires_at,
-      createdBy: maker?.name || null,
+      createdBy: creatorName || null,
       createdAt: r.created_at,
       lastUsedAt: r.last_used_at,
       lastUsedIp: r.last_used_ip,

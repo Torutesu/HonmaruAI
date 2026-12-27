@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { beforeEach, expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
-import { ipAllowed, parseCidr } from "../src/orgKeys.js";
+import { ipAllowed, listOrgKeys, parseCidr } from "../src/orgKeys.js";
 import { memberRef } from "../src/team.js";
 
 // A workspace's own keys and the admin API they open
@@ -64,11 +64,55 @@ test("only an owner makes a key; its value is shown once and never again", async
   const listed = await (await call(`/orgs/keys?orgId=${ORG}`, { token: admin })).json();
   expect(listed.canEdit).toBe(false);
   expect(JSON.stringify(listed)).not.toContain(made.key);
-  expect(listed.keys[0]).toMatchObject({ prefix: made.key.slice(0, 12), name: "Workday", revoked: false });
+  expect(listed.keys[0]).toMatchObject({ prefix: made.key.slice(0, 12), name: "Workday", createdBy: "Toru", revoked: false });
+  const { createSession } = await import("../src/db.js");
+  const member = await createSession(env.DB, "7603", "x");
+  expect((await call(`/orgs/keys?orgId=${ORG}`, { token: member })).status).toBe(403);
   // Never expiring needs a reason.
   expect((await call("/orgs/keys", { token: owner, method: "POST", body: { orgId: ORG, name: "Forever", scopes: ["members:read"], neverExpires: true } })).status).toBe(400);
   const row = await env.DB.prepare("SELECT severity FROM audit_events WHERE org_id = ?1 AND action = 'org_key.created'").bind(ORG).first();
   expect(row.severity).toBe("critical");
+});
+
+test("workspace key creator names use one read and remain optional when reads fail", async () => {
+  await env.DB.prepare(
+    `INSERT INTO org_keys (id, org_id, token_hash, prefix, name, scopes, created_by, created_at, revoked_at) VALUES
+       ('other', 'team:other', 'other', 'hmo_test', 'Other', '[]', '7602', '2026-01-05', NULL),
+       ('active', ?1, 'active', 'hmo_test', 'Active', '[]', '7601', '2026-01-04', NULL),
+       ('missing', ?1, 'missing', 'hmo_test', 'Missing creator', '[]', 'deleted', '2026-01-03', '2026-01-04'),
+       ('revoked', ?1, 'revoked', 'hmo_test', 'Revoked', '[]', '7602', '2026-01-02', '2026-01-03'),
+       ('older', ?1, 'older', 'hmo_test', 'Older', '[]', '7601', '2026-01-01', '2026-01-02')`
+  ).bind(ORG).run();
+  const reads = [];
+  let dropCreatorReads = false;
+  let dropListRead = false;
+  const db = {
+    prepare(sql) {
+      reads.push(sql);
+      if (dropListRead && sql.includes("FROM org_keys")) throw new Error("key read dropped");
+      if (dropCreatorReads && sql.includes("json_each")) throw new Error("creator read dropped");
+      if (dropCreatorReads && sql.includes("FROM users")) {
+        return {
+          bind(id) {
+            if (id === "7602") throw new Error("creator read dropped");
+            return env.DB.prepare(sql).bind(id);
+          },
+        };
+      }
+      return env.DB.prepare(sql);
+    },
+  };
+  const keys = await listOrgKeys(db, ORG);
+  expect(keys.map(({ id, createdBy, revoked }) => [id, createdBy, revoked])).toEqual([
+    ["active", "Toru", false], ["missing", null, true], ["revoked", "Mika", true], ["older", "Toru", true],
+  ]);
+  expect(reads).toHaveLength(2);
+
+  dropCreatorReads = true;
+  expect(await listOrgKeys(db, ORG)).toEqual(keys.map((key) => key.id === "revoked" ? { ...key, createdBy: null } : key));
+
+  dropListRead = true;
+  await expect(listOrgKeys(db, ORG)).rejects.toThrow("key read dropped");
 });
 
 test("the admin API: members with their email, a role changed, an owner out of reach, sessions ended", async () => {
