@@ -365,7 +365,7 @@ test('App action runtime logs stream to their creator and stop when App access i
  const revoked=await worker.fetch(new Request(`https://example.com/apps/${app.id}/access`,{method:'PUT',headers:{'content-type':'application/json','x-session-token':owner},body:JSON.stringify({orgId,version:0,visibility:'private'})}),{...env});
  expect(revoked.status).toBe(200);
  expect((await nodeCall(`/jobs/${id}/log`,{lease:claimed.job.lease,sequence:3,text:'must not be stored'})).status).toBe(409);
- expect((await nodeCall(`/jobs/${id}/finish`,{lease:claimed.job.lease,status:'succeeded',stdout:'done',
+ expect((await nodeCall(`/jobs/${id}/finish`,{lease:claimed.job.lease,appActionStatus:'succeeded',stdout:'done',
    runtimeLog:{sequence:3,text:'must not be stored'}})).status).toBe(409);
  expect(await env.DB.prepare('SELECT status,runtime_log_seq FROM hx_gateway_jobs WHERE org_id=?1 AND id=?2').bind(orgId,id).first())
    .toEqual({ status: 'running', runtime_log_seq: 2 });
@@ -374,7 +374,7 @@ test('App action runtime logs stream to their creator and stop when App access i
 test('App action finish saves the sanitized terminal log and rejects late live logs and replay edits', async () => {
  const { id, nodeCall } = await queueAppRuntimeLogJob();
  const { job } = await (await nodeCall('/claim', {})).json();
- const finish = { lease: job.lease, status: 'succeeded', stdout: 'done', exitCode: 0 };
+ const finish = { lease: job.lease, appActionStatus: 'succeeded', stdout: 'done', exitCode: 0 };
  const runtimeLog = { sequence: 2, text: '\x1b[31m' + 'あ'.repeat(3993) + '\0!' };
  expect(job.runtimeLogOnFinish).toBe(true);
  expect((await nodeCall(`/jobs/${id}/finish`, { ...finish, lease: 'wrong-lease', runtimeLog })).status).toBe(409);
@@ -413,7 +413,7 @@ test.each(['stale', 'invalid', 'oversized', 'write failure', 'App permission den
      .bind(orgId, app.id).run();
    expect((await nodeCall(`/jobs/${id}/log`, { lease: job.lease, ...runtimeLog })).status).toBe(409);
  }
- expect((await nodeCall(`/jobs/${id}/finish`, { lease: job.lease, status: 'succeeded', stdout: 'done', exitCode: 0, runtimeLog })).status).toBe(200);
+ expect((await nodeCall(`/jobs/${id}/finish`, { lease: job.lease, appActionStatus: 'succeeded', stdout: 'done', exitCode: 0, runtimeLog })).status).toBe(200);
  expect(await env.DB.prepare('SELECT status,runtime_log,runtime_log_seq FROM hx_gateway_jobs WHERE org_id=?1 AND id=?2').bind(orgId,id).first())
    .toEqual({ status: 'succeeded', runtime_log: 'last live log', runtime_log_seq: 2 });
 });

@@ -93,10 +93,55 @@ for (const liveOutcome of ['stalled', 'failed']) {
     assert.equal(finishes.length, 2);
     assert.deepEqual(finishes[0], finishes[1]);
     const { runtimeLog, ...result } = finishes[0];
-    assert.deepEqual(result, { lease: 'lease', status: 'failed', stdout: '', stderr: 'fixture failure', exitCode: 1 });
+    assert.deepEqual(result, { lease: 'lease', appActionStatus: 'failed', stdout: '', stderr: 'fixture failure', exitCode: 1 });
     assert.equal(runtimeLog.sequence, 2);
     assert.equal(runtimeLog.text.length, 3000);
     assert.ok(runtimeLog.text.endsWith(' [REDACTED] ended'));
+  });
+}
+for (const logOutcome of ['accepted', 'failed', 'timed out']) {
+  test(`App action result survives older Worker fallback when log is ${logOutcome}`, { timeout: 4000 }, async () => {
+    const finishes = [];
+    const logs = [];
+    let executions = 0, logSignal;
+    const call = async (path, body, options) => {
+      if (path === 'claim') return { job: { id: 'job', lease: 'lease', payload: { appAction: true },
+        environment: { API_TOKEN: 'synthetic-secret' }, runtimeLogOnFinish: true } };
+      if (path === 'jobs/job/log') {
+        logs.push(body);
+        if (logOutcome === 'failed') throw Object.assign(new Error('Unavailable'), { status: 503 });
+        if (logOutcome === 'timed out') {
+          logSignal = options.signal;
+          await new Promise((_, reject) => {
+            const watchdog = setTimeout(() => reject(new Error('Fallback waited too long')), 3000);
+            options.signal.addEventListener('abort', () => {
+              clearTimeout(watchdog);
+              reject(options.signal.reason);
+            }, { once: true });
+          });
+        }
+        return { ok: true };
+      }
+      finishes.push(body);
+      if (body.status === undefined) throw Object.assign(new Error('Invalid execution status.'), { status: 400 });
+      if (finishes.length === 2) throw new TypeError('Finish response dropped');
+      throw Object.assign(new Error('Already stored'), { status: 409, code: 'already_finished' });
+    };
+    await processOne(call, { retryMs: [0], run: async (_payload, { onOutput }) => {
+      executions++;
+      await onOutput({ stream: 'stdout', text: 'synthetic-' });
+      await onOutput({ stream: 'stdout', text: 'secret done' });
+      await onOutput({ flush: true });
+      return { status: 'succeeded', stdout: '42', stderr: '', exitCode: 0 };
+    } });
+    assert.equal(executions, 1);
+    assert.equal(finishes.length, 3);
+    if (logOutcome === 'timed out') assert.equal(logSignal.reason?.name, 'TimeoutError');
+    const runtimeLog = { sequence: 1, text: '[REDACTED] done' };
+    assert.deepEqual(logs, [{ lease: 'lease', ...runtimeLog }]);
+    assert.deepEqual(finishes[0], { lease: 'lease', appActionStatus: 'succeeded', stdout: '42', stderr: '', exitCode: 0, runtimeLog });
+    assert.deepEqual(finishes[1], { lease: 'lease', status: 'succeeded', stdout: '42', stderr: '', exitCode: 0 });
+    assert.deepEqual(finishes[2], finishes[1]);
   });
 }
 test('workflow programs receive the Kylon-aligned fifteen-minute hard cap while generic jobs stay short',async()=>{

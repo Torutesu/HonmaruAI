@@ -398,7 +398,9 @@ export async function handleGateways(request, env, url, input) {
       const r = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs SET lease_until = MIN(?4 + 90000, deadline) WHERE ${guard}`).bind(parts[2], g.id, leaseHash, at).run();
       return r.meta?.changes ? json({ ok: true }) : failure('Execution is no longer authorized.', 409);
     }
-    if (!['succeeded', 'failed', 'timed_out'].includes(input.status)) return failure('Invalid execution status.');
+    const appActionStatus = parts[3] === 'finish' && input.status === undefined ? input.appActionStatus : undefined;
+    const status = appActionStatus ?? input.status;
+    if (!['succeeded', 'failed', 'timed_out'].includes(status)) return failure('Invalid execution status.');
     let messages;
     if(input.messages!==undefined){
       try { messages=cleanWorkflowMessageDrafts(input.messages); }
@@ -455,6 +457,7 @@ export async function handleGateways(request, env, url, input) {
         .bind(parts[2],g.id,leaseHash).first();
       let payload; try{payload=JSON.parse(candidate?.payload||'{}');}catch{return failure('Execution payload is invalid.',400);}
       finishedPayload = payload;
+      if (appActionStatus && candidate && payload.appAction !== true) return failure('Only App actions can use App action finish status.',400);
       if(payload.nativeBrowserAction===true){
         const active=await db.prepare(`${workflowProgramAccessCTE('?4')} SELECT payload,org_id,created_by,gateway_id FROM hx_gateway_jobs WHERE ${guard}`)
           .bind(parts[2],g.id,leaseHash,now()).first();
@@ -464,7 +467,7 @@ export async function handleGateways(request, env, url, input) {
     }
     let fallbackReason;
     if (input.fallbackReason !== undefined) {
-      if (finishedPayload?.acp !== true || input.status !== 'failed' || !Number.isInteger(input.exitCode) || input.exitCode === 0 || !['signed_out', 'runtime_unavailable', 'provider_limited'].includes(input.fallbackReason)) return failure('Invalid local ACP fallback signal.', 400);
+      if (finishedPayload?.acp !== true || status !== 'failed' || !Number.isInteger(input.exitCode) || input.exitCode === 0 || !['signed_out', 'runtime_unavailable', 'provider_limited'].includes(input.fallbackReason)) return failure('Invalid local ACP fallback signal.', 400);
       fallbackReason = input.fallbackReason;
     }
     const result = { stdout: String(input.stdout || ''), stderr: String(input.stderr || ''), exitCode: Number.isInteger(input.exitCode) ? input.exitCode : null, ...(fallbackReason ? { fallbackReason } : {}), ...(messages!==undefined?{messages}:{}),...(tableWrites!==undefined?{tableWrites}:{}),...(tableMutations!==undefined?{tableMutations}:{}),...(connectionWrites!==undefined?{connectionWrites}:{}) };
@@ -479,7 +482,7 @@ export async function handleGateways(request, env, url, input) {
       catch { return failure('Workflow program is invalid.',400); }
     }
     const jobKey = [parts[2], g.id, leaseHash, at];
-    const log = finishedPayload?.appAction === true && typeof input.runtimeLog?.text === 'string' &&
+    const log = appActionStatus && finishedPayload?.appAction === true && typeof input.runtimeLog?.text === 'string' &&
       input.runtimeLog.text.length <= MAX_RUNTIME_LOG_CHARS ? cleanRuntimeLog(input.runtimeLog) : null;
     let changed;
     if (log) {
@@ -491,7 +494,7 @@ export async function handleGateways(request, env, url, input) {
           changed = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs
             SET status=?8, result=?9, finished_at=?4, ${runtimeLogColumns}
             WHERE ${guard} AND ${runtimeLogGuard}`)
-            .bind(...jobKey, log.text, log.sequence, appId, input.status, encodedResult).run();
+            .bind(...jobKey, log.text, log.sequence, appId, status, encodedResult).run();
         }
       } catch {
         // A failure reading permissions or writing the log must preserve result delivery.
@@ -499,14 +502,14 @@ export async function handleGateways(request, env, url, input) {
     }
     if (!changed?.meta?.changes) {
       changed = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs SET status = ?5, result = ?6, finished_at = ?4 WHERE ${guard}`)
-        .bind(...jobKey, input.status, encodedResult).run();
+        .bind(...jobKey, status, encodedResult).run();
     }
     if (changed.meta?.changes) { await settleWorkflowProgram(db,parts[2],env); return json({ ok: true }); }
     // The lease's hash stays on a finished job, so the same node sending the
     // same result again (its first reply was lost) is told it is already
     // in rather than that it was refused. Nothing about the job changes.
     const done = await db.prepare('SELECT 1 FROM hx_gateway_jobs WHERE id = ?1 AND gateway_id = ?2 AND lease_hash = ?3 AND status = ?4 AND result = ?5')
-      .bind(parts[2], g.id, leaseHash, input.status, encodedResult).first();
+      .bind(parts[2], g.id, leaseHash, status, encodedResult).first();
     if(done)await settleWorkflowProgram(db,parts[2],env);
     return done ? json({ message: 'This execution already has this result.', code: 'already_finished' }, 409) : failure('Execution is no longer authorized.', 409);
   }

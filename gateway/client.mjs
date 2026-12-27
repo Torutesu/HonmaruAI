@@ -25,6 +25,7 @@ export const FINISH_RETRY_MS = [1000, 2000, 4000, 8000, 15000, 15000, 15000];
 // Worth trying again: no answer at all (the network, a timeout), or the
 // server saying it could not take it just now.
 const transient = (error) => !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
+const APP_RUNTIME_LOG_FALLBACK_MS = 1000;
 
 // Remote MCP requests are deliberately handled by this host-side HTTPS client;
 // code running in runner.mjs remains isolated with networking disabled.
@@ -317,19 +318,31 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
     if (runtimeLogStop && !runtimeLogStop.signal.aborted) reportAppOutput({ flush: true });
     if (leaseLost || browserAuthorizationLost) return true;
     const finish = { lease: job.lease, ...result };
-    if (runtimeLogStop && runtimeLogText) finish.runtimeLog = { sequence: ++runtimeLogSequence, text: runtimeLogText };
+    const { status, ...finishFields } = finish;
+    const runtimeLog = runtimeLogStop && runtimeLogText ? { sequence: ++runtimeLogSequence, text: runtimeLogText } : null;
+    // An old Worker rejects a missing status before committing the result.
+    // This lets a job claimed on a newer Worker recover after a rollout switches versions.
+    let finishRequest = runtimeLog ? { ...finishFields, appActionStatus: status, runtimeLog } : finish;
     // The result is kept until the server has it. A failed upload is tried
     // again, the heartbeat holding the lease meanwhile, rather than the job
     // left to expire as a failure; the code is never run again for it. A
     // refusal (cancelled, revoked, the lease gone) ends it at once, and a
     // reply saying the result is already in counts as delivered.
-    for (let attempt = 0; ; attempt += 1) {
-      try { await call(`jobs/${job.id}/finish`, finish); return true; }
+    let attempt = 0;
+    for (;;) {
+      try { await call(`jobs/${job.id}/finish`, finishRequest); return true; }
       catch (error) {
         if (error.code === 'already_finished') return true;
+        if (finishRequest !== finish && error.status === 400 && error.message === 'Invalid execution status.') {
+          finishRequest = finish;
+          const logSignal = AbortSignal.any([cancel.signal, AbortSignal.timeout(APP_RUNTIME_LOG_FALLBACK_MS)]);
+          try { await call(`jobs/${job.id}/log`, { lease: job.lease, ...runtimeLog }, { signal: logSignal }); }
+          catch { /* A failed log upload must let the plain finish proceed. */ }
+          continue;
+        }
         if (!transient(error) || refused || attempt >= retryMs.length || signal?.aborted) throw error;
       }
-      try { await sleep(retryMs[attempt], undefined, { signal }); } catch { return true; }
+      try { await sleep(retryMs[attempt++], undefined, { signal }); } catch { return true; }
     }
   } finally { clearInterval(heartbeat); signal?.removeEventListener('abort', abort); }
 }
