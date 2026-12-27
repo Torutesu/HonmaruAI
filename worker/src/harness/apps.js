@@ -162,13 +162,25 @@ export function computeView(view, table, rows, today = new Date().toISOString().
   if (view.type === "board" || view.type === "table" && view.groupBy) {
     const column = table.columns.find((c) => c.id === view.groupBy);
     const lanes = (column?.options || []).map((option) => ({ key: option, rows: [] }));
+    const lanesByKey = new Map();
+    // Keep duplicate configured lanes visible and send rows to the first one.
+    for (const lane of lanes) {
+      if (!lanesByKey.has(lane.key)) lanesByKey.set(lane.key, lane);
+    }
     const none = { key: null, rows: [] };
     for (const row of shown) {
       const value = row.values[view.groupBy];
-      if(value == null || value === '') { none.rows.push(row); continue; }
-      const key=String(value);
-      let lane=lanes.find(l=>l.key===key);
-      if(!lane) { lane={key,rows:[]}; lanes.push(lane); }
+      if (value == null || value === "") {
+        none.rows.push(row);
+        continue;
+      }
+      const key = String(value);
+      let lane = lanesByKey.get(key);
+      if (!lane) {
+        lane = { key, rows: [] };
+        lanes.push(lane);
+        lanesByKey.set(key, lane);
+      }
       lane.rows.push(row);
     }
     if (none.rows.length) lanes.push(none);
