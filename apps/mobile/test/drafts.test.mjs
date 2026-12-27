@@ -225,6 +225,42 @@ test('a cold read distinguishes a temporarily unavailable index from an empty dr
   assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'kept draft')
 })
 
+test('a cold read retries an item error and accepts a missing item immediately', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'kept draft')
+  const [key] = JSON.parse(disk.get(indexKey))
+  let reads = 0
+  intercept((operation, id) => {
+    if (operation === 'get' && id === key && ++reads === 1) throw new Error('item unavailable')
+  })
+
+  assert.equal(await fresh().loadDraft('org', 'room'), 'kept draft')
+  assert.equal(reads, 2)
+  disk.delete(key)
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+  assert.equal(reads, 3)
+})
+
+test('an earlier draft stays on disk after failed restore and accepts the next edit', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'kept draft', 'v2')
+  const [key] = JSON.parse(disk.get(indexKey))
+  const reopened = fresh()
+  intercept((operation, id) => {
+    if (operation === 'get' && id === key) throw new Error('item unavailable')
+  })
+
+  assert.equal(await reopened.loadDraft('org', 'room', 'v2'), '')
+  intercept(undefined)
+  await reopened.saveDraft('org', 'room', '', 'v2')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'kept draft')
+
+  await reopened.saveDraft('org', 'room', 'new edit', 'v2')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'new edit')
+  await reopened.saveDraft('org', 'room', '', 'v2')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), '')
+})
+
 test('sign-out hides the previous draft on restart while its deletion is still pending', async () => {
   const { draft, disk, fresh, intercept } = setup()
   await draft.saveDraft('org', 'room', 'previous account')

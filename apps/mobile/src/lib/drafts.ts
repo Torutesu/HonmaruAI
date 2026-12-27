@@ -6,6 +6,7 @@ import * as SecureStore from 'expo-secure-store'
 // Some Keychain implementations reject larger drafts. Keep the latest
 // value in this session as well, including a clear following a send.
 const current = new Map<string, string>()
+const unreadableEarlierDrafts = new Set<string>()
 const INDEX_KEY = 'honmaru.drafts'
 // The keychain takes letters, digits and . - _ in a key.
 const previousKey = (orgId: string, channel: string) => `honmaru.draft.${`${orgId}|${channel}`.replace(/[^A-Za-z0-9._-]/g, (c) => `_${c.charCodeAt(0).toString(16)}`)}`
@@ -39,16 +40,22 @@ export async function loadDraft(orgId: string, channel: string, store: Store = '
     if (!cleared) return ''
   }
   // A damaged index can leave items from an earlier account behind.
-  const [keys, saved] = await Promise.all([
-    index().catch(() => null),
-    SecureStore.getItemAsync(key).catch(() => null),
-  ])
-  const verifiedKeys = keys === null && saved && signOut === cleanup && !current.has(key)
+  const readItem = () => SecureStore.getItemAsync(key).catch(() => undefined)
+  const [keys, item] = await Promise.all([index().catch(() => null), readItem()])
+  const needsRestore = () => signOut === cleanup && !current.has(key)
+  const retryItem = item === undefined && (keys === null || keys.includes(key))
+  const saved = retryItem && needsRestore() ? await readItem() : item
+  const verifiedKeys = keys === null && saved && needsRestore()
     ? await index().catch(() => null)
     : keys
   if (signOut !== cleanup) return ''
   const latest = current.get(key)
-  if (latest !== undefined || !saved) return latest ?? ''
+  if (latest !== undefined) return latest
+  if (store === 'v2') {
+    if (saved === undefined && retryItem) unreadableEarlierDrafts.add(key)
+    else unreadableEarlierDrafts.delete(key)
+  }
+  if (!saved) return ''
   // An empty result can be saved back by the composer when it restores a draft.
   if (verifiedKeys === null) throw new Error('Cannot read draft index')
   return verifiedKeys.includes(key) ? saved : ''
@@ -59,6 +66,9 @@ type Snapshot = { text: string, done: Promise<void> }
 const pending = new Map<string, Snapshot>()
 export function saveDraft(orgId: string, channel: string, text: string, store: Store = 'chat'): Promise<void> {
   const key = keyOf(orgId, channel, store)
+  // The earlier composer can autosave its empty box after a failed restore.
+  if (!text && unreadableEarlierDrafts.has(key)) return Promise.resolve()
+  unreadableEarlierDrafts.delete(key)
   current.set(key, text)
   const waiting = pending.get(key)
   if (waiting) {
@@ -108,6 +118,7 @@ async function write(key: string, text: string): Promise<void> {
 export function clearDrafts(): Promise<void> {
   const knownKeys = [...current.keys()]
   current.clear()
+  unreadableEarlierDrafts.clear()
   pending.clear()
   cleanup = line.then(async () => {
     const keys = await index().catch(() => knownKeys)
