@@ -3222,6 +3222,79 @@ test('safety notices are creator-scoped, require current workflow access, and re
  expect((await send('POST','/workflows/notices',mika,body)).status).toBe(404);
 });
 
+test('safety notice acknowledgement checks only its target within the latest 100 recipient rows', async () => {
+ const makeWorkflow = async (name, type) => {
+  const result = await send('POST', '/workflows', mika, {
+   orgId: ORG, name, trigger: { type }, steps: [{ type: 'post', channel: 'b:ops', text: 'Hello' }],
+  });
+  expect(result.status).toBe(201);
+  return (await result.json()).workflow.id;
+ };
+ const target = await makeWorkflow('Target', 'manual');
+ const other = await makeWorkflow('Other', 'webhook');
+ await env.DB.prepare("UPDATE hx_workflows SET hook_secret='fixture-legacy-secret' WHERE org_id=?1 AND id=?2").bind(ORG, other).run();
+ await env.DB.prepare(`WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n<101)
+  INSERT INTO hx_workflow_safety_notices(org_id,workflow_id,generation,run_id,recipient_id,created_at)
+  SELECT ?1,CASE WHEN n<=2 THEN ?2 WHEN n IN (99,100) THEN ?3 ELSE 'missing' END,
+   'g'||n,'run'||n,'9302',strftime('%Y-%m-%dT%H:%M:%fZ','2020-01-01','+'||n||' seconds') FROM seq`)
+  .bind(ORG, target, other).run();
+ const acknowledge = (generation) => send('POST', '/workflows/notices', mika, { orgId: ORG, workflowId: target, generation });
+ expect((await acknowledge('g1')).status).toBe(404);
+ expect((await acknowledge('g2')).status).toBe(200);
+ const { results: read } = await env.DB.prepare('SELECT generation FROM hx_workflow_safety_notices WHERE org_id=?1 AND read_at IS NOT NULL')
+  .bind(ORG).all();
+ expect(read).toEqual([{ generation: 'g2' }]);
+ const stored = () => env.DB.prepare('SELECT hook_secret FROM hx_workflows WHERE org_id=?1 AND id=?2').bind(ORG, other).first('hook_secret');
+ expect(await stored()).toBe('fixture-legacy-secret');
+ const listed = await get(`/workflows/notices?${q({ orgId: ORG })}`, mika);
+ expect(listed.status).toBe(200);
+ const { items } = await listed.json();
+ expect(items.map(n => n.generation)).toEqual(['g100', 'g99', 'g2']);
+ expect(items[0]).toEqual({
+  workflowId: other, generation: 'g100', runId: 'run100', createdAt: '2020-01-01T00:01:40.000Z',
+  readAt: null, name: 'Other', paused: false,
+ });
+ expect(await stored()).toMatch(/^sha256l:[0-9a-f]{64}$/);
+});
+
+test('safety notice listing keeps pause state without reading budget usage', async () => {
+ const made = await send('POST', '/workflows', mika, {
+  orgId: ORG, name: 'Budgeted notices', enabled: true, trigger: { type: 'manual' },
+  steps: [{ type: 'post', channel: 'b:ops', text: 'Hello' }],
+ });
+ expect(made.status).toBe(201);
+ const { workflow } = await made.json();
+ const budget = await send('PUT', `/workflows/${workflow.id}/budget`, mika, {
+  orgId: ORG, revision: 0, dailyLimit: 1, weeklyLimit: 0, monthlyLimit: 0,
+ });
+ expect(budget.status).toBe(200);
+ const started = await send('POST', `/workflows/${workflow.id}/run`, mika, { orgId: ORG });
+ expect(started.status).toBe(201);
+ const { run } = await started.json();
+ expect(run.status).toBe('done');
+ await env.DB.prepare(`INSERT INTO hx_workflow_safety_notices(org_id,workflow_id,generation,run_id,recipient_id,created_at)
+  VALUES(?1,?2,'historical','old-run','9302','2000-01-01T00:00:00.000Z')`).bind(ORG, workflow.id).run();
+ const budgetReads = [];
+ const db = {
+  prepare(sql) {
+   if (/FROM hx_workflow_(usage|ai_budget_reservations)\b/i.test(sql)) budgetReads.push(sql);
+   return env.DB.prepare(sql);
+  },
+  batch: env.DB.batch.bind(env.DB),
+ };
+ const path = `/workflows/notices?${q({ orgId: ORG })}`;
+ const listed = await call(path, { headers: headers(mika) }, { DB: db });
+ expect(listed.status).toBe(200);
+ expect((await listed.json()).items).toEqual([
+  expect.objectContaining({ workflowId: workflow.id, runId: run.id, name: 'Budgeted notices', paused: true }),
+  expect.objectContaining({ workflowId: workflow.id, generation: 'historical', paused: false }),
+ ]);
+ expect(budgetReads).toEqual([]);
+ await env.DB.prepare("UPDATE memberships SET role='guest' WHERE org_id=?1 AND user_github_id='9302'").bind(ORG).run();
+ expect((await get(path, mika)).status).toBe(403);
+ expect((await send('POST', '/workflows/notices', mika, { orgId: ORG, workflowId: workflow.id, generation: 'historical' })).status).toBe(403);
+});
+
 test('workflow source is explicit, creator-bound, immutable and never exposes another workspace thread',async()=>{
  const {postMessage}=await import('../src/channels.js');
  const {workflow}=await(await send('POST','/workflows',mika,{orgId:ORG,name:'Threaded automation',trigger:{type:'manual'},steps:[{type:'post',channel:'b:ops',text:'Done'}]})).json();
