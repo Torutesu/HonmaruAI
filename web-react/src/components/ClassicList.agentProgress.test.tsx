@@ -71,9 +71,9 @@ test('Room and thread agent progress update without reformatting messages', asyn
     expect(labels()).toEqual([['Fixture agent is writing…'], ['Thinking…']])
     expect(renderRich).not.toHaveBeenCalled()
 
-    act(() => vi.advanceTimersByTime(90_000))
+    act(() => { vi.advanceTimersByTime(90_000) })
     progress('agent_progress', parent.id, 'thread-agent')
-    act(() => vi.advanceTimersByTime(30_000))
+    act(() => { vi.advanceTimersByTime(30_000) })
     expect(labels()).toEqual([['Thinking…']])
 
     progress('done', parent.id, 'thread-agent')
@@ -83,7 +83,7 @@ test('Room and thread agent progress update without reformatting messages', asyn
     expect(labels()).toEqual([])
     progress('agent')
     expect(labels()).toEqual([['Fixture agent is writing…']])
-    act(() => vi.advanceTimersByTime(120_000))
+    act(() => { vi.advanceTimersByTime(120_000) })
     expect(labels()).toEqual([])
   } finally {
     act(() => tree?.unmount())
