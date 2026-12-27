@@ -514,6 +514,47 @@ final class ChannelRecordTests: XCTestCase {
     }
 
     @MainActor
+    func testStoppedPreviewDiscardsLateFileWithoutReplacingNewPreview() async throws {
+        let oldFile = try await ChatPreviewFile.prepare(name: "photo.jpg", source: .original(Data([1])))
+        defer { ChatPreviewFile.remove(oldFile) }
+        let newFile = try await ChatPreviewFile.prepare(name: "photo.jpg", source: .original(Data([2])))
+        defer { ChatPreviewFile.remove(newFile) }
+
+        let load = ChatPreviewLoad()
+        let oldStarted = expectation(description: "old preview can finish late")
+        let oldFinished = expectation(description: "old preview returned its staged file")
+        var finishOld: CheckedContinuation<Void, Never>?
+        load.start {
+            await withCheckedContinuation { continuation in
+                finishOld = continuation
+                oldStarted.fulfill()
+            }
+            oldFinished.fulfill()
+            return oldFile
+        }
+        await fulfillment(of: [oldStarted], timeout: 3)
+        load.stop()
+
+        let newFinished = expectation(description: "new preview returned its staged file")
+        load.start {
+            newFinished.fulfill()
+            return newFile
+        }
+        await fulfillment(of: [newFinished], timeout: 3)
+        XCTAssertEqual(load.localURL, newFile)
+
+        finishOld?.resume()
+        await fulfillment(of: [oldFinished], timeout: 3)
+        XCTAssertEqual(load.localURL, newFile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newFile.path))
+
+        load.stop()
+        XCTAssertNil(load.localURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: newFile.path))
+    }
+
+    @MainActor
     func testPhotoPreviewRequiresAnUnexpiredAddressAndActiveSession() throws {
         let media = ChatMediaURLs()
         let base = try XCTUnwrap(URL(string: "https://api.example.com"))

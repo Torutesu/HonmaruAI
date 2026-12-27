@@ -131,14 +131,13 @@ private struct ChatDocumentPreview: View {
     let file: ChatFile
     let url: URL
     let preparePhoto: (@MainActor () async throws -> URL)?
-    @State private var localURL: URL?
-    @State private var directory: URL?
-    @State private var failed = false
-    @State private var attempt = 0
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isVisible = false
+    @StateObject private var load = ChatPreviewLoad()
 
     var body: some View {
-        Group {
-            if let localURL {
+        ZStack {
+            if let localURL = load.localURL {
                 if QLPreviewController.canPreview(localURL as NSURL) {
                     AttachmentQuickLook(url: localURL)
                 } else {
@@ -147,51 +146,80 @@ private struct ChatDocumentPreview: View {
                         ShareLink(item: localURL) { Label("Share", systemImage: "square.and.arrow.up") }
                     }
                 }
-            } else if failed {
+            } else if load.failed {
                 VStack(spacing: 16) {
                     ContentUnavailableView("Unable to preview this file", systemImage: "exclamationmark.triangle",
                         description: Text("The file may have expired or its format may not be supported. Reopen the conversation and try again."))
-                    Button("Try again") { attempt += 1 }
+                    Button("Try again") { start() }
                 }
             } else {
                 ProgressView()
             }
         }
-        .task(id: attempt) { await load() }
-        .onDisappear { removeTemporaryFile() }
-    }
-
-    @MainActor private func load() async {
-        guard localURL == nil else { return }
-        failed = false
-        do {
-            let target: URL
-            if let preparePhoto {
-                target = try await preparePhoto()
-            } else {
-                let (download, response) = try await URLSession.shared.download(from: url)
-                defer { try? FileManager.default.removeItem(at: download) }
-                try Task.checkCancellation()
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    throw URLError(.badServerResponse)
-                }
-                target = try await ChatPreviewFile.prepare(name: file.name, source: .download(download))
-            }
-            if Task.isCancelled {
-                ChatPreviewFile.remove(target)
-                return
-            }
-            directory = target.deletingLastPathComponent()
-            localURL = target
-        } catch {
-            if !Task.isCancelled { failed = true }
+        .onAppear {
+            isVisible = true
+            start()
+        }
+        .onDisappear {
+            isVisible = false
+            load.stop()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard isVisible, preparePhoto != nil else { return }
+            if phase == .background { load.stop() }
+            if phase == .active, !load.failed { start() }
         }
     }
 
-    private func removeTemporaryFile() {
-        if let directory { try? FileManager.default.removeItem(at: directory) }
-        directory = nil
-        localURL = nil
+    @MainActor private func start() {
+        guard preparePhoto == nil || scenePhase != .background else { return }
+        load.start { [preparePhoto, url, name = file.name] in
+            if let preparePhoto { return try await preparePhoto() }
+            let (download, response) = try await URLSession.shared.download(from: url)
+            defer { try? FileManager.default.removeItem(at: download) }
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            return try await ChatPreviewFile.prepare(name: name, source: .download(download))
+        }
+    }
+}
+
+@MainActor
+final class ChatPreviewLoad: ObservableObject {
+    @Published private(set) var localURL: URL?
+    @Published private(set) var failed = false
+    private var task: Task<Void, Never>?
+
+    func start(_ prepare: @escaping @MainActor () async throws -> URL) {
+        guard task == nil, localURL == nil else { return }
+        failed = false
+        task = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.task = nil } }
+            do {
+                try Task.checkCancellation()
+                let target = try await prepare()
+                // Cancellation can race with a completed write.
+                guard !Task.isCancelled, let self else {
+                    ChatPreviewFile.remove(target)
+                    return
+                }
+                self.localURL = target
+            } catch {
+                if !Task.isCancelled { self?.failed = true }
+            }
+        }
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+        if let localURL {
+            ChatPreviewFile.remove(localURL)
+            self.localURL = nil
+        }
+        failed = false
     }
 }
 
