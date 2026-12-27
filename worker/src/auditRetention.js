@@ -16,6 +16,7 @@ import { safe } from "./log.js";
 /// The retention a workspace gets when nobody has said otherwise. Plans are
 /// per person today, so there is one default until workspaces have plans.
 export const DEFAULT_RETENTION_DAYS = 180;
+const MIN_RETENTION_DAYS = 30;
 const DAY = 86_400_000;
 
 function json(body, status = 200) {
@@ -33,6 +34,32 @@ export async function auditSettings(db, orgId) {
   };
 }
 
+async function auditPruneCandidates(db, orgs, now) {
+  if (!orgs.length) return orgs;
+  const earliestRetention = Math.min(MIN_RETENTION_DAYS, DEFAULT_RETENTION_DAYS);
+  const cutoff = Math.floor((now - earliestRetention * DAY) / 1000);
+  try {
+    // Keep unfamiliar or shorter stored policies on the normal path. For
+    // everyone else, a single indexed age check can rule out pruning.
+    const { results } = await db.prepare(
+      `SELECT selected.value AS org_id
+       FROM json_each(?1) AS selected
+       LEFT JOIN org_audit_settings AS settings ON settings.org_id = selected.value
+       WHERE (settings.retention_days IS NOT NULL
+         AND (typeof(settings.retention_days) != 'integer' OR settings.retention_days < ?2))
+       OR EXISTS (
+         SELECT 1 FROM audit_events AS event
+         WHERE event.org_id = selected.value AND event.created_at < ?3
+       )`
+    ).bind(JSON.stringify(orgs.map(org => org.org_id)), earliestRetention, cutoff).all();
+    const candidates = new Set(results.map(row => row.org_id));
+    return orgs.filter(org => candidates.has(org.org_id));
+  } catch {
+    // The optional read failed. Each workspace still gets its own checks.
+    return orgs;
+  }
+}
+
 /// Take sealed rows past their retention out of D1. The only place this app
 /// deletes from the audit log (test/audit-immutable.test.js keeps it so).
 export async function pruneAudit(env, { now = Date.now(), perRun = 500 } = {}) {
@@ -40,7 +67,7 @@ export async function pruneAudit(env, { now = Date.now(), perRun = 500 } = {}) {
     "SELECT org_id, MAX(to_seq) AS sealed FROM audit_seals WHERE org_id > ?1 GROUP BY org_id ORDER BY org_id LIMIT ?2"
   ).bind(after, limit), { perRun });
   const pruned = [];
-  for (const r of results) {
+  for (const r of await auditPruneCandidates(env.DB, results, now)) {
     // Its rules unread, a workspace is left as it is until a later run.
     const settings = await auditSettings(env.DB, r.org_id).catch((err) => {
       console.error("audit pruning skipped", r.org_id, safe(err?.message));
@@ -101,7 +128,7 @@ export async function handleOps(request, env, url) {
   if (url.pathname === "/ops/audit/settings") {
     const before = await auditSettings(env.DB, orgId);
     const retention = body.retentionDays === undefined ? before.retentionDays : Number(body.retentionDays);
-    if (!Number.isInteger(retention) || retention < 30 || retention > 3650) return json({ message: "Retention is 30 to 3650 days." }, 400);
+    if (!Number.isInteger(retention) || retention < MIN_RETENTION_DAYS || retention > 3650) return json({ message: `Retention is ${MIN_RETENTION_DAYS} to 3650 days.` }, 400);
     const hold = body.legalHold === undefined ? before.legalHold : Boolean(body.legalHold);
     await env.DB.prepare(
       `INSERT INTO org_audit_settings (org_id, retention_days, legal_hold, legal_hold_reason, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, 'ops', ?5)
