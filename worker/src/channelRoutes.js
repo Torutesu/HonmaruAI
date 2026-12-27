@@ -1654,6 +1654,16 @@ export async function handleChannels(request, env, url, { route, after }) {
     const tz = url.searchParams.get("tz");
     if (tz) await rememberTimezone(env.DB, who.session.github_id, tz).catch(() => {});
     const members = await listMembers(env.DB, orgId, who.session.github_id);
+    if (url.searchParams.get("view") === "room-read-state") {
+      const reads = await readsFor(env.DB, orgId, who.user.login, members);
+      const activity = await channelActivity(env.DB, orgId, who.user.login, members);
+      // Keep the directory's activity order so the last tied row sets the dot.
+      return json({
+        roomUnread: Object.fromEntries(activity.filter((item) => item.channel.startsWith("b:")).map((item) => [
+          item.channel, item.lastBy !== "me" && item.lastAt > (reads[item.channel] || ""),
+        ])),
+      });
+    }
     const access = await accessFor(env.DB, orgId, who.user.login);
     const prefs = {};
     for (const p of await prefsFor(env.DB, orgId, who.user.login)) {

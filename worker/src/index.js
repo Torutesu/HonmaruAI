@@ -1539,7 +1539,10 @@ async function handle(request, env, url, ctx) {
       if (!orgId) return json({ message: "orgId is required" }, 400);
       const denied = await requireMember(env, request, orgId);
       if (denied) return denied;
-      return json({ businesses: await listBusinesses(env.DB, orgId, { viewer: await viewerLogin() }) });
+      const roomList = url.searchParams.get("view") === "room-list";
+      const viewer = await viewerLogin();
+      if (roomList && !viewer) return json({ message: "invalid session" }, 401);
+      return json({ businesses: await listBusinesses(env.DB, orgId, { viewer, roomList }) });
     }
     if (url.pathname === "/businesses" && request.method === "POST") {
       const session = await getSession(env.DB, request.headers.get("x-session-token"));
