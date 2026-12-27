@@ -216,7 +216,7 @@ export const ForwardSheet: React.FC<{
   closed: boolean
   places: Array<{ view: string; name: string; kind: 'channel' | 'person' | 'group'; private?: boolean }>
   onClose: () => void
-  onSend: (to: string, comment: string, show: boolean) => Promise<boolean>
+  onSend: (to: string, comment: string, show: boolean, clientId: string) => Promise<boolean>
 }> = ({ message, base, closed, places, onClose, onSend }) => {
   const [show, setShow] = React.useState(!closed)
   const [failed, setFailed] = React.useState(false)
@@ -225,6 +225,7 @@ export const ForwardSheet: React.FC<{
   const [to, setTo] = React.useState<string | null>(null)
   const [comment, setComment] = React.useState('')
   const [busy, setBusy] = React.useState(false)
+  const attempt = useRef<{ payload: string; id: string } | null>(null)
   const needle = q.trim().toLowerCase()
   const shown = places.filter((p) => !needle || p.name.toLowerCase().includes(needle)).slice(0, 40)
   return (
@@ -257,10 +258,14 @@ export const ForwardSheet: React.FC<{
         <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder={t('Add a message (optional)')} aria-label={t('Add a message (optional)')} />
       </label>
       <button type="button" className="msheet-go" disabled={!to || busy} data-forward-send="1" onClick={async () => {
-        if (!to) return
+        if (!to || busy) return
+        const note = comment.trim()
+        const payload = JSON.stringify([to, note, show])
+        // A lost reply can leave a delivered message behind. Retry the same send.
+        if (attempt.current?.payload !== payload) attempt.current = { payload, id: `tmp-${crypto.randomUUID()}` }
         setBusy(true)
         setFailed(false)
-        const ok = await onSend(to, comment.trim(), show)
+        const ok = await onSend(to, note, show, attempt.current.id)
         setFailed(!ok)
         setBusy(false)
         if (ok) onClose()

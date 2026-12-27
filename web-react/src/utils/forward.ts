@@ -40,7 +40,7 @@ export async function copyImage(api: Api, file: FileRef) {
 }
 
 export async function forwardMessage(api: Api, message: Pick<ChannelMessage, 'id' | 'body' | 'files'>,
-  channel: string, note: string, attribution: string, showMessage = false) {
+  channel: string, note: string, attribution: string, showMessage = false, clientId?: string) {
   const link = `${location.origin}${location.pathname}${hashForMessage(message.id, api.orgId)}`
   const quoted = showMessage && message.body ? message.body.split('\n').map(line => `> ${line}`).join('\n') : ''
   const body = [note, quoted, showMessage && `— ${attribution}`, link].filter(Boolean).join('\n')
@@ -64,7 +64,7 @@ export async function forwardMessage(api: Api, message: Pick<ChannelMessage, 'id
   }
   const sent = await fetch(`${api.httpBase}/channels/messages`, {
     method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
-    body: JSON.stringify({ orgId: api.orgId, channel, body, ...(files.length ? { files } : {}) }),
+    body: JSON.stringify({ orgId: api.orgId, channel, body, clientId, ...(files.length ? { files } : {}) }),
   })
   if (!sent.ok) throw new Error('Forward failed')
 }

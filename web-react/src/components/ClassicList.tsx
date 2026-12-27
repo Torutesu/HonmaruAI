@@ -3252,11 +3252,11 @@ export const ClassicList: React.FC<Props> = ({
   }
   // Only a known public channel may default to sharing the message.
   const isClosed = (view: string) => !everything.some(x => x.view === view && x.kind === 'channel' && x.private === false)
-  const forwardTo = async (from: string, m: ChannelMessage, to: string, comment: string, showMessage: boolean) => {
+  const forwardTo = async (from: string, m: ChannelMessage, to: string, comment: string, showMessage: boolean, clientId: string) => {
     const src = everything.find(x => x.view === from)
     const who = m.kind === 'ai' ? t('Your AI') : (m.authorName || t('a teammate'))
     try {
-      await forwardMessage(api, m, to, comment, src?.kind === 'channel' ? `${who}, #${src.name}` : who, showMessage)
+      await forwardMessage(api, m, to, comment, src?.kind === 'channel' ? `${who}, #${src.name}` : who, showMessage, clientId)
     } catch {
       setProblem(t('That did not send. Try again.'))
       return false
@@ -6332,7 +6332,7 @@ export const ClassicList: React.FC<Props> = ({
           closed={isClosed(forwarding.channel)}
           places={everything.filter((x) => x.view && x.kind !== 'app' && x.kind !== 'agent' && x.view !== forwarding.channel).map((x) => ({ view: x.view!, name: x.name, kind: x.kind as 'channel' | 'person' | 'group', private: x.private }))}
           onClose={() => setForwarding(null)}
-          onSend={(to, comment, show) => forwardTo(forwarding.channel, forwarding.m, to, comment, show)}
+          onSend={(to, comment, show, clientId) => forwardTo(forwarding.channel, forwarding.m, to, comment, show, clientId)}
         />
       )}
       {harness&&settings&&current?.managed&&current.view&&<RoomSettings key={`${api.httpBase}:${api.orgId}:${api.sessionToken}:${current.view}`} api={api} view={current.view} onClose={()=>setSettings(false)} onSaved={()=>{setChannelsTick(n=>n+1);window.dispatchEvent(new Event('honmaru:reload-businesses'))}}/>}
