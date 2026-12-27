@@ -225,6 +225,14 @@ export async function deleteTable(db, orgId, id) {
   return res.meta?.changes ? { deleted: true } : { error: "No such table.", status: 404 };
 }
 
+export async function listOrderedTableRows(db, orgId, tableId, limit = MAX_ROWS) {
+  const { results } = await db
+    .prepare("SELECT * FROM hx_rows WHERE table_id = ?1 AND org_id = ?2 ORDER BY position ASC, created_at ASC, id ASC LIMIT ?3")
+    .bind(tableId, orgId, limit)
+    .all();
+  return (results || []).map(publicRow);
+}
+
 /// Rows, optionally narrowed: `where` is { columnId: value } (equality),
 /// `q` matches any text, `sort` is a column id with an optional leading "-".
 export async function listRows(db, orgId, tableId, { where, q, sort, limit = 500, offset = 0 } = {}) {
@@ -235,11 +243,7 @@ export async function listRows(db, orgId, tableId, { where, q, sort, limit = 500
   if (where !== undefined && (!where || typeof where !== "object" || Array.isArray(where))) return { error: "where must be an object.", status: 400 };
   if (where && Object.keys(where).some(key => !table.columns.some(c => c.id === key || c.name.toLowerCase() === key.toLowerCase()))) return { error: "Unknown filter column.", status: 400 };
   if (sort && !table.columns.some(c => c.id === String(sort).replace(/^-/, ""))) return { error: "Unknown sort column.", status: 400 };
-  const { results } = await db
-    .prepare("SELECT * FROM hx_rows WHERE table_id = ?1 AND org_id = ?2 ORDER BY position ASC, created_at ASC, id ASC LIMIT ?3")
-    .bind(tableId, orgId, MAX_ROWS)
-    .all();
-  let rows = (results || []).map(publicRow);
+  let rows = await listOrderedTableRows(db, orgId, tableId);
   if (where && typeof where === "object") {
     const clean = cleanValues(table.columns, where);
     rows = rows.filter((r) => Object.entries(clean).every(([k, v]) => r.values[k] === v));

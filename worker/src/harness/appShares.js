@@ -1,5 +1,8 @@
-import { renderApp } from './apps.js';
+import { getApp, renderApp } from './apps.js';
+import { getTable, listOrderedTableRows } from './tables.js';
 
+const SNAPSHOT_ROW_LIMIT = 500;
+const plainViewKeys = new Set(['id', 'type', 'name', 'sort', 'filters']);
 const tokenHash = async token => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))), byte => byte.toString(16).padStart(2, '0')).join('');
 const now = () => new Date().toISOString();
 const validToken = token => typeof token === 'string' && /^app_[a-f0-9]{64}$/.test(token);
@@ -9,6 +12,17 @@ const customSource = app => {
   if (custom.publishedCommit || custom.publishedCommitApprovalId) return null;
   return custom.published;
 };
+
+// Keep the renderer's handling of complex or unrecognized stored views.
+// For plain tables the computed view only sorts a copy of the raw rows.
+function hasPlainViews(definition) {
+  const views = definition?.views;
+  return Array.isArray(views) && views.every(view => view?.type === 'table'
+    && typeof view.id === 'string' && typeof view.name === 'string'
+    && (view.sort === undefined || typeof view.sort === 'string')
+    && (view.filters === undefined || (Array.isArray(view.filters) && view.filters.length === 0))
+    && Object.keys(view).every(key => plainViewKeys.has(key)));
+}
 
 export async function createAppShare(db, orgId, app, by, input, access) {
   if (!customSource(app)) return { error: 'Anyone links are available only for a published inline Custom App.', status: 409 };
@@ -62,9 +76,21 @@ export async function readAppShare(db, token) {
   const app = { id: row.appId, orgId: row.orgId, name: row.name, icon: row.icon || '📋', version: row.version, tableId: row.tableId, definition };
   const html = customSource(app);
   if (!html) return { error: 'This app link is unavailable.', status: 404 };
-  const rendered = await renderApp(db, row.orgId, row.appId);
-  if (rendered.error || Number(rendered.app.version) !== Number(row.appVersion)) return { error: 'This app link is unavailable.', status: 404 };
-  // Rendering may take long enough for an owner to revoke the link or change
+  let table, rows;
+  if (hasPlainViews(definition)) {
+    const liveApp = await getApp(db, row.orgId, row.appId);
+    if (!liveApp || Number(liveApp.version) !== Number(row.appVersion) || liveApp.tableId !== row.tableId
+      || customSource(liveApp) !== html || !hasPlainViews(liveApp.definition)) return { error: 'This app link is unavailable.', status: 404 };
+    table = await getTable(db, row.orgId, liveApp.tableId);
+    if (!table || !Array.isArray(table.columns) || table.columns.some(column => typeof column?.id !== 'string')) return { error: 'This app link is unavailable.', status: 404 };
+    rows = await listOrderedTableRows(db, row.orgId, table.id, SNAPSHOT_ROW_LIMIT);
+  } else {
+    const rendered = await renderApp(db, row.orgId, row.appId);
+    if (rendered.error || Number(rendered.app.version) !== Number(row.appVersion)) return { error: 'This app link is unavailable.', status: 404 };
+    table = rendered.table;
+    rows = rendered.rows.slice(0, SNAPSHOT_ROW_LIMIT);
+  }
+  // Reading rows may take long enough for an owner to revoke the link or change
   // its audience. Recheck the complete fence immediately before returning data.
   const finalFence = await db.prepare(`SELECT s.revoked_at AS revokedAt,s.expires_at AS expiresAt,
       a.version AS appVersion,COALESCE((SELECT version FROM hx_app_access WHERE org_id=s.org_id AND app_id=s.app_id),0) AS accessVersion
@@ -73,5 +99,5 @@ export async function readAppShare(db, token) {
   if (!finalFence || finalFence.revokedAt || finalFence.expiresAt <= now()
       || Number(finalFence.appVersion) !== Number(row.appVersion)
       || Number(finalFence.accessVersion) !== Number(row.accessVersion)) return { error: 'This app link is unavailable.', status: 404 };
-  return { share: { expiresAt: row.expiresAt }, app: { id: row.appId, name: row.name, icon: row.icon || '📋', version: Number(row.version) }, html, table: rendered.table, rows: rendered.rows.slice(0, 500) };
+  return { share: { expiresAt: row.expiresAt }, app: { id: row.appId, name: row.name, icon: row.icon || '📋', version: Number(row.version) }, html, table, rows };
 }
