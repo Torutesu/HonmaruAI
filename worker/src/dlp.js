@@ -120,8 +120,11 @@ function presentRule(row) {
 
 export async function rulesOf(db, orgId, { enabledOnly = false, required = false } = {}) {
   const query = db.prepare(`SELECT * FROM dlp_rules WHERE org_id = ?1 ${enabledOnly ? "AND enabled = 1" : ""} ORDER BY created_at, id`).bind(orgId).all();
-  const { results } = await (required ? query : query.catch(() => ({ results: [] })));
-  return results || [];
+  const result = await (required ? query : query.catch(() => ({ results: [] })));
+  if (required && (result?.success === false || !Array.isArray(result?.results))) {
+    throw new Error("Workspace rules unavailable.");
+  }
+  return result.results || [];
 }
 
 /// Which rules a text breaks. Returns [{ id, name, action }]; never what matched.

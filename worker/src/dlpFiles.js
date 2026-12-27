@@ -155,10 +155,16 @@ export async function prepareAttachmentScan(env, { orgId, key, login, ids, githu
   if (!wanted.length) return null;
   const marks = wanted.map((_, j) => `?${j + 4}`).join(", ");
   const select = `FROM message_files WHERE org_id = ?1 AND channel = ?2 AND uploader = ?3 AND message_id IS NULL AND id IN (${marks})`;
-  const read = async (extra) => env.DB.prepare(`SELECT id, name, type, size${extra} ${select}`)
-    .bind(orgId, key, login, ...wanted).all();
+  const read = async (extra) => {
+    const result = await env.DB.prepare(`SELECT id, name, type, size${extra} ${select}`)
+      .bind(orgId, key, login, ...wanted).all();
+    if (result?.success === false || !Array.isArray(result?.results)) {
+      throw new Error("Attachment metadata unavailable.");
+    }
+    return result.results;
+  };
   // A failed hint still takes the normal scan path with the original metadata query.
-  const { results: files = [] } = await read(
+  const files = await read(
     ", EXISTS (SELECT 1 FROM dlp_rules WHERE org_id = ?1 AND enabled = 1) AS has_enabled_rules"
   ).catch(() => read(""));
   if (!files.length) return null;

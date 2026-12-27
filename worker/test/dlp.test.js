@@ -226,10 +226,13 @@ test("a file-only send sees a rule enabled during preparation and tightened duri
   expect(relay).not.toHaveBeenCalled();
 });
 
-test("an unavailable attachment rule hint still checks against active rules", async () => {
+test.each(["throw", "unsuccessful result"])("an unavailable attachment rule hint (%s) still checks active rules", async (failure) => {
   await rule(toru, { kind: "keywords", name: "Marker", keywords: "marker", action: "block" });
   const id = await upload(mika, "marker", "text/plain", "notes.txt");
-  const unavailable = vi.fn(async () => { throw new Error("D1 hint unavailable"); });
+  const unavailable = vi.fn(async () => {
+    if (failure === "throw") throw new Error("D1 hint unavailable");
+    return { success: false, results: [] };
+  });
   const DB = interceptReads((sql) => readsFileMetadata(sql) && sql.includes("EXISTS"), unavailable);
   const res = await post(mika, "", { files: [id] }, { DB });
   expect(res.status).toBe(422);
@@ -237,18 +240,52 @@ test("an unavailable attachment rule hint still checks against active rules", as
   await expectUnsent(id);
 });
 
-test.each(["metadata", "rules", "storage", "body"])("unavailable attachment %s refuses before delivery", async (part) => {
-  await rule(toru, { kind: "keywords", name: "Marker", keywords: "marker", action: "block" });
-  const id = await upload(mika, "marker", "text/plain", "notes.txt");
-  const unavailable = vi.fn(async () => { throw new Error("Attachment policy dependency unavailable"); });
-  const DB = interceptReads((sql) => part === "metadata" ? readsFileMetadata(sql) : part === "rules" && readsEnabledRules(sql), unavailable);
-  const MEDIA = { get: part === "storage" ? unavailable : part === "body" ? async () => ({ arrayBuffer: unavailable }) : env.MEDIA.get.bind(env.MEDIA) };
-  const relay = vi.fn();
-  const res = await post(mika, "", { files: [id] }, { DB, MEDIA, ORG_RELAY: { idFromName: relay } });
-  expect(res.status).toBe(503);
+test.each([
+  { part: "metadata" },
+  { part: "metadata", result: { success: false, results: [] } },
+  { part: "rules" },
+  { part: "rules", result: { success: false, results: [] } },
+  { part: "rules", result: { success: false, results: [] }, noRules: true },
+  { part: "rules", result: { success: true }, noRules: true },
+  { part: "storage" },
+  { part: "body" },
+])("attachment $part failure ($result, no rules: $noRules) refuses then retries once", async ({ part, result, noRules }) => {
+  if (!noRules) await rule(toru, { kind: "keywords", name: "Marker", keywords: "marker", action: "block" });
+  const id = await upload(mika, "clean text", "text/plain", "notes.txt");
+  const unavailable = vi.fn(async () => {
+    if (result) return result;
+    throw new Error("Attachment policy dependency unavailable");
+  });
+  const DB = interceptReads(part === "metadata" ? readsFileMetadata : (sql) => part === "rules" && readsEnabledRules(sql), unavailable);
+  const get = part === "storage" ? unavailable : vi.fn(part === "body" ? async () => ({ arrayBuffer: unavailable }) : env.MEDIA.get.bind(env.MEDIA));
+  const fetch = vi.fn(async () => new Response("{}"));
+  const ORG_RELAY = { idFromName: (name) => name, get: () => ({ fetch }) };
+  const send = { files: [id], clientId: "tmp-dlp-retry" };
+
+  const refused = await post(mika, "", send, { DB, MEDIA: { get }, ORG_RELAY });
+  expect(refused.status).toBe(503);
+  expect(await refused.json()).toMatchObject({ code: "dlp-unavailable" });
   expect(unavailable).toHaveBeenCalled();
+  if (noRules) expect(get).not.toHaveBeenCalled();
   await expectUnsent(id);
-  expect(relay).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+
+  const retried = await post(mika, "", send, { ORG_RELAY });
+  expect(retried.status).toBe(201);
+  const { message } = await retried.json();
+  expect(message.files.map((file) => file.id)).toEqual([id]);
+
+  const replayed = await post(mika, "", send, { ORG_RELAY });
+  expect(replayed.status).toBe(200);
+  expect((await replayed.json()).message).toMatchObject({ id: message.id, files: [{ id }] });
+  const events = fetch.mock.calls.flatMap(([, init]) => JSON.parse(init.body).events || []);
+  expect(events.filter((event) => event.name === "channel_message").map((event) => event.value.message.id)).toEqual([message.id]);
+  expect((await env.DB.prepare("SELECT id FROM channel_messages WHERE org_id = ?1").bind(ORG).all()).results)
+    .toEqual([{ id: message.id }]);
+  expect((await env.DB.prepare("SELECT id FROM message_files WHERE org_id = ?1 AND message_id = ?2").bind(ORG, message.id).all()).results)
+    .toEqual([{ id }]);
+  expect((await env.DB.prepare("SELECT kind, status FROM channel_message_delivery WHERE org_id = ?1 AND message_id = ?2 ORDER BY kind").bind(ORG, message.id).all()).results)
+    .toEqual([{ kind: "live", status: "done" }, { kind: "push", status: "done" }]);
 });
 
 test("what a file says is read: plain text, and the words inside Word, Excel and PowerPoint", async () => {
