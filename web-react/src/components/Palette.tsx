@@ -230,6 +230,22 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
     if (raw.length < 2) { setSaid([]); setResources([]); setResourceTruncated(false); setSearchProgress(null); return }
     let ignore = false
     const abort = new AbortController()
+    const reportSearchFailure = () => {
+      if (ignore) return
+      if (showSearchProgress) {
+        // Earlier pages may contain hits whose access could not be verified.
+        setSaid([])
+        setResources([])
+        setNextFileCursor(null)
+        setNextRecordCursor(null)
+        setResourceTruncated(false)
+        answerRequest.current += 1
+        setWorkspaceAnswer(null)
+        setAnswerLoading(false)
+      }
+      setSearchError(t('Could not finish the workspace search. Try again.'))
+      setSearchProgress({ step: 'error' })
+    }
     const applyResults = (data: any) => {
       if (ignore) return
       if (!resourcePage) setSaid((data.messages || []).slice(0, 12).map((m: { id: string; channel: string; body: string; authorName: string | null; mine: boolean; kind: string; createdAt: string; parentId?: string | null }) => ({
@@ -267,6 +283,7 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
         if (showSearchProgress) {
           setSearchProgress({step:'messages'})
           const res = await fetch(`${httpBase}/channels/search/progress?${params}`, { headers: { 'x-session-token': sessionToken }, signal: abort.signal })
+          if (ignore) return
           if (!res.ok || !res.body) throw new Error('Search is unavailable')
           const reader = res.body.getReader(), decoder = new TextDecoder(); let buffer = ''
           const readEvent = (block: string) => {
@@ -279,11 +296,12 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
             const data = JSON.parse(payload)
             if (event === 'progress') setSearchProgress({step:data.step, ...data.stats})
             else if (event === 'complete') applyResults(data)
-            else if (event === 'error') { setSearchProgress({step:'error'}); setSearchError(t('Could not finish the workspace search. Try again.')) }
+            else if (event === 'error') reportSearchFailure()
           }
           setSearchError('')
           for (;;) {
             const {value,done} = await reader.read()
+            if (ignore) return
             if (done) break
             buffer += decoder.decode(value, {stream:true})
             const blocks = buffer.split(/\r?\n\r?\n/); buffer = blocks.pop() || ''
@@ -296,7 +314,9 @@ export const Palette: React.FC<Props> = ({ httpBase, orgId, sessionToken, cards,
         if (!res.ok) return
         const data = await res.json()
         applyResults(data)
-      } catch (error) { if (!ignore && !(error instanceof DOMException && error.name === 'AbortError')) { setSearchError(t('Could not finish the workspace search. Try again.')); setSearchProgress({step:'error'}) } }
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'AbortError')) reportSearchFailure()
+      }
     }, 250)
     return () => { ignore = true; abort.abort(); clearTimeout(id) }
   }, [query, httpBase, orgId, sessionToken, t, resourcePage, showSearchProgress])
