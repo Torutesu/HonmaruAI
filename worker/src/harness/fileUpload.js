@@ -42,7 +42,9 @@ export async function uploadFileVersion(env,{orgId,fileId,userId,expectedVersion
   await env.DB.prepare('DELETE FROM hx_workspace_file_uploads WHERE org_id=? AND id=?').bind(orgId,stageId).run();
   return result;
  } catch(error) {
-  const committed=await env.DB.prepare('SELECT version FROM hx_workspace_file_versions WHERE org_id=? AND file_id=? AND object_key=?').bind(orgId,fileId,objectKey).first();
+  const committed=await env.DB.prepare(`SELECT version FROM hx_workspace_file_versions
+   WHERE org_id=?1 AND file_id=?2 AND object_key=?3 AND substr(object_key,-12)=substr(?3,-12)`)
+   .bind(orgId,fileId,objectKey).first();
   if(committed)return {saved:true,version:committed.version};
   // If that authoritative read fails, leave the tracked stage for recovery.
   await discardUpload(env,orgId,stageId,objectKey);

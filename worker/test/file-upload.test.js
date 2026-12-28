@@ -64,9 +64,26 @@ test('empty files are stored with their real empty-content hash',async()=>{
  expect(version.contentHash).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
  expect(await (await env.MEDIA.get(version.objectKey)).text()).toBe('');
 });
-test('lost commit response does not delete successfully committed content',async()=>{
- const db={prepare:(...args)=>env.DB.prepare(...args),batch:async statements=>{await env.DB.batch(statements);throw Error('commit response lost');}};
+test('lost commit response preserves content and foreground lookups seek the suffix index',async()=>{
+ const explain=[];
+ const db={
+  prepare(query){
+   const statement=env.DB.prepare(query);
+   if(!query.startsWith('INSERT INTO hx_workspace_file_versions')&&
+      !query.startsWith('SELECT version FROM hx_workspace_file_versions'))return statement;
+   return {bind(...args){
+    explain.push(env.DB.prepare(`EXPLAIN QUERY PLAN ${query}`).bind(...args));
+    return statement.bind(...args);
+   }};
+  },
+  async batch(statements){await env.DB.batch(statements);throw Error('commit response lost');}
+ };
  expect(await upload({}, {...env,DB:db})).toEqual({saved:true,version:1});
+ expect(explain).toHaveLength(2);
+ for(const statement of explain){
+  const {results}=await statement.all();
+  expect(results.some(({detail})=>/^SEARCH .*idx_hx_upload_recovery_object_suffix/.test(detail))).toBe(true);
+ }
  const version=await read();expect(await (await env.MEDIA.get(version.objectKey)).text()).toBe('hello');
  expect((await env.DB.prepare('SELECT status FROM hx_workspace_file_uploads').first()).status).toBe('uploading');
  expect(await recoverFileUploads(env,{now:Date.now()+600000})).toEqual({examined:1,cleaned:0,committed:1,failed:0});
