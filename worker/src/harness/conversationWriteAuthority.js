@@ -1,3 +1,10 @@
+import { ROLE_RANK } from '../auth.js';
+
+const previewRoles = [...ROLE_RANK.keys()]
+  .filter(role => role !== 'guest')
+  .map(role => `'${role.replaceAll("'", "''")}'`)
+  .join(',');
+
 // Internal callers pass trusted SQL expressions. Keep the narrower write
 // grants while letting read fences recognize the shared resolver's legacy
 // DM addresses and explicit grants to external teammates.
@@ -21,6 +28,10 @@ function businessRoomAuthority(org, channel, read) {
 }
 
 function conversationAuthority(org, channel, actor, read, businessOnly = false) {
+  // SQLite trims ordinary spaces. Require a recognized role so malformed
+  // guest values and unknown roles cannot release previews.
+  const activeRole = read ? `typeof(m.role)='text' AND LOWER(TRIM(m.role)) IN (${previewRoles})`
+    : "LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'";
   const peerJoin = read ? 'LEFT JOIN' : 'JOIN';
   const peerLogin = read ? 'COALESCE(other.login,otherMember.user_github_id)' : 'other.login';
   const loginRequired = read ? " AND u.login!=''" : '';
@@ -37,7 +48,7 @@ function conversationAuthority(org, channel, actor, read, businessOnly = false) 
           OR (p.access='people' AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(p.people) THEN p.people ELSE '[]' END) person WHERE person.value=u.login${peopleArray}))
           OR (a.scope='team'${localAgent} AND EXISTS(SELECT 1 FROM hx_agent_members role WHERE role.org_id=m.org_id AND role.agent_id=a.id AND role.user_id=u.github_id AND role.member_since=m.created_at)))))`;
   return `EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.github_id=m.user_github_id
-    WHERE m.org_id=${org} AND m.user_github_id=${actor} AND LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'
+    WHERE m.org_id=${org} AND m.user_github_id=${actor} AND ${activeRole}
     AND NOT EXISTS(SELECT 1 FROM workspace_deletions deletion WHERE deletion.org_id=m.org_id AND deletion.purge_started_at IS NOT NULL)
     AND NOT EXISTS(SELECT 1 FROM workspace_tombstones deleted WHERE deleted.org_id=m.org_id) AND (
       ${rooms}

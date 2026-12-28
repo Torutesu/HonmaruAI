@@ -1,5 +1,6 @@
 import {env} from 'cloudflare:test';
 import {beforeEach, expect, test} from 'vitest';
+import {ROLE_RANK} from '../src/auth.js';
 import {MAX_MESSAGE_CHARS} from '../src/channels.js';
 import {conversationSource} from '../src/harness/appConversationFeatures.js';
 import {mayUseConversation} from '../src/harness/conversationAccess.js';
@@ -19,6 +20,25 @@ const message = (channel, id = channel, body = id, date = at, parent = null, del
   workspace, channel, id, body, date, parent, deleted);
 const join = channel => statement(
   'INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES(?,?,?,?)', org, channel, reader.login, at);
+const setWorkspaceRole = role => statement('UPDATE memberships SET role=? WHERE org_id=? AND user_github_id=?',
+  role, org, reader.github_id).run();
+
+function beforeFinalSourceCheck(action) {
+  return {
+    batch: stmts => env.DB.batch(stmts),
+    prepare(sql) {
+      const query = env.DB.prepare(sql);
+      if (!sql.startsWith('SELECT rooms.value AS channel')) return query;
+      return {bind(...args) {
+        const read = query.bind(...args);
+        return {async all() {
+          await action();
+          return read.all();
+        }};
+      }};
+    },
+  };
+}
 
 beforeEach(async () => {
   await env.DB.batch([
@@ -95,17 +115,21 @@ test('business previews agree with shared permissions after room and role change
     expect(shared).toEqual(expected);
     expect(candidates.map(row => row.channel).sort()).toEqual([...shared].sort());
   }
-  await expectAccess(rooms);
+  for (const role of ROLE_RANK.keys()) {
+    if (role === 'guest') continue;
+    await setWorkspaceRole(` ${role.toUpperCase()} `);
+    await expectAccess(rooms);
+  }
   await statement("UPDATE businesses SET private=1 WHERE org_id=? AND slug='public'", org).run();
   await expectAccess(['b:private']);
   await expectAccess([], {
     prepare: sql => env.DB.prepare(sql),
     async batch(stmts) {
-      await statement("UPDATE memberships SET role=' Guest ' WHERE org_id=? AND user_github_id=?", org, reader.github_id).run();
+      await setWorkspaceRole(' Guest ');
       return env.DB.batch(stmts);
     },
   });
-  await statement("UPDATE memberships SET role='member' WHERE org_id=? AND user_github_id=?", org, reader.github_id).run();
+  await setWorkspaceRole('member');
   await statement("INSERT INTO hx_room_access(org_id,channel,version,deleted_at) VALUES(?,'b:private',1,?)", org, at).run();
   await expectAccess([]);
 });
@@ -187,25 +211,21 @@ test('mixed lists recheck DM, group and agent access at the final read', async (
     statement("INSERT INTO custom_agents(org_id,id,handle,name,instructions,owner_login,created_at,updated_at) VALUES(?,'assigned','assigned','Assigned','','peer',?,?)", org, at, at),
     ...[group, dm, agent].flatMap(channel => [link(channel), message(channel)]),
   ]);
-  const db = {
-    batch: stmts => env.DB.batch(stmts),
-    prepare(sql) {
-      const query = env.DB.prepare(sql);
-      if (!sql.startsWith('SELECT rooms.value AS channel')) return query;
-      return {bind(...args) {
-        const read = query.bind(...args);
-        return {async all() {
-          await env.DB.batch([
-            statement('DELETE FROM conversation_members WHERE org_id=? AND channel=?', org, group),
-            statement("DELETE FROM memberships WHERE org_id=? AND user_github_id='peer'", org),
-            statement("INSERT INTO hx_agent_profiles(org_id,agent_id,access,updated_at) VALUES(?,'assigned','private',?)", org, at),
-          ]);
-          return read.all();
-        }};
-      }};
-    },
-  };
+  const db = beforeFinalSourceCheck(() => env.DB.batch([
+    statement('DELETE FROM conversation_members WHERE org_id=? AND channel=?', org, group),
+    statement("DELETE FROM memberships WHERE org_id=? AND user_github_id='peer'", org),
+    statement("INSERT INTO hx_agent_profiles(org_id,agent_id,access,updated_at) VALUES(?,'assigned','private',?)", org, at),
+  ]));
   expect((await pick(db)).candidates.map(row => row.channel)).toEqual(['b:room-00']);
+});
+
+test('final business preview check rejects malformed and unknown workspace roles', async () => {
+  await seedRooms(33);
+  for (const role of ['\t GuEsT \u00a0', 'unknown']) {
+    await setWorkspaceRole('member');
+    const db = beforeFinalSourceCheck(() => setWorkspaceRole(role));
+    expect((await pick(db)).candidates).toHaveLength(0);
+  }
 });
 
 test('a full batch bounds max-length bodies, including embedded NULs', async () => {
