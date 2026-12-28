@@ -8,7 +8,7 @@ import { appConversation } from './appConversations.js';
 import { visibleAppNotifications,readAppActivity } from './appActivity.js';
 import { mayUseApp } from './resourceAccess.js';
 import { mayUseConversation } from './conversationAccess.js';
-import { nonBusinessConversationReadAuthority } from './conversationWriteAuthority.js';
+import { conversationReadAuthority } from './conversationWriteAuthority.js';
 import { businessSlug } from '../db.js';
 import { listMembers } from '../team.js';
 import { mentionTokens, resolveMentions } from '../threads.js';
@@ -31,26 +31,13 @@ function isCanonicalBusinessRoom(channel) {
   return businessSlug(slug) === slug;
 }
 
-// Business rooms have a small indexed access predicate. Other rooms still
-// go through mayUseConversation and use shared SQL to fence the reads.
+// Check that this app still links the room and the creator can still read it.
 const sourceRoomAllowed = (channel, businessOnly) => `EXISTS (
   SELECT 1 FROM hx_app_links link
   JOIN hx_apps app ON app.org_id=link.org_id AND app.id=link.app_id
-  JOIN memberships member ON member.org_id=link.org_id AND member.user_github_id=?3
-  JOIN users viewer ON viewer.github_id=member.user_github_id
   WHERE link.org_id=?1 AND link.app_id=?2 AND link.channel=${channel}
     AND app.created_by=?3 AND app.deleted_at IS NULL
-    AND LOWER(TRIM(COALESCE(member.role,'guest')))!='guest'
-    AND NOT EXISTS (SELECT 1 FROM workspace_tombstones t WHERE t.org_id=?1)
-    AND NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.org_id=?1 AND d.purge_started_at IS NOT NULL)
-    AND CASE WHEN substr(link.channel,1,2)='b:' THEN EXISTS (
-      SELECT 1 FROM businesses b WHERE b.org_id=?1 AND b.slug=substr(link.channel,3)
-        AND NOT EXISTS (SELECT 1 FROM hx_room_access tombstone
-          WHERE tombstone.org_id=?1 AND tombstone.channel=link.channel AND tombstone.deleted_at IS NOT NULL)
-        AND (b.private=0 OR EXISTS (SELECT 1 FROM conversation_members c
-          WHERE c.org_id=?1 AND c.channel=link.channel AND c.login=viewer.login)))
-      ELSE ${businessOnly ? '0' : nonBusinessConversationReadAuthority('?1', 'link.channel', '?3')}
-    END
+    AND ${conversationReadAuthority('?1', 'link.channel', '?3', businessOnly)}
 )`;
 
 // SQLite text slicing stops at an embedded NUL. For that case use a bounded

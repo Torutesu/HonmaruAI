@@ -2,6 +2,7 @@ import {env} from 'cloudflare:test';
 import {beforeEach, expect, test} from 'vitest';
 import {MAX_MESSAGE_CHARS} from '../src/channels.js';
 import {conversationSource} from '../src/harness/appConversationFeatures.js';
+import {mayUseConversation} from '../src/harness/conversationAccess.js';
 
 const org = 'source-picker';
 const app = 'app';
@@ -77,6 +78,36 @@ test('agent people grants require a matching login string', async () => {
   expect(await pick()).toEqual({candidates: []});
   await statement("UPDATE hx_agent_profiles SET people=? WHERE org_id=? AND agent_id='restricted'", '["1"]', org).run();
   expect((await pick()).candidates.map(row => row.channel)).toEqual([channel]);
+});
+
+test('business previews agree with shared permissions after room and role changes', async () => {
+  const rooms = ['b:public', 'b:private'];
+  await env.DB.batch([
+    room('public'), room('private', 1), join('b:private'),
+    ...rooms.flatMap(channel => [link(channel), message(channel)]),
+  ]);
+  async function expectAccess(expected, db = env.DB) {
+    const {candidates = []} = await pick(db);
+    const shared = [];
+    for (const channel of rooms) {
+      if (await mayUseConversation(env.DB, org, reader.github_id, channel)) shared.push(channel);
+    }
+    expect(shared).toEqual(expected);
+    expect(candidates.map(row => row.channel).sort()).toEqual([...shared].sort());
+  }
+  await expectAccess(rooms);
+  await statement("UPDATE businesses SET private=1 WHERE org_id=? AND slug='public'", org).run();
+  await expectAccess(['b:private']);
+  await expectAccess([], {
+    prepare: sql => env.DB.prepare(sql),
+    async batch(stmts) {
+      await statement("UPDATE memberships SET role=' Guest ' WHERE org_id=? AND user_github_id=?", org, reader.github_id).run();
+      return env.DB.batch(stmts);
+    },
+  });
+  await statement("UPDATE memberships SET role='member' WHERE org_id=? AND user_github_id=?", org, reader.github_id).run();
+  await statement("INSERT INTO hx_room_access(org_id,channel,version,deleted_at) VALUES(?,'b:private',1,?)", org, at).run();
+  await expectAccess([]);
 });
 
 async function seedRooms(count) {
