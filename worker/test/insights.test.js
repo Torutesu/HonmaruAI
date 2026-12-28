@@ -164,6 +164,10 @@ test("metrics read compact card rows and preserve legacy grouping", async () => 
     ["null", "bob", null, at(8), at(7), "approved", "null"],
     ["nul-key", "bob", null, at(9), at(8), "approved",
       String.raw`{"sourceApp\u0000tail":"ignored","decision":{"action\u0000tail":"ignored","action":"first","action":false}}`],
+    ["nested-duplicate", "bob", null, at(10), at(9), "approved",
+      String.raw`{"decision":{"\u0061ction":"decline","action":"approve"}}`],
+    ["string-decision", "bob", null, at(11), at(10), "approved",
+      JSON.stringify({ decision: '{"action":"decline"}' })],
   ];
   await env.DB.batch(fixtures.map((fixture) => env.DB.prepare(insert).bind(orgId, ...fixture)));
 
@@ -186,14 +190,15 @@ test("metrics read compact card rows and preserve legacy grouping", async () => 
     },
   };
   const metrics = await orgMetrics(db, orgId);
-  expect(metrics).toMatchObject({ cards: 8, pending: 1, decided: 7, selfAddressed: 1, declineRate: 1 / 7 });
+  expect(metrics).toMatchObject({ cards: 10, pending: 1, decided: 9, selfAddressed: 1, declineRate: 1 / 9 });
   expect(metrics.bySource).toEqual([
-    { source: "You", count: 4 }, { source: true, count: 1 }, { source: "郵便 📬", count: 1 },
+    { source: "You", count: 6 }, { source: true, count: 1 }, { source: "郵便 📬", count: 1 },
     { source: ["last"], count: 1 }, { source: "x\0y", count: 1 },
   ]);
   expect(metrics.byAction).toEqual([
-    { action: "approved", count: 2 }, { action: 42, count: 1 }, { action: "decline", count: 1 },
+    { action: "approved", count: 3 }, { action: 42, count: 1 }, { action: "decline", count: 1 },
     { action: { ok: true }, count: 1 }, { action: true, count: 1 }, { action: "decided", count: 1 },
+    { action: "approve", count: 1 },
   ]);
   expect(cardRowsSize).toBeLessThan(4096);
 });

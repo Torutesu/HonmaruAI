@@ -65,20 +65,23 @@ export async function orgMetrics(db, orgId, { days = 14, aiDays = days, includeA
   // Keep JSON types for grouping. The invalid suffix catches JSON that SQLite
   // accepts by stopping at NUL. Fall back to JSON.parse for malformed data,
   // NUL keys that confuse path lookup, and duplicate keys (last value wins).
+  // Inspect the decision object as JSONB to avoid scanning the full card again.
   const { results } = await db
     .prepare(
       `SELECT recipient_user_id, sender_user_id, created_at, decided_at, status,
               CASE
                 WHEN typeof(data) = 'text' AND json_valid(data) AND NOT json_valid(data || '!')
-                  AND NOT EXISTS (
-                    SELECT 1 FROM json_each(data)
-                     WHERE key IN ('sourceApp', 'decision') OR instr(key, char(0))
-                     GROUP BY key HAVING COUNT(*) > 1 OR instr(key, char(0))
+                  AND (
+                    SELECT COUNT(*) FILTER (WHERE key = 'sourceApp') <= 1
+                       AND COUNT(*) FILTER (WHERE key = 'decision') <= 1
+                       AND COUNT(*) FILTER (WHERE instr(key, char(0))) = 0
+                      FROM json_each(data)
                   )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM json_each(data, '$.decision')
-                     WHERE key = 'action' OR instr(key, char(0))
-                     GROUP BY key HAVING COUNT(*) > 1 OR instr(key, char(0))
+                  AND (
+                    SELECT COUNT(*) FILTER (WHERE key = 'action') <= 1
+                       AND COUNT(*) FILTER (WHERE instr(key, char(0))) = 0
+                      FROM json_each(CASE WHEN json_type(data, '$.decision') = 'object'
+                                          THEN jsonb_extract(data, '$.decision') END)
                   )
                 THEN json_object('sourceApp', data -> '$.sourceApp',
                                  'decision', json_object('action', data -> '$.decision.action'))
