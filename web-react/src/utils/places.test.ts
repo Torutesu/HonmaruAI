@@ -42,6 +42,20 @@ describe('rankPlaces', () => {
     expect(views(rankPlaces([{ view: 'dm:r1', kind: 'person', name: 'Planning room' }], 'plannxng', [], 8, true))).toEqual([])
   })
 
+  it('skips the one-edit scan when neither half of the query occurs in the Room name', () => {
+    const rooms = [ch('planning'), ch('general')]
+    const splitCodePoints = vi.spyOn(Array, 'from')
+    try {
+      expect(views(rankPlaces(rooms, '#plannxng', [], 8, true))).toEqual(['b:planning'])
+      const scanned = splitCodePoints.mock.calls.map(([text]) => text)
+      expect(scanned.filter(text => text === 'plannxng')).toHaveLength(1)
+      expect(scanned).toContain('planning')
+      expect(scanned).not.toContain('general')
+    } finally {
+      splitCodePoints.mockRestore()
+    }
+  })
+
   it('reads a handle as well as a name, and an exact name first', () => {
     expect(views(rankPlaces(team, 'kenji', [])).slice(0, 1)).toEqual(['dm:r1'])
     expect(views(rankPlaces(team, '@hayao', []))).toEqual(['ag:7'])
