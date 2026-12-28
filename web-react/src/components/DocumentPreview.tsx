@@ -147,7 +147,12 @@ function PdfDocument({bytes,fit=false,size,currentUrl,onRetry}:PdfInput){
    for(let i=1;i<=Math.min(pdf.numPages,1000);i++){
     if(ticket!==searchSequence.current)return
     let text=texts.current.get(i)
-    if(text===undefined){const item=await pdf.getPage(i),content=await item.getTextContent();text=pdfTextRuns(content.items).text;texts.current.set(i,text)}
+    if(text===undefined){
+     const item=await pdf.getPage(i)
+     if(ticket!==searchSequence.current)return
+     const content=await item.getTextContent()
+     text=pdfTextRuns(content.items).text;texts.current.set(i,text)
+    }
     count+=text.length;if(count>10_000_000){limited=true;break}
     if(documentMatches(text,needle,1,true).length)found.push(i)
    }
