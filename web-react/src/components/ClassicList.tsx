@@ -69,17 +69,17 @@ import { countNewBelow, holdDelta, isAtBottom, isLooking, isNewSince, leavesGap,
 import { JumpToPresent, newBelowLabel } from './JumpToPresent'
 import { FollowingLog } from './FollowingLog'
 import { PaneResizer, PANE_MIN } from './PaneResizer'
-import { useT } from '../utils/i18n'
+import { snapshot as localeSnapshot, useT } from '../utils/i18n'
 import { useMembers, agentMentionables, agentsIn, mentionKind, mentionTarget } from '../utils/mentions'
 import type { AgentFace } from '../utils/mentions'
 import { meReader } from '../utils/mentionsMe'
 import { useMentionMenu, useMentionHighlight } from './MentionMenu'
-import { useCustomEmoji, loadCustomEmoji, customEmojiUrl } from '../utils/customEmoji'
+import { useCustomEmojiLookup, loadCustomEmoji, customEmojiUrl } from '../utils/customEmoji'
 import { messageContextEntries, messageMenuTriggers, type MessageMenuActions } from '../utils/messageMenu'
 import { rememberEmoji, useQuickReactions } from '../utils/emojiSearch'
 import { DailyReportDraft } from './DailyReport'
 import { RecurringAutomationOffer } from './RecurringAutomationOffer'
-import { MessageActions, CardActions, Reactions, EmojiPicker, EmojiPickerAt, EmojiGlyph, ComposerEmojiButton, FormatBar, bulletOnSpace, continueBlock, renderRich, LinkCards, SlashMenu, SchedulePicker, parseScheduleCommand, TypingLine, ReplyQuoteLine, ThreadReplyLine, ReplyingBar, UnsentNote } from './MessageParts'
+import { MessageActions, CardActions, Reactions, EmojiPicker, EmojiPickerAt, EmojiGlyph, ComposerEmojiButton, FormatBar, bulletOnSpace, continueBlock, RichMessageText, LinkCards, SlashMenu, SchedulePicker, parseScheduleCommand, TypingLine, ReplyQuoteLine, ThreadReplyLine, ReplyingBar, UnsentNote } from './MessageParts'
 import { heard as heardTyping, said, expire, nextExpiry as nextTypingExpiry, typistsIn, typedIn, stoppedIn, sendTyping } from '../utils/typing'
 import type { Typist, TypingEvent, Outgoing as TypingOut, Place, Signal } from '../utils/typing'
 import { quoteOf, refreshQuotes, displayedQuote, replySources, ReferenceReads, missingReplySource } from '../utils/replies'
@@ -419,7 +419,7 @@ export const ClassicList: React.FC<Props> = ({
   // message — live or loaded — names one not yet in the list: somebody just
   // added it. A name asked about once is not asked about again for a minute,
   // so text that only looks like :this: costs one request, not one a render.
-  useCustomEmoji()
+  const emojiUrl = useCustomEmojiLookup(api.orgId)
   const emojiAsked = useRef<Map<string, number>>(new Map())
   useEffect(() => { emojiAsked.current.clear(); void loadCustomEmoji(api.httpBase, api.sessionToken, api.orgId) }, [api.httpBase, api.sessionToken, api.orgId])
   const maybeNewEmoji = useCallback((text: string) => {
@@ -4239,20 +4239,27 @@ export const ClassicList: React.FC<Props> = ({
   }, [presence, hashes])
   // The same people by ref, for a channel's member list.
   const onlineRefs = useMemo(() => new Set(members.filter((m) => isOnline(m, onlineKeys)).map((m) => m.ref)), [members, onlineKeys])
+  // A sidebar activity update can rebuild the selected row without changing
+  // who can be mentioned in the conversation.
+  const mentionRoomView = current?.view || ''
+  const mentionRoomKind = current?.kind
+  const mentionRoomRefs = current?.refs
+  const mentionRoomPrivate = mentionRoomKind === 'channel' && Boolean(current?.private)
+  const mentionRoomMemberKeys = mentionRoomPrivate ? businesses.find((b) => b.slug === current?.slug)?.memberKeys : undefined
+  const mentionLocaleRevision = localeSnapshot()
   const withAI = useMemo(() => {
-    const view = current?.view || ''
     // Who is in the conversation being written in: everyone, in a public
     // channel; its people, in a private one, a group or a DM.
-    const privateKeys = current?.kind === 'channel' && current.private ? new Set(businesses.find((b) => b.slug === current.slug)?.memberKeys || []) : null
+    const privateKeys = mentionRoomPrivate ? new Set(mentionRoomMemberKeys) : null
     const inside = (m: (typeof mentionable)[number]) => {
       if (m.mine) return true
-      if (current?.kind === 'channel') return privateKeys ? Boolean(m.presence && privateKeys.has(m.presence)) : true
-      if (view.startsWith('dm:')) return view === `dm:${m.ref}`
-      if (current?.kind === 'group') return Boolean(current.refs?.includes(m.ref))
+      if (mentionRoomKind === 'channel') return privateKeys ? Boolean(m.presence && privateKeys.has(m.presence)) : true
+      if (mentionRoomView.startsWith('dm:')) return mentionRoomView === `dm:${m.ref}`
+      if (mentionRoomKind === 'group') return Boolean(mentionRoomRefs?.includes(m.ref))
       return true
     }
     const people = mentionable.map((m) => ({ ...m, online: Boolean(m.presence && onlineKeys.has(m.presence)), outside: privateKeys && !privateKeys.size ? false : !inside(m) }))
-    const here = agentMentionables(agentsIn(agents, view), mentionable)
+    const here = agentMentionables(agentsIn(agents, mentionRoomView), mentionable)
     const everyone = people.filter((m) => !m.outside && !m.mine).length
     const onlineHere = people.filter((m) => !m.outside && !m.mine && m.online).length
     return [
@@ -4265,7 +4272,7 @@ export const ClassicList: React.FC<Props> = ({
       ...userGroups.map((g) => ({ ref: `group:${g.handle}`, name: g.name, handle: g.handle, title: t('{n} people', { n: g.refs.length }) }) as (typeof mentionable)[number]),
       ...here,
     ]
-  }, [mentionable, userGroups, agents, current, businesses, onlineKeys, t])
+  }, [mentionable, userGroups, agents, mentionRoomView, mentionRoomKind, mentionRoomRefs, mentionRoomPrivate, mentionRoomMemberKeys, onlineKeys, t, mentionLocaleRevision])
   const mention = useMentionMenu(composer, draft, setDraft, withAI)
   const threadMention = useMentionMenu(threadComposer, threadDraft, setThreadDraft, withAI)
   // @names that reach somebody light up as they are typed. What sits over
@@ -4436,7 +4443,7 @@ export const ClassicList: React.FC<Props> = ({
   const membersRef = useRef(members)
   membersRef.current = members
   const myAvatar = members.find((m) => m.mine)?.avatarUrl || null
-  const memberByRef = (ref?: string | null) => (ref ? members.find((m) => m.ref === ref) : undefined)
+  const memberByRef = useCallback((ref?: string | null) => (ref ? members.find((m) => m.ref === ref) : undefined), [members])
   const memberOfLogin = (login?: string | null) => {
     const h = login ? hashes.get(login) : undefined
     return h ? members.find((x) => x.loginHash === h) : undefined
@@ -4636,11 +4643,11 @@ export const ClassicList: React.FC<Props> = ({
 
   /// Words as written, with Slack's formatting read back: lines kept,
   /// links clickable, @names marked.
-  const agentHandles = new Set(agents.map((a) => a.handle.normalize('NFKC').toLowerCase()))
+  const agentHandles = useMemo(() => new Set(agents.map((a) => a.handle.normalize('NFKC').toLowerCase())), [agents])
   // Only an @name that reaches somebody is drawn as a mention; one that
   // names nobody stays a word, so a typo reads as one.
   // A person's opens their card: the ref goes with it, for onMentionClick.
-  const richText = (text: string) => renderRich(text, (part) => {
+  const mentionClass = useCallback((part: string) => {
     const kind = mentionKind(part, withAI)
     if (!kind) return ''
     if (kind === 'ai') return 'slk-mention ai'
@@ -4652,9 +4659,9 @@ export const ClassicList: React.FC<Props> = ({
     const who = kind === 'person' ? memberByRef(mentionTarget(part, withAI)?.ref) : undefined
     if (who) return { className: 'slk-mention', ref: who.ref }
     return `slk-mention${kind === 'group' ? ' group' : ''}`
-  })
-  // Structured inline visuals are a Harness feature. Keep the Simple message
-  // renderer byte-for-byte on its existing rich-text path.
+  }, [withAI, agentHandles, readsMe, memberByRef])
+  const richText = (text: string) => <RichMessageText text={text} mentionClass={mentionClass} emojiUrl={emojiUrl} />
+  // Structured inline visuals are a Harness feature.
   const rich = (text: string, conversation?: string) => harness
     ? <MessageVisualText text={text} renderText={richText} api={api} conversation={conversation} />
     : richText(text)
