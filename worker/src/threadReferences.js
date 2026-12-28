@@ -1,6 +1,12 @@
 import { getMessage, threadReadable } from "./channels.js";
 import { filesFor, toFile } from "./files.js";
 
+const PAGE_SIZE = 20;
+const REPLY_SCAN_LIMIT = 512;
+// Every link recognized by the parser contains this literal. A hit only makes
+// a message a candidate.
+const APP_LINK_MARKER = "](#/apps/";
+
 // Only canonical internal app links in this workspace are references.
 export function referencedAppIds(text, orgId) {
   const ids = new Set();
@@ -13,19 +19,48 @@ export function referencedAppIds(text, orgId) {
   return [...ids];
 }
 
+function referenceCandidates(db, orgId, key, id, after) {
+  // The extra live reply marks where to resume if the scan budget runs out.
+  // Seek in row order inside this thread, including on attachment-free pages.
+  return db.prepare(`WITH boundary AS MATERIALIZED (
+    SELECT rowid AS position FROM channel_messages INDEXED BY idx_channel_thread_reference_scan
+    WHERE org_id=?1 AND channel=?2 AND parent_id=?3 AND deleted_at IS NULL AND rowid>?4
+    ORDER BY rowid LIMIT 1 OFFSET ${REPLY_SCAN_LIMIT}
+  ), messages AS (
+    SELECT rowid AS position, id, body FROM channel_messages
+    WHERE org_id=?1 AND channel=?2 AND id=?3 AND deleted_at IS NULL AND rowid>?4
+      AND rowid<=COALESCE((SELECT position FROM boundary), 9223372036854775807)
+    UNION ALL
+    SELECT rowid AS position, id, body FROM channel_messages INDEXED BY idx_channel_thread_reference_scan
+    WHERE org_id=?1 AND channel=?2 AND parent_id=?3 AND deleted_at IS NULL AND rowid>?4
+      AND rowid<=COALESCE((SELECT position FROM boundary), 9223372036854775807)
+  )
+  SELECT position, id, body, position IS (SELECT position FROM boundary) AS scan_boundary
+  FROM messages
+  WHERE position IS (SELECT position FROM boundary) OR instr(body, ?5)>0 OR EXISTS (
+    SELECT 1 FROM message_files f INDEXED BY idx_message_files
+    WHERE f.org_id=?1 AND f.channel=?2 AND f.message_id=messages.id
+  )
+  ORDER BY position LIMIT ${PAGE_SIZE + 1}`)
+    .bind(orgId, key, id, after, APP_LINK_MARKER).all();
+}
+
 // Scan messages in bounded pages, including the root and older replies that
 // the conversation UI has not loaded. An empty reference page can have a cursor.
-export async function threadReferences(db, orgId, key, id, userId, after = null) {
+export async function threadReferences(db, orgId, key, id, userId, after = null, { skipEmpty = false } = {}) {
   if (after !== null && (!/^\d{1,15}$/.test(after) || !Number.isSafeInteger(Number(after))))
     return { error: "Invalid reference cursor.", status: 400 };
   const root = await getMessage(db, orgId, id);
   if (!await threadReadable(db, orgId, root, key))
     return { error: "No such thread.", status: 404 };
-  const { results = [] } = await db.prepare(`SELECT rowid AS position, id, body FROM channel_messages
+  const position = Number(after || 0);
+  const { results = [] } = await (skipEmpty ? referenceCandidates(db, orgId, key, id, position)
+    : db.prepare(`SELECT rowid AS position, id, body FROM channel_messages
     WHERE org_id=?1 AND channel=?2 AND (id=?3 OR parent_id=?3)
-      AND deleted_at IS NULL AND rowid>?4 ORDER BY rowid LIMIT 21`)
-    .bind(orgId, key, id, Number(after || 0)).all();
-  const messages = results.slice(0, 20);
+      AND deleted_at IS NULL AND rowid>?4 ORDER BY rowid LIMIT ${PAGE_SIZE + 1}`)
+      .bind(orgId, key, id, position).all());
+  const boundary = results.at(-1)?.scan_boundary ? results.pop() : null;
+  const messages = results.slice(0, PAGE_SIZE);
   const wanted = [...new Set(messages.flatMap(m => referencedAppIds(m.body, orgId)))];
   const apps = [];
   for (let i = 0; i < wanted.length; i += 80) {
@@ -48,6 +83,8 @@ export async function threadReferences(db, orgId, key, id, userId, after = null)
   return {
     apps: wanted.flatMap(id => apps.filter(app => app.id === id)),
     files,
-    nextCursor: results.length > 20 ? String(messages.at(-1).position) : null,
+    // Resume just before the first unscanned reply, even on empty pages.
+    nextCursor: boundary ? String(boundary.position - 1)
+      : results.length > PAGE_SIZE ? String(messages.at(-1).position) : null,
   };
 }

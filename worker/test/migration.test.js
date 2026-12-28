@@ -216,6 +216,12 @@ test("thread paging indexes are created after upgrading a pre-thread messages ta
   expect(index.sql).toContain("WHERE deleted_at IS NULL");
   const plan = await env.DB.prepare("EXPLAIN QUERY PLAN SELECT id FROM channel_messages WHERE org_id='legacy-org' AND parent_id='legacy-root' AND deleted_at IS NULL ORDER BY created_at DESC,rowid DESC LIMIT 51").all();
   expect(plan.results.map(row => row.detail).join(' ')).toContain('idx_channel_thread_page');
+  const referencesPlan = await env.DB.prepare(`EXPLAIN QUERY PLAN SELECT rowid
+    FROM channel_messages INDEXED BY idx_channel_thread_reference_scan
+    WHERE org_id='legacy-org' AND channel='b:general' AND parent_id='legacy-root'
+      AND deleted_at IS NULL AND rowid>0 ORDER BY rowid LIMIT 1 OFFSET 512`).all();
+  expect(referencesPlan.results.map(row => row.detail).join(' ')).toContain('idx_channel_thread_reference_scan');
+  expect(referencesPlan.results.map(row => row.detail).join(' ')).not.toContain('TEMP B-TREE');
 });
 
 test("adding webhook execution attribution preserves existing teammate runs", async () => {

@@ -2691,7 +2691,8 @@ export async function handleChannels(request, env, url, { route, after }) {
     const ctx = await inChannel(env, request, { orgId, channel: url.searchParams.get("channel") });
     if (ctx.denied) return ctx.denied;
     const result = await threadReferences(env.DB, orgId, ctx.resolved.key,
-      url.searchParams.get("messageId") || "", ctx.who.user.github_id, url.searchParams.get("after"));
+      url.searchParams.get("messageId") || "", ctx.who.user.github_id, url.searchParams.get("after"),
+      { skipEmpty: url.searchParams.get("skipEmpty") === "1" });
     return result.error ? json({ message: result.error }, result.status) : json(result);
   }
 
