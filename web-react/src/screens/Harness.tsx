@@ -8,7 +8,7 @@ import { AppRowActions } from '../components/AppRowActions'
 import {AppDataMenu} from '../components/AppDataMenu'
 import {AppDataCell,relationOptionLabel,type RelationEntity} from '../components/AppDataCell'
 import {csvText, downloadCsv, downloadXlsx, serializeRowsToXlsx} from '../utils/csvExport'
-import {displayLayout, fitTableColumns, isSystemColumn, systemCellText, systemDateFormatter, nextColumnSort} from '../utils/systemColumns'
+import {displayLayout, fitTableColumns, isSystemColumn, isSystemTimestamp, systemCellText, systemDateFormatter, nextColumnSort} from '../utils/systemColumns'
 import { ColumnResize } from '../components/ColumnResize'
 import { PersonalViewControls } from '../components/PersonalViewControls'
 import type { PersonalViews } from '../utils/harness'
@@ -677,6 +677,10 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   }
   const addRow = () => setCreating(true)
 
+  const gridDateFormatter = section === 'data' && view.type === 'table' && shownRows.length && displayColumns.some(column => isSystemTimestamp(column.id))
+    ? searchDateFormatter ?? systemDateFormatter()
+    : undefined
+
   return (
     <Shell
       className={`hx-resource-screen hx-app-detail${chatOpen?' hx-app-with-chat':''}${fullscreen?' hx-app-fullscreen':''}`}
@@ -780,7 +784,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
               {group.rows.map((row) => (
                 <tr key={row.id} data-row={row.id}>
                   {displayColumns.map((c,i) => (
-                    <td key={c.id}><AppDataCell column={c} value={row.values[c.id]} displayValue={isSystemColumn(c.id)?systemCellText(row,c.id):displayCellText(c,row.values[c.id])} title={isSystemColumn(c.id)?c.id==='$row.id'?row.id:c.id==='$row.createdAt'?row.createdAt:row.updatedAt:undefined} editable={!isSystemColumn(c.id)} relationEntities={relationEntities} members={recordMembers} width={tableSizing.widths[c.id]} wrap={layout.wrapText===true} onSave={v=>save(row,c,v)}/>{i===displayColumns.length-1&&<AppRowActions label={displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'} actionsLabel={t('Actions')} openLabel={`${displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'}の詳細を開く`} deleteLabel={t('Delete row')} onOpen={()=>setEditingRecord(row)} onDelete={()=>setDeletingRecord({api,appId,tableId:table.id,id:row.id,updatedAt:row.updatedAt,label:displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'})} deleteDisabled={busy===`del:${row.id}`}/>}</td>
+                    <td key={c.id}><AppDataCell column={c} value={row.values[c.id]} displayValue={isSystemColumn(c.id)?systemCellText(row,c.id,gridDateFormatter):displayCellText(c,row.values[c.id])} title={isSystemColumn(c.id)?c.id==='$row.id'?row.id:c.id==='$row.createdAt'?row.createdAt:row.updatedAt:undefined} editable={!isSystemColumn(c.id)} relationEntities={relationEntities} members={recordMembers} width={tableSizing.widths[c.id]} wrap={layout.wrapText===true} onSave={v=>save(row,c,v)}/>{i===displayColumns.length-1&&<AppRowActions label={displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'} actionsLabel={t('Actions')} openLabel={`${displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'}の詳細を開く`} deleteLabel={t('Delete row')} onOpen={()=>setEditingRecord(row)} onDelete={()=>setDeletingRecord({api,appId,tableId:table.id,id:row.id,updatedAt:row.updatedAt,label:displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'})} deleteDisabled={busy===`del:${row.id}`}/>}</td>
                   ))}
 
                 </tr>
