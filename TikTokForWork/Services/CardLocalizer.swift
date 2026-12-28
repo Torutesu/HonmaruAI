@@ -25,11 +25,14 @@ enum CardLocalizer {
     static func request(for cards: [DecisionCard], language: String, orgId: String, base: URL) async {
         let lang = primary(language)
         guard !orgId.isEmpty, let token = SessionStore.sessionToken, !token.isEmpty else { return }
-        let needing = cards.filter { card in
-            guard card.translation(for: lang) == nil, !asked.contains("\(card.id)|\(lang)") else { return false }
-            guard let own = CardLocalizer.language(of: card) else { return false }
-            return own != lang
-        }.prefix(8)
+        // Select the whole batch before another Feed task can update `asked` during a request.
+        var needing: [DecisionCard] = []
+        for card in cards {
+            guard card.translation(for: lang) == nil, !asked.contains("\(card.id)|\(lang)") else { continue }
+            guard let own = CardLocalizer.language(of: card), own != lang else { continue }
+            needing.append(card)
+            if needing.count == 8 { break }
+        }
         for card in needing {
             asked.insert("\(card.id)|\(lang)")
             let path = "cards/\(card.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? card.id)/localize"
