@@ -73,3 +73,8 @@ it('keeps older loaded pages until a gap requires starting from the latest page'
   expect(mergeLatestMessages(rows, [rows[2]], rows, false, false)).toEqual(rows)
   expect(mergeLatestMessages(rows, [rows[2]], rows, true, false)).toEqual([rows[2]])
 })
+it('keeps earlier rows on the same timestamp as the latest page boundary', () => {
+  const first = message('1'), second = { ...message('2'), createdAt: first.createdAt }, third = message('3')
+  const rows = [first, second, third]
+  expect(mergeLatestMessages(rows, [second, third], rows, false, false)).toEqual(rows)
+})

@@ -33,6 +33,8 @@ import { harnessApi, type AppConversation } from '../utils/harness'
 import { HarnessRoomResources } from './HarnessRoomResources'
 import { closedThreadView, type ThreadSnapshot } from '../utils/threadMessageCache'
 import { channelMessageCache, mergeLatestMessages } from '../utils/channelMessageCache'
+import { desktopApp } from '../utils/desktop'
+import { LONG_ABSENCE_MS } from '../utils/resync'
 import { reconcileMessage } from '../utils/messageState'
 import { ReadGuard } from '../utils/readGuard'
 import { mergeInboxRows, trackInboxRead, useReplyInboxUpdates } from '../utils/replyInboxUpdates'
@@ -451,8 +453,12 @@ export const ClassicList: React.FC<Props> = ({
     const before = referenceReads.current.begin()
     const identity = referenceIdentityRef.current
     const accountCurrent = translationFence()
-    return (list: ChannelMessage[]) => {
-      if (accountCurrent() && referenceIdentityRef.current === identity) referenceReads.current.apply(before, list)
+    return (list: ChannelMessage[], history = false) => {
+      if (!accountCurrent() || referenceIdentityRef.current !== identity) return list
+      const references = referenceReads.current
+      const page = history ? references.protectHistory(before, list) : list
+      references.apply(before, page)
+      return page
     }
   }
   const authHeaders = useMemo(() => ({ 'x-session-token': api.sessionToken }), [api.sessionToken])
@@ -1824,32 +1830,41 @@ export const ClassicList: React.FC<Props> = ({
   // Whether there is more above what is loaded, per conversation: the
   // Worker's `more`, or, from one that does not say, a full page of PAGE.
   const [more, setMore] = useState<Record<string, boolean>>(() => ({ ...messageCache.more }))
+  const loadingOlder = useRef<{ channel: string; controller: AbortController } | null>(null)
   useEffect(() => {
     cacheScope.current = messageCache
     // Events are not received by this component while it is unmounted.
-    return () => { cacheScope.current = null; messageCache.invalidate() }
+    return () => {
+      cacheScope.current = null
+      loadingOlder.current?.controller.abort()
+      messageCache.invalidate()
+    }
   }, [messageCache])
   useEffect(() => { messageCache.remember(messages, more) }, [messageCache, messages, more])
   const PAGE = 150
+  const passiveRows = useRef(new WeakSet<ChannelMessage>())
   /// The newest page, laid over what is loaded rather than in place of it:
   /// it is read again on every answer from the AI and after a reconnect, and
   /// replacing took away the older pages somebody had scrolled up to read.
   /// Whether there is more above stays loadOlder's to say once those are
   /// loaded; only a hole too big to join starts again from the page.
-  const loadMessages = useCallback((channel: string, force = true) => messageCache.load(channel, async (isCurrent) => {
+  const loadMessages = useCallback((channel: string, force = true, returnedAt?: number) => messageCache.load(channel, async (isCurrent, signal) => {
     const before = messagesRef.current[channel] || []
     const readReferences = referenceRead()
-    return fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}`, { headers: authHeaders })
+    return fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}`, { headers: authHeaders, signal })
       .then((r) => {
         // The server's own share of the read, apart from the network's (#845).
         const server = r.ok ? serverTotal(r) : null
         if (server !== null) perfSample('read.server', server)
         if ([401, 403, 404].includes(r.status) && isCurrent() && cacheScope.current === messageCache) {
           messageCache.forget(channel)
+          if (loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
+          if (shownNow.current.threadChannel === channel) setThread(null)
           readReferences([...referenceUpdates.current.values()].filter(m => m.channel === channel).map(m => missingReplySource(m.id, channel)))
           setReplyingTo(prev => prev?.view === channel ? { ...prev, quote: { ...prev.quote, deleted: true, source: undefined, excerpt: '' } } : prev)
           setThreadReplying(prev => prev?.quote.source?.channel === channel ? { ...prev, quote: { ...prev.quote, deleted: true, source: undefined, excerpt: '' } } : prev)
           setMessages((prev) => { const next = { ...prev }; delete next[channel]; return next })
+          setMore((prev) => ({ ...prev, [channel]: false }))
         }
         return r.ok ? r.json() : null
       })
@@ -1857,39 +1872,52 @@ export const ClassicList: React.FC<Props> = ({
         if (!data || !isCurrent() || cacheScope.current !== messageCache) return false
         // What is still on its way, or did not go, is only here: kept —
         // and what did not go before this page loaded, back where it was.
-        const page = (data.messages || []) as ChannelMessage[]
-        readReferences(page)
+        const snapshot = (data.messages || []) as ChannelMessage[]
         const had = messagesRef.current[channel]
+        const gap = leavesGap(had, snapshot, PAGE)
+        // Keep the loaded pages if the latest page can't join them while
+        // the reader is scrolled up or has moved to a different Room.
+        if (returnedAt !== undefined && gap && (shownNow.current.view !== channel || !pinned.current)) return false
+        const page = readReferences(snapshot, true)
+        const hasMore = hasOlder(data, PAGE)
+        if (returnedAt !== undefined) {
+          // A post from another device is history, even when it is mine.
+          for (const row of page) passiveRows.current.add(row)
+          if (gap && loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
+        }
         const back = heldFor(channel, undefined, page)
-        setMessages((prev) => ({ ...prev, [channel]: withHeld(mergeLatestMessages(prev[channel] || [], page, before, leavesGap(prev[channel], page, PAGE), !hasOlder(data, PAGE)), back) }))
-        if (!hasOlder(data, PAGE) || leavesGap(had, page, PAGE) || !reachesPast(had, page)) setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
+        setMessages((prev) => ({
+          ...prev,
+          [channel]: withHeld(mergeLatestMessages(prev[channel] || [], page, before, gap, !hasMore)
+            .filter(m => !m.deleted || (!m.parentId && m.replyCount)), back),
+        }))
+        if (!hasMore || gap || !reachesPast(had, snapshot)) setMore((prev) => ({ ...prev, [channel]: hasMore }))
         maybeNewEmoji(page.map((m) => `${m.body || ''} ${(m.reactions || []).map((r) => r.emoji).join(' ')}`).join(' '))
         return true
       })
       .catch(() => false) // Keep cached messages visible offline; failed loads may retry.
-  }, force), [api.httpBase, api.orgId, authHeaders, maybeNewEmoji, messageCache])
+  }, force, returnedAt), [api.httpBase, api.orgId, authHeaders, maybeNewEmoji, messageCache])
   // Scrolled to the top: the page before, kept in place as it arrives.
-  const loadingOlder = useRef(false)
   const [olderFor, setOlderFor] = useState<string | null>(null)
   const keepScroll = useRef<number | null>(null)
   const loadOlder = useCallback(async (channel: string) => {
     const list = messagesRef.current[channel]
     if (loadingOlder.current || !list?.length || !more[channel]) return
-    loadingOlder.current = true
+    const controller = new AbortController()
+    loadingOlder.current = { channel, controller }
     setOlderFor(channel)
     const readReferences = referenceRead()
     try {
-      const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders })
+      const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders, signal: controller.signal })
       const data = res.ok ? await res.json() : null
-      if (!data) return
-      const older = (data.messages || []) as ChannelMessage[]
-      readReferences(older)
+      if (!data || controller.signal.aborted || cacheScope.current !== messageCache) return
+      const older = readReferences(data.messages || [], true).filter(m => !m.deleted || (!m.parentId && m.replyCount))
       // A place is kept only for a page that puts something above. One that
       // adds nothing (the conversation had exactly a page) changes no length,
       // and the place kept would be used by whatever arrived next — a jump
       // back up to where the older page was asked for.
       const had = new Set(list.map((m) => m.id))
-      if (older.some((m) => !had.has(m.id))) keepScroll.current = logRef.current ? logRef.current.scrollHeight - logRef.current.scrollTop : null
+      if (shownNow.current.view === channel && older.some((m) => !had.has(m.id))) keepScroll.current = logRef.current ? logRef.current.scrollHeight - logRef.current.scrollTop : null
       setMessages((prev) => {
         const cur = prev[channel] || []
         const known = new Set(cur.map((m) => m.id))
@@ -1897,10 +1925,10 @@ export const ClassicList: React.FC<Props> = ({
       })
       setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
     } catch { /* try again on the next scroll */ } finally {
-      loadingOlder.current = false
+      loadingOlder.current = null
       setOlderFor(null)
     }
-  }, [api.httpBase, api.orgId, authHeaders, more])
+  }, [api.httpBase, api.orgId, authHeaders, messageCache, more])
   useEffect(() => { if (view) void loadMessages(view, false) }, [view, loadMessages])
   /// A conversation read before it is opened (#273): pointed at in the
   /// sidebar, or waiting unread. Opening it then draws what is kept at once
@@ -2698,6 +2726,25 @@ export const ClassicList: React.FC<Props> = ({
   // Which conversation is on screen, for the sound a new message makes.
   const openView = !special ? (current?.view || null) : null
   useEffect(() => { setOpenView(openView); return () => { setOpenView(null) } }, [openView])
+  useEffect(() => {
+    if (!openView?.startsWith('b:') || desktopApp()) return
+    let hiddenAt: number | null = null
+    const onVisibility = () => {
+      const now = Date.now()
+      if (document.visibilityState !== 'visible') {
+        hiddenAt ??= now
+        return
+      }
+      const away = hiddenAt === null ? 0 : now - hiddenAt
+      hiddenAt = null
+      // Let Dashboard handle long sleeps. A shorter sleep can strand an
+      // apparently open socket until the next heartbeat.
+      if (away >= 15_000 && away <= LONG_ABSENCE_MS && navigator.onLine) void loadMessages(openView, true, now)
+    }
+    onVisibility()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [openView, loadMessages])
   const [laterItems, setLaterItems] = useState<Array<{ id: string; remindAt: string | null; remindedAt: string | null; message: ChannelMessage }> | null>(null)
   // Marked done here: kept out of the list even when a load that began
   // before the Done lands after it.
@@ -3269,8 +3316,8 @@ export const ClassicList: React.FC<Props> = ({
   const messagesRef = useRef(messages)
   messagesRef.current = messages
   /// Where you are now, for a send that answers after you may have moved on.
-  const shownNow = useRef({ view: openView, thread: threadOpenParent })
-  shownNow.current = { view: openView, thread: threadOpenParent }
+  const shownNow = useRef({ view: openView, thread: threadOpenParent, threadChannel: thread?.channel })
+  shownNow.current = { view: openView, thread: threadOpenParent, threadChannel: thread?.channel }
   /// What is in the boxes now — words, and files going with them — for an
   /// answer that comes after more may have been written.
   const boxes = useRef({ draft, thread: threadDraft, files: uploads.items.length, threadFiles: threadUploads.items.length })
@@ -4309,7 +4356,7 @@ export const ClassicList: React.FC<Props> = ({
     const newest = list[list.length - 1]
     const last = followed.current
     const opened = last.el !== el || last.key !== current?.key
-    const newestIsMine = Boolean(newest?.mine && newest.createdAt > last.newestAt)
+    const newestIsMine = Boolean(newest?.mine && newest.createdAt > last.newestAt && !passiveRows.current.has(newest))
     followed.current = { el, key: current?.key, newestAt: newest?.createdAt || '' }
     const restoring = keepScroll.current !== null
     if (shouldFollow({ opened, atBottom: pinned.current, restoring, newestIsMine })) {

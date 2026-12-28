@@ -18,7 +18,9 @@ export function reconnectWatch(): (connected: boolean) => boolean {
 /// Visible again after long enough hidden for the socket to have slept
 /// through things: a closed lid, a locked phone, a tab left behind. A glance
 /// at another tab is not. Timed from when it first went hidden.
-export function wakeWatch(longMs = 60_000): (visible: boolean, now: number) => boolean {
+export const LONG_ABSENCE_MS = 60_000
+
+export function wakeWatch(longMs = LONG_ABSENCE_MS): (visible: boolean, now: number) => boolean {
   let hiddenAt: number | null = null
   return (visible, now) => {
     if (!visible) {
