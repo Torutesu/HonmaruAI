@@ -152,6 +152,7 @@ function PdfDocument({bytes,fit=false,size,currentUrl,onRetry}:PdfInput){
      if(ticket!==searchSequence.current)return
      const content=await item.getTextContent()
      text=pdfTextRuns(content.items).text;texts.current.set(i,text)
+     if(ticket!==searchSequence.current)return
     }
     count+=text.length;if(count>10_000_000){limited=true;break}
     if(documentMatches(text,needle,1,true).length)found.push(i)
