@@ -7,6 +7,7 @@ import { refreshQuotes } from './replies'
 export type ThreadSnapshot = { parent: ChannelMessage; replies: ChannelMessage[]; more?: boolean; nextCursor?: string | null }
 type ReadPage = (before?: string) => Promise<{ status: number; data: ThreadSnapshot | null }>
 export type ThreadResult = ThreadSnapshot | 'denied' | 'obsolete' | null
+type PendingRead = { promise: Promise<ThreadResult>; changes: Map<string, ChannelMessage> }
 const FRESH_MS = 60_000
 const keyOf = (channel: string, parentId: string) => JSON.stringify([channel, parentId])
 
@@ -24,7 +25,8 @@ function changed(snapshot: ThreadSnapshot, message: ChannelMessage): ThreadSnaps
 // share both the snapshot and the request; only visits mark a thread read.
 export class ThreadMessageCache {
   private entries = new Map<string, { snapshot: ThreadSnapshot; at: number }>()
-  private pending = new Map<string, { promise: Promise<ThreadResult>; changes: Map<string, ChannelMessage> }>()
+  private pending = new Map<string, PendingRead>()
+  private links = new Map<string, PendingRead>()
   private generation = 0
   private lifetime = 0
   get(channel: string, parentId: string): ThreadSnapshot | undefined { return this.entries.get(keyOf(channel, parentId))?.snapshot }
@@ -43,8 +45,10 @@ export class ThreadMessageCache {
   change(message: ChannelMessage) {
     const key = keyOf(message.channel, message.parentId || message.id)
     // Includes deletions during a first prefetch, before any snapshot exists.
-    const changes = this.pending.get(key)?.changes
-    if (changes) changes.set(message.id, reconcileMessage(changes.get(message.id), message))
+    for (const reads of [this.pending, this.links]) {
+      const changes = reads.get(key)?.changes
+      if (changes) changes.set(message.id, reconcileMessage(changes.get(message.id), message))
+    }
     const entry = this.entries.get(key)
     if (!entry) return
     const snapshot = changed(entry.snapshot, message)
@@ -60,6 +64,12 @@ export class ThreadMessageCache {
     this.invalidate()
     this.entries.clear()
     this.pending.clear()
+    this.links.clear()
+  }
+  forgetChannel(channel: string) {
+    for (const reads of [this.entries, this.pending, this.links]) {
+      for (const key of reads.keys()) if (JSON.parse(key)[0] === channel) reads.delete(key)
+    }
   }
   load(channel: string, parentId: string, fetchThread: ReadPage, force = false): Promise<ThreadResult> {
     return this.read(channel, parentId, fetchThread, force, false)
@@ -67,24 +77,38 @@ export class ThreadMessageCache {
   loadOlder(channel: string, parentId: string, fetchThread: ReadPage): Promise<ThreadResult> {
     return this.read(channel, parentId, fetchThread, true, true)
   }
-  private read(channel: string, parentId: string, fetchThread: ReadPage, force: boolean, older: boolean): Promise<ThreadResult> {
+  // A link needs a fresh permission-checked page. A prior hover or reconnect
+  // may have started before the link and may read much more than its first page.
+  loadForLink(channel: string, parentId: string, fetchThread: ReadPage, signal: AbortSignal): Promise<ThreadResult> {
+    return this.read(channel, parentId, fetchThread, true, false, signal)
+  }
+  private read(channel: string, parentId: string, fetchThread: ReadPage, force: boolean, older: boolean, signal?: AbortSignal): Promise<ThreadResult> {
     const key = keyOf(channel, parentId)
-    const active = this.pending.get(key)
-    if (active) return active.promise
+    const reads = signal ? this.links : this.pending
+    const active = reads.get(key)
+    if (active && !signal) return active.promise
     const kept = this.get(channel, parentId)
     if (older && !kept?.nextCursor) return Promise.resolve(kept || null)
     if (!force && this.fresh(channel, parentId)) return Promise.resolve(kept!)
     const lifetime = this.lifetime
+    const request: PendingRead = { promise: null as unknown as Promise<ThreadResult>, changes: new Map() }
+    const current = () => lifetime === this.lifetime && reads.get(key) === request && !signal?.aborted
     const failed = () => { const entry = this.entries.get(key); if (entry) entry.at = -Infinity; return null }
-    const request = { promise: null as unknown as Promise<ThreadResult>, changes: new Map<string, ChannelMessage>() }
+    const deny = () => {
+      this.entries.delete(key)
+      // A concurrent read may still return content authorized before this denial.
+      const concurrent = signal ? this.pending : this.links
+      concurrent.delete(key)
+      return 'denied' as const
+    }
     request.promise = Promise.resolve().then(async (): Promise<ThreadResult> => {
-      while (lifetime === this.lifetime) {
+      while (current()) {
         const generation = this.generation
         request.changes.clear()
         // Reconnect reads through the oldest displayed row, filling any offline
         // gap and removing deleted rows only inside the range actually reread.
         const baseline = this.get(channel, parentId)
-        const oldest = !older && baseline?.more !== undefined ? baseline.replies[0] : undefined
+        const oldest = !signal && !older && baseline?.more !== undefined ? baseline.replies[0] : undefined
         let cursor = older ? baseline?.nextCursor || undefined : undefined
         let snapshot: ThreadSnapshot | undefined
         const visited = new Set<string>()
@@ -92,10 +116,10 @@ export class ThreadMessageCache {
         do {
           let response
           pages += 1
-          try { response = await fetchThread(cursor) } catch { return lifetime === this.lifetime ? failed() : 'obsolete' }
-          if (lifetime !== this.lifetime) return 'obsolete'
+          try { response = await fetchThread(cursor) } catch { return current() ? failed() : 'obsolete' }
+          if (!current()) return 'obsolete'
           if (generation !== this.generation) break
-          if ([401, 403, 404, 410].includes(response.status) || (response.data?.parent?.deleted && !response.data.parent.replyCount)) { this.entries.delete(key); return 'denied' }
+          if ([401, 403, 404, 410].includes(response.status) || (response.data?.parent?.deleted && !response.data.parent.replyCount)) return deny()
           const data = response.data
           if (response.status < 200 || response.status >= 300 || !data?.parent || data.parent.id !== parentId || data.parent.channel !== channel) return failed()
           if (data.replies != null && !Array.isArray(data.replies)) return failed()
@@ -106,7 +130,11 @@ export class ThreadMessageCache {
           cursor = data.nextCursor!
           visited.add(cursor)
         } while (cursor)
-        if (generation !== this.generation) { older = false; continue }
+        if (generation !== this.generation) {
+          if (signal) return 'obsolete'
+          older = false
+          continue
+        }
         if (!snapshot) return failed()
         // A refresh through what was on screen (a reconnect): how many pages it took (#845).
         if (oldest) perfSample('thread.pages', pages)
@@ -118,15 +146,15 @@ export class ThreadMessageCache {
         // any of the page reads, including before the first snapshot exists.
         for (const message of request.changes.values()) {
           snapshot = changed(snapshot, message)
-          if (!snapshot) { this.entries.delete(key); return 'denied' }
+          if (!snapshot) return deny()
         }
         this.remember(channel, snapshot.parent, snapshot.replies, !older)
         this.entries.get(key)!.snapshot = snapshot
         return snapshot
       }
       return 'obsolete'
-    }).finally(() => { if (this.pending.get(key) === request) this.pending.delete(key) })
-    this.pending.set(key, request)
+    }).finally(() => { if (reads.get(key) === request) reads.delete(key) })
+    reads.set(key, request)
     return request.promise
   }
 }

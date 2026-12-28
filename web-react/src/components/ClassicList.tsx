@@ -284,6 +284,8 @@ const AHEAD_GAP_MS = 400
 /// A thread you are in: its first message, the last replies, how many.
 interface ThreadItem { parent: ChannelMessage; replies: ChannelMessage[]; replyCount: number; lastReplyAt: string; unread: boolean }
 /// Your sidebar's own arrangement.
+type MessageLink = { controller: AbortController; view?: string; pane?: number }
+type JumpTarget = { view: string; id: string; parentId?: string | null; link?: MessageLink }
 interface SidebarLayout { starred: string[]; sections: Array<{ id: string; name: string; views: string[]; collapsed?: boolean }>; order?: string[] }
 /// A group of the sidebar as it is drawn: its conversations, and what goes
 /// around them.
@@ -915,7 +917,16 @@ export const ClassicList: React.FC<Props> = ({
   const linkedRoute = useRef<string|null>(null)
   const localThreadRoute = useRef<{hash:string;client:unknown}|null>(null)
   const pendingLinkedThread = useRef<{view:string;id:string}|null>(null)
-  const forgetWanted = () => {
+  const messageLink = useRef<MessageLink | null>(null)
+  const cancelMessageLink = () => {
+    const link = messageLink.current
+    if (!link) return
+    link.controller.abort()
+    if (link.pane === threadAsk.current) setThread(null)
+    else messageLink.current = null
+  }
+  const forgetWanted = (keepMessageLink = false) => {
+    if (!keepMessageLink) cancelMessageLink()
     linkedIntent.current++;pendingLinkedThread.current=null;localThreadRoute.current=null
     if(linkedRoute.current && location.hash===linkedRoute.current){history.replaceState(history.state,'','#/list');window.dispatchEvent(new HashChangeEvent('hashchange'))}
     linkedRoute.current=null
@@ -927,8 +938,9 @@ export const ClassicList: React.FC<Props> = ({
   // the list puts up by itself — on a laptop, the first with something
   // waiting — is not somewhere you went, and ⌘K does not remember it.
   const chosenKey = useRef<string | null>(null)
-  const choose = (key: string | null, keepSource = false) => {
-    if(keepSource)wantedView.current=null;else forgetWanted()
+  const choose = (key: string | null, keepSource = false, keepMessageLink = false) => {
+    if (keepSource) { wantedView.current = null; cancelMessageLink() }
+    else forgetWanted(keepMessageLink)
     chosenKey.current = key
     setActivityOpen(false)
     setLaterOpen(false)
@@ -1190,12 +1202,12 @@ export const ClassicList: React.FC<Props> = ({
   }, [activityOpen, activityItems, activityTab, markActivitySeen])
   // A place to go to inside a conversation, once it has loaded: a message,
   // or a reply in a thread.
-  const pendingJump = useRef<{ view: string; id: string; parentId?: string | null } | null>(null)
-  const openAt = (target: { view: string; id: string; parentId?: string | null }) => {
+  const pendingJump = useRef<JumpTarget | null>(null)
+  const openAt = (target: JumpTarget) => {
     const th = everything.find((x) => x.view === target.view)
     if (!th) return
     pendingJump.current = target
-    choose(th.key)
+    choose(th.key, false, Boolean(target.link))
     setTick((n) => n + 1)
   }
   const [tick, setTick] = useState(0)
@@ -1845,6 +1857,8 @@ export const ClassicList: React.FC<Props> = ({
         const server = r.ok ? serverTotal(r) : null
         if (server !== null) perfSample('read.server', server)
         if ([401, 403, 404].includes(r.status) && isCurrent() && cacheScope.current === messageCache) {
+          if (messageLink.current?.view === channel) cancelMessageLink()
+          messageCache.threads.forgetChannel(channel)
           messageCache.forget(channel)
           readReferences([...referenceUpdates.current.values()].filter(m => m.channel === channel).map(m => missingReplySource(m.id, channel)))
           setReplyingTo(prev => prev?.view === channel ? { ...prev, quote: { ...prev.quote, deleted: true, source: undefined, excerpt: '' } } : prev)
@@ -1911,14 +1925,14 @@ export const ClassicList: React.FC<Props> = ({
   }, [view, loadMessages])
   /// A thread's replies, the same way: kept for when it is opened, from
   /// Threads, Activity or its "replies" line.
-  const readThreadPage = useCallback(async (channel: string, parentId: string, before?: string) => {
+  const readThreadPage = useCallback(async (channel: string, parentId: string, before?: string, signal?: AbortSignal) => {
     if (cacheScope.current !== messageCache) return { status: 0, data: null }
     const readReferences = referenceRead()
     const query = new URLSearchParams({ orgId: api.orgId, channel, messageId: parentId, limit: '50' })
     if (before) query.set('before', before)
-    const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders })
+    const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders, signal })
     const data = response.ok ? await response.json() : null
-    if (data?.parent) readReferences([data.parent, ...(data.replies || [])])
+    if (!signal?.aborted && data?.parent) readReferences([data.parent, ...(data.replies || [])])
     return { status: response.status, data }
   }, [api.httpBase, api.orgId, authHeaders, messageCache])
   const loadThread = useCallback((channel: string, parentId: string, force = false) => messageCache.threads.load(channel, parentId, before => readThreadPage(channel, parentId, before), force), [messageCache, readThreadPage])
@@ -2835,7 +2849,16 @@ export const ClassicList: React.FC<Props> = ({
   const threadAsk = useRef(0)
   const threadOwner = useRef(messageCache)
   const setThread = useCallback((next: React.SetStateAction<typeof thread>) => {
-    if (next === null) threadAsk.current += 1
+    if (next === null) {
+      const link = messageLink.current
+      if (link?.pane === threadAsk.current) {
+        link.controller.abort()
+        messageLink.current = null
+        referenceAsk.current++
+        setThreadReference(null)
+      }
+      threadAsk.current++
+    }
     setThreadPane(next)
   }, [])
   // The thread as it stands — replies sent, edited, arrived live — kept for
@@ -3499,33 +3522,42 @@ export const ClassicList: React.FC<Props> = ({
       : { ...previous, loadingOlder: false, olderFailed: true } : previous)
     if (result && log && anchor) requestAnimationFrame(() => { if (log.isConnected && ask === threadAsk.current) log.scrollTop = anchor.top + log.scrollHeight - anchor.height })
   }
-  const showThreadReference = async (channel: string, parentId: string, id: string) => {
+  const showThreadReference = async (channel: string, parentId: string, id: string, link?: MessageLink) => {
     if (cacheScope.current !== messageCache || threadOwner.current !== messageCache) return
     const ask = ++referenceAsk.current
     setThreadReference({ id })
     const readReferences = referenceRead()
     const query = new URLSearchParams({ orgId: api.orgId, channel, messageId: parentId, reference: id })
-    const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders }).catch(() => null)
+    const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders, signal: link?.controller.signal }).catch(() => null)
     const data = response?.ok ? await response.json().catch(() => null) : null
     if (ask !== referenceAsk.current || cacheScope.current !== messageCache) return
+    if (link) {
+      if (link.controller.signal.aborted || link.pane !== threadAsk.current) return
+      if (response && [401, 403, 404, 410].includes(response.status)) {
+        cancelMessageLink()
+        setToast(t('That message is not somewhere you can read.'))
+        return
+      }
+    }
     const message = data?.reference
     const available = message?.id === id && message.channel === channel && !message.deleted
     if (available) readReferences([message])
     setThreadReference({ id, message: available ? message : undefined, failed: !available })
   }
-  const openThread = async (channel: string, m: ChannelMessage, force = false): Promise<void> => {
+  const openThread = async (channel: string, m: ChannelMessage, force = false, verified?: ThreadSnapshot): Promise<void> => {
     // A reply shown in the conversation opens the thread it is in.
     if (m.parentId) {
       const head = (messagesRef.current[channel] || []).find((x) => x.id === m.parentId)
       return openThread(channel, head || { id: m.parentId, channel, kind: m.threadParent?.kind || 'message', body: m.threadParent?.excerpt || '', authorName: m.threadParent?.authorName || null, authorRef: m.threadParent?.authorRef || null, createdAt: m.createdAt } as ChannelMessage, force)
     }
+    if (!verified) cancelMessageLink()
     setDetailId(null)
     setProfile(null)
     const ask = ++threadAsk.current
     const same = threadOwner.current === messageCache && thread?.channel === channel && thread.parent.id === m.id
     threadOwner.current = messageCache
     if (!same) holdFrom(m.id)
-    const cached = messageCache.threads.get(channel, m.id)
+    const cached = verified || messageCache.threads.get(channel, m.id)
     const kept = cached?.replies || []
     const before = same ? thread.replies : kept
     const replies = withHeld(keepTemps(kept, same ? thread.replies : undefined), heldFor(channel, m.id, kept))
@@ -3537,9 +3569,9 @@ export const ClassicList: React.FC<Props> = ({
       history.replaceState(history.state,'',hash)
       window.dispatchEvent(new HashChangeEvent('hashchange'))
     }
-    await refreshThread(channel, m.id, ask, before, force)
+    if (!verified) await refreshThread(channel, m.id, ask, before, force)
     if (ask !== threadAsk.current || cacheScope.current !== messageCache) return
-    requestAnimationFrame(() => threadComposer.current?.focus())
+    requestAnimationFrame(() => { if (ask === threadAsk.current) threadComposer.current?.focus() })
     markThreadRead(channel, m.id)
   }
   /// A thread shown in Activity: loaded whole, read, and the message you
@@ -3674,6 +3706,8 @@ export const ClassicList: React.FC<Props> = ({
     for (const [channel, ids] of referenced) void refreshQuotedSources(channel, [...ids])
     if (thread && threadOwner.current === messageCache) {
       const ask = ++threadAsk.current
+      const link = messageLink.current
+      if (link?.pane === ask - 1) link.pane = ask
       setThread(prev => prev ? { ...prev, loading: true, failed: false } : prev)
       void refreshThread(thread.channel, thread.parent.id, ask, thread.replies, true)
     }
@@ -3762,27 +3796,56 @@ export const ClassicList: React.FC<Props> = ({
   },[harness,sourceAppId,sourceAppSection,sourceAppDraft,resourceClient,api.orgId])
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { setThreadReplying(null) }, [thread?.parent.id])
+  const linkedReplyAfterRender = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    const jump = linkedReplyAfterRender.current
+    linkedReplyAfterRender.current = null
+    jump?.()
+  }, [thread])
   useEffect(() => {
     const j = pendingJump.current
     if (!j || !current || current.view !== j.view) return
+    if (j.link?.controller.signal.aborted) { pendingJump.current = null; return }
     const list = messages[j.view]
-    if (!list) return
+    if (!list && !(j.link && j.parentId)) return
     pendingJump.current = null
     if (j.parentId) {
-      const parent = list.find((m) => m.id === j.parentId) || ({ id: j.parentId, channel: j.view, kind: 'message', body: '', authorName: null, authorRef: null, mine: false, cardId: null, createdAt: '' } as ChannelMessage)
+      const parentId = j.parentId
+      const link = j.link
+      if (link) setThread(null)
       // The reply itself, found in the thread once it has loaded.
       const ask = threadAsk.current + 1
-      void openThread(j.view, parent).then(() => requestAnimationFrame(() => {
-        if (ask !== threadAsk.current || cacheScope.current !== messageCache) return
+      const jumpInThread = (knownReply = false) => requestAnimationFrame(() => {
+        if (ask !== threadAsk.current || cacheScope.current !== messageCache || j.link?.controller.signal.aborted) return
         // The thread's own first message is drawn at its head as `thread-<id>`;
         // it is on screen already, never an "original message" to fetch.
         const lit = j.id === j.parentId ? `thread-${j.id}` : j.id
         const el = document.querySelector(`.slk-thread-pane #${CSS.escape(`msg-${lit}`)}`)
         if (el) { el.scrollIntoView({ block: 'center' }); setFlash(lit); setTimeout(() => setFlash(null), 1600) }
-        else if (j.id !== j.parentId) void showThreadReference(j.view, j.parentId!, j.id)
-      }))
+        else if (j.id !== parentId && !knownReply) void showThreadReference(j.view, parentId, j.id, link)
+      })
+      if (link) {
+        // The directory picked the room. Its history can load independently
+        // while the thread endpoint checks access and reads the first page.
+        const signal = link.controller.signal
+        void messageCache.threads.loadForLink(j.view, parentId, before => readThreadPage(j.view, parentId, before, signal), signal).then(result => {
+          if (signal.aborted || cacheScope.current !== messageCache || ask !== threadAsk.current + 1 || shownNow.current.view !== j.view) return
+          if (!result || typeof result === 'string') {
+            cancelMessageLink()
+            if (result === 'denied') setToast(t('That message is not somewhere you can read.'))
+            else if (result !== 'obsolete') setProblem(t('That did not work. Try again.'))
+            return
+          }
+          link.pane = ask
+          linkedReplyAfterRender.current = () => jumpInThread(result.replies.some(reply => reply.id === j.id))
+          void openThread(j.view, result.parent, false, result)
+        })
+      } else {
+        const parent = list?.find(m => m.id === parentId) || ({ id: parentId, channel: j.view, kind: 'message', body: '', authorName: null, authorRef: null, mine: false, cardId: null, createdAt: '' } as ChannelMessage)
+        void openThread(j.view, parent).then(() => jumpInThread())
+      }
     } else {
-      requestAnimationFrame(() => jumpTo(j.id))
+      requestAnimationFrame(() => { if (!j.link?.controller.signal.aborted && cacheScope.current === messageCache) jumpTo(j.id) })
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.view, messages[current?.view || '']?.length, tick])
@@ -3810,10 +3873,11 @@ export const ClassicList: React.FC<Props> = ({
   // brought forward) used to find no such conversation yet — a direct
   // message is listed only once the team is read — and was dropped, which
   // left whatever was open before.
-  const [awaiting, setAwaiting] = useState<{ view: string; id: string; parentId?: string | null; until: number } | null>(null)
-  const goWhenListed = (target: { view: string; id: string; parentId?: string | null }) => setAwaiting({ ...target, until: Date.now() + 15000 })
+  const [awaiting, setAwaiting] = useState<(JumpTarget & { until: number }) | null>(null)
+  const goWhenListed = (target: JumpTarget) => setAwaiting({ ...target, until: Date.now() + 15000 })
   useEffect(() => {
     if (!awaiting) return
+    if (awaiting.link?.controller.signal.aborted) { setAwaiting(null); return }
     if (everything.some((x) => x.view === awaiting.view)) {
       const { until: _until, ...target } = awaiting
       setAwaiting(null)
@@ -3856,10 +3920,21 @@ export const ClassicList: React.FC<Props> = ({
   }, [everything.length])
   // From a link to a message: ask where it is for you, then go there.
   useEffect(() => {
+    const client = resourceClient
     const go = (id: string) => {
-      fetch(`${api.httpBase}/channels/locate?orgId=${encodeURIComponent(api.orgId)}&messageId=${encodeURIComponent(id)}`, { headers: authHeaders })
+      cancelMessageLink()
+      if (!id) return
+      const controller = new AbortController()
+      const link: MessageLink = { controller }
+      messageLink.current = link
+      fetch(`${api.httpBase}/channels/locate?orgId=${encodeURIComponent(api.orgId)}&messageId=${encodeURIComponent(id)}`, { headers: authHeaders, signal: controller.signal })
         .then((r) => (r.ok ? r.json() : null))
-        .then((where) => { if (where?.view) goWhenListed(where); else setToast(t('That message is not somewhere you can read.')) })
+        .then((where) => {
+          if (controller.signal.aborted || resourceClientNow.current !== client) return
+          if (!where?.view) { setToast(t('That message is not somewhere you can read.')); return }
+          link.view = where.view
+          goWhenListed({ ...where, link })
+        })
         .catch(() => {})
     }
     const on = (e: Event) => { try { sessionStorage.removeItem('list.jumpId') } catch {}; go(String((e as CustomEvent).detail || '')) }
@@ -3868,9 +3943,13 @@ export const ClassicList: React.FC<Props> = ({
       const saved = sessionStorage.getItem('list.jumpId')
       if (saved) { sessionStorage.removeItem('list.jumpId'); go(saved) }
     } catch { /* nothing to go to */ }
-    return () => window.removeEventListener('honmaru:open-message-id', on)
+    return () => {
+      window.removeEventListener('honmaru:open-message-id', on)
+      messageLink.current?.controller.abort()
+      messageLink.current = null
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [everything.length])
+  }, [resourceClient])
   // "Join this Jam", from a link (the phone app's web view opens one): the
   // conversation, then the call. In the app, leaving says so, and the app
   // closes the view.
