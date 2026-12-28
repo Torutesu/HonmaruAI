@@ -44,7 +44,7 @@ import { FAILURE_LABEL, failureOf, translationFence, readTranslationBatch, match
 import { ChannelCanvas } from './ChannelCanvas'
 import { AgentAvatar } from './AgentAvatar'
 import { BookmarksBar } from './BookmarksBar'
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { awaitsPost } from '../utils/automation'
 import { parseRoute, hashForMessage, hashForThread, hashForView, hashForApp } from '../utils/route'
@@ -357,6 +357,38 @@ function when(iso?: string): string {
   return d.toDateString() === new Date().toDateString()
     ? clock(iso)
     : formatDate(d, getLocale(), { month: 'short', day: 'numeric' })
+}
+
+function createOlderRequest() {
+  let channel: string | null = null
+  const listeners = new Set<() => void>()
+  return {
+    getChannel: () => channel,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    setChannel(next: string | null) {
+      channel = next
+      listeners.forEach(listener => listener())
+    },
+  }
+}
+
+function EarlierMessages({ channel, request, onLoad }: {
+  channel: string
+  request: ReturnType<typeof createOlderRequest>
+  onLoad: (channel: string) => Promise<void>
+}) {
+  const t = useT()
+  const loading = useSyncExternalStore(request.subscribe, request.getChannel) === channel
+  const status = loading ? t('Loading earlier messages…') : ''
+  return <div className="slk-older">
+    <button type="button" className="slk-link-button" aria-disabled={loading || undefined} onClick={() => {
+      if (!loading) void onLoad(channel)
+    }}>{status || t('Earlier messages')}</button>
+    <span className="sr-only" role="status">{status}</span>
+  </div>
 }
 
 /// The workspace laid out the way a chat client lays it out — and the one
@@ -1899,27 +1931,30 @@ export const ClassicList: React.FC<Props> = ({
       .catch(() => false) // Keep cached messages visible offline; failed loads may retry.
   }, force), [api.httpBase, api.orgId, authHeaders, maybeNewEmoji, messageCache])
   // Scrolled to the top: the page before, kept in place as it arrives.
-  const loadingOlder = useRef(false)
-  const [olderFor, setOlderFor] = useState<string | null>(null)
+  // Keep the request flag out of the timeline's render while history is waiting.
+  const olderRequest = useMemo(createOlderRequest, [messageCache])
   const keepScroll = useRef<number | null>(null)
   const loadOlder = useCallback(async (channel: string) => {
     const list = messagesRef.current[channel]
-    if (loadingOlder.current || !list?.length || !more[channel]) return
-    loadingOlder.current = true
-    setOlderFor(channel)
-    const readReferences = referenceRead()
+    if (olderRequest.getChannel() || !list?.length || !more[channel]) return
+    olderRequest.setChannel(channel)
     try {
+      const readReferences = referenceRead()
       const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders })
       const data = res.ok ? await res.json() : null
-      if (!data) return
+      if (!data || cacheScope.current !== messageCache) return
       const older = (data.messages || []) as ChannelMessage[]
       readReferences(older)
       // A place is kept only for a page that puts something above. One that
       // adds nothing (the conversation had exactly a page) changes no length,
       // and the place kept would be used by whatever arrived next — a jump
       // back up to where the older page was asked for.
-      const had = new Set(list.map((m) => m.id))
-      if (older.some((m) => !had.has(m.id))) keepScroll.current = logRef.current ? logRef.current.scrollHeight - logRef.current.scrollTop : null
+      // A room opened during the read has its own scroll position.
+      const log = followed.current.view === channel ? logRef.current : null
+      if (log) {
+        const had = new Set((messagesRef.current[channel] || []).map((m) => m.id))
+        if (older.some((m) => !had.has(m.id))) keepScroll.current = log.scrollHeight - log.scrollTop
+      }
       setMessages((prev) => {
         const cur = prev[channel] || []
         const known = new Set(cur.map((m) => m.id))
@@ -1927,10 +1962,9 @@ export const ClassicList: React.FC<Props> = ({
       })
       setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
     } catch { /* try again on the next scroll */ } finally {
-      loadingOlder.current = false
-      setOlderFor(null)
+      olderRequest.setChannel(null)
     }
-  }, [api.httpBase, api.orgId, authHeaders, more])
+  }, [api.httpBase, api.orgId, authHeaders, messageCache, more, olderRequest])
   useEffect(() => { if (view) void loadMessages(view, false) }, [view, loadMessages])
   /// A conversation read before it is opened (#273): pointed at in the
   /// sidebar, or waiting unread. Opening it then draws what is kept at once
@@ -4376,7 +4410,7 @@ export const ClassicList: React.FC<Props> = ({
   // What the log was last drawn for: another log or another conversation is
   // one just opened, and a newest message later than the newest then just
   // arrived (not one left newest by a deletion).
-  const followed = useRef<{ el: HTMLDivElement | null; key?: string; newestAt: string }>({ el: null, newestAt: '' })
+  const followed = useRef<{ el: HTMLDivElement | null; key?: string; view?: string; newestAt: string }>({ el: null, newestAt: '' })
   // Before the browser paints: an earlier page put back in place after it
   // was drawn showed for one frame at the wrong place, a jump the reader
   // saw on every scroll up, and a conversation just opened showed its top
@@ -4389,7 +4423,7 @@ export const ClassicList: React.FC<Props> = ({
     const last = followed.current
     const opened = last.el !== el || last.key !== current?.key
     const newestIsMine = Boolean(newest?.mine && newest.createdAt > last.newestAt)
-    followed.current = { el, key: current?.key, newestAt: newest?.createdAt || '' }
+    followed.current = { el, key: current?.key, view: current?.view, newestAt: newest?.createdAt || '' }
     const restoring = keepScroll.current !== null
     if (shouldFollow({ opened, atBottom: pinned.current, restoring, newestIsMine })) {
       keepScroll.current = null
@@ -5917,9 +5951,7 @@ export const ClassicList: React.FC<Props> = ({
         }}
           tabIndex={0} role="region" aria-label={t('Messages in {name}', { name: thread.kind === 'channel' ? `#${thread.name}` : thread.name })}
           onKeyDown={thread.view ? logKeys(thread.view, said, composer) : undefined} onMouseDown={unpick} onFocus={pickLog}>
-          {thread.view && more[thread.view] && <div className="slk-older">{olderFor === thread.view
-            ? <span role="status">{t('Loading earlier messages…')}</span>
-            : <button type="button" className="slk-link-button" onClick={() => void loadOlder(thread.view!)}>{t('Earlier messages')}</button>}</div>}
+          {thread.view && more[thread.view] && <EarlierMessages key={thread.view} channel={thread.view} request={olderRequest} onLoad={loadOlder} />}
           {!(thread.view && more[thread.view]) && <div className="slk-start">
             {lead(thread, 'head')}
             <h2>{thread.kind === 'channel' ? t('This is the start of #{name}', { name: thread.name }) : thread.name}</h2>
