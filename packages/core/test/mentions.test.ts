@@ -120,6 +120,16 @@ describe('mentionKind', () => {
     expect(parts.filter((p) => p.mention).map((p) => [p.text, p.kind])).toEqual([['@mika', 'person'], ['@nobody', null], ['@hayaoに', 'agent']])
     expect(mentionSegments('mail a@b.com', list).some((p) => p.mention)).toBe(false)
   })
+  it('cuts the same runs with a reusable resolver and follows roster changes', () => {
+    const text = 'mail a@b.com, ＠ＭＩＫＡへ, @missing, @AI, @hayaoに, @sales, @here\n'
+    const duplicate = { ref: 'agent:duplicate', name: 'Mika' }
+    const original = [...list, duplicate]
+    const reordered = [duplicate, ...list]
+    const removed = list.filter((member) => member.handle !== 'mika')
+    for (const roster of [original, reordered, removed, []]) {
+      expect(mentionSegments(text, createMentionResolver(roster))).toEqual(mentionSegments(text, roster))
+    }
+  })
   it('finds the entry a mention names, so its profile can be opened', () => {
     expect(mentionTarget('@MikaSato', list)?.ref).toBe('m1')
     expect(mentionTarget('＠mikaに', list)?.ref).toBe('m1')

@@ -207,6 +207,7 @@ export function splitMentions(text: string): Array<{ text: string; mention: bool
 /// "@hayao": the particle goes with the name.
 export type MentionKind = 'ai' | 'person' | 'group' | 'agent'
 type ResolvedMention = { kind: MentionKind; target?: Mentionable }
+export type MentionResolver = (token: string) => ResolvedMention | null
 
 function resolveMention(token: string, find: (name: string) => Mentionable | undefined): ResolvedMention | null {
   const raw = token.replace(/^[@＠]/, '')
@@ -229,7 +230,7 @@ export function mentionKind(token: string, list: Mentionable[]): MentionKind | n
 }
 
 /// Resolve many tokens against the same roster. Replace the resolver when the roster changes.
-export function createMentionResolver(list: readonly Mentionable[]): (token: string) => ResolvedMention | null {
+export function createMentionResolver(list: readonly Mentionable[]): MentionResolver {
   let byName: Map<string, Mentionable> | undefined
   const find = (name: string) => {
     // Link-only messages and broadcasts never need the index.
@@ -268,7 +269,7 @@ function wantsOf(raw: string): string[] {
 
 /// A text cut into plain runs and `@mentions`, each mention with what it
 /// names (null: nobody). The pieces join back into the text exactly.
-export function mentionSegments(text: string, list: Mentionable[]): Array<{ text: string; kind: MentionKind | null; mention: boolean }> {
+export function mentionSegments(text: string, roster: Mentionable[] | MentionResolver): Array<{ text: string; kind: MentionKind | null; mention: boolean }> {
   const out: Array<{ text: string; kind: MentionKind | null; mention: boolean }> = []
   const re = new RegExp(MENTION_RE.source, 'g')
   let last = 0
@@ -276,7 +277,9 @@ export function mentionSegments(text: string, list: Mentionable[]): Array<{ text
   while ((m = re.exec(text))) {
     const start = m.index + m[1].length
     if (start > last) out.push({ text: text.slice(last, start), kind: null, mention: false })
-    out.push({ text: m[2], kind: mentionKind(m[2], list), mention: true })
+    const token = m[2]
+    const kind = typeof roster === 'function' ? roster(token)?.kind ?? null : mentionKind(token, roster)
+    out.push({ text: token, kind, mention: true })
     last = start + m[2].length
   }
   if (last < text.length) out.push({ text: text.slice(last), kind: null, mention: false })
