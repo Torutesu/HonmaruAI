@@ -368,7 +368,7 @@ export async function callChatTool(env, actor, name, args = {}, request = null, 
     const firstNonRoom = keys.findIndex(key => !key.startsWith('b:'));
     if (firstNonRoom !== -1) {
       // Keep an earlier Room permission error ahead of a later non-Room key.
-      await resolveListedMcpRooms(env, actor, keys.slice(0, firstNonRoom));
+      if (firstNonRoom > 0) await mcpRoomOrderWriteGuard(env, actor, keys.slice(0, firstNonRoom));
       throw new McpInputError('Only joined Rooms can be reordered.');
     }
     for (let attempt = 0; attempt < 3; attempt += 1) {

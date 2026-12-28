@@ -1,5 +1,6 @@
 import { businessSlug, getUserByGithubId } from './db.js';
 import { isGuestRole, accessFor, mayReadRoom } from './access.js';
+import { ROLE_RANK } from './auth.js';
 import { listMembers } from './team.js';
 import { resolveChannel, viewOf } from './channels.js';
 import { McpInputError, requireMcpScope } from './mcpSupport.js';
@@ -48,7 +49,7 @@ function roomPermissions(org, githubId, login, channels) {
     LEFT JOIN conversation_members cm ON cm.org_id=${org} AND cm.channel=input.value AND cm.login=${login}`;
 }
 
-function validateRoomPermissions(actor, channels, results) {
+function validateRoomPermissions(actor, channels, results, needsSeat = false) {
   requireWorkspaceMember(actor, results[0]);
 
   const resolved = new Map();
@@ -56,7 +57,7 @@ function validateRoomPermissions(actor, channels, results) {
   for (const channel of channels) {
     const row = byChannel.get(channel);
     if (!row?.slug || businessSlug(row.slug) !== row.slug || !mayReadRoom({
-      privateRoom: Boolean(row.private), deleted: row.deleted_at != null, joined: Boolean(row.joined), guest: false,
+      privateRoom: Boolean(row.private), deleted: row.deleted_at != null, joined: Boolean(row.joined), guest: needsSeat,
     })) throw new McpInputError('No accessible conversation.');
     const room = { kind: 'business', private: Boolean(row.private) };
     requireConversationScopes(actor, room);
@@ -82,7 +83,10 @@ export async function mcpRoomOrderWriteGuard(env, actor, channels) {
   const query = roomPermissions('?1', '?2', '?3', '?4');
   const { results = [] } = await env.DB.prepare(`SELECT *, ${roomPermissionState} AS state FROM (${query})`)
     .bind(actor.orgId, githubId, actor.login, keys).all();
-  validateRoomPermissions(actor, channels, results);
+  const role = results[0]?.role;
+  // Public Room audience checks use SQLite TRIM, which only strips spaces.
+  const needsSeat = typeof role !== 'string' || !ROLE_RANK.has(role.replace(/^ +| +$/g, '').toLowerCase());
+  validateRoomPermissions(actor, channels, results, needsSeat);
 
   // Compare the facts we authorized inside the sidebar write so an access
   // change between the read and write cannot leave an unauthorized order.

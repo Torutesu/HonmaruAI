@@ -322,14 +322,30 @@ test('MCP Room reorder reports the first invalid key and never writes a rejected
   expect((await sidebarSnapshot(env.DB, orgId, actor.login)).version).toBeNull();
 });
 
-test('MCP Room reorder preserves legacy role handling and checks the current login', async () => {
-  const reorder = () => call('reorder_rooms', { conversationIds: ['b:general'] });
+test('MCP Room reorder requires explicit seats for unrecognized roles and checks the current login', async () => {
+  await upsertBusiness(env.DB, orgId, { name: 'Planning', createdBy: 'mcp-a' });
+  await upsertBusiness(env.DB, orgId, { name: 'Ops', createdBy: 'mcp-a' });
+  await upsertBusiness(env.DB, orgId, { name: 'Support', createdBy: 'mcp-a' });
+  const conversationIds = ['b:planning', 'b:ops', 'b:support'];
+  const reorder = (keys = conversationIds) => call('reorder_rooms', { conversationIds: keys });
   const setRole = role => env.DB.prepare('UPDATE memberships SET role=?3 WHERE org_id=?1 AND user_github_id=?2')
     .bind(orgId, actor.githubId, role).run();
-  for (const legacyRole of ['', 'legacy-role']) {
-    await setRole(legacyRole);
-    await expect(reorder()).resolves.toMatchObject({ reordered: ['b:general'] });
+  for (const role of ['legacy-role', '', '\tmember\t']) {
+    await setRole(role);
+    await expect(reorder()).rejects.toThrow('No accessible conversation.');
+    expect((await sidebarSnapshot(env.DB, orgId, actor.login)).version).toBeNull();
   }
+  await expect(reorder(['b:planning', 'dm:alex|beth'])).rejects.toThrow('No accessible conversation.');
+
+  await setRole('legacy-role');
+  await env.DB.prepare(`INSERT INTO conversation_members(org_id,channel,login,added_at)
+    SELECT ?1,value,?2,'2026-01-01' FROM json_each(?3)`).bind(orgId, actor.login, JSON.stringify(conversationIds)).run();
+  await expect(reorder()).resolves.toMatchObject({ reordered: conversationIds });
+  await env.DB.prepare('DELETE FROM conversation_members WHERE org_id=?1 AND login=?2 AND channel IN (SELECT value FROM json_each(?3))')
+    .bind(orgId, actor.login, JSON.stringify(conversationIds)).run();
+  await setRole(' MEMBER ');
+  await expect(reorder()).resolves.toMatchObject({ reordered: conversationIds });
+
   const before = await sidebarSnapshot(env.DB, orgId, actor.login);
   await setRole(' \tGuEsT\n');
   await expect(reorder()).rejects.toThrow('Workspace access is no longer available.');
@@ -337,6 +353,22 @@ test('MCP Room reorder preserves legacy role handling and checks the current log
   await env.DB.prepare("UPDATE users SET login='renamed' WHERE github_id=?1").bind(actor.githubId).run();
   await expect(reorder()).rejects.toThrow('Workspace access is no longer available.');
   expect(await sidebarSnapshot(env.DB, orgId, actor.login)).toEqual(before);
+});
+
+test('MCP Room reorder cannot write after a role change removes implicit Room access', async () => {
+  await upsertBusiness(env.DB, orgId, { name: 'Planning', createdBy: 'mcp-a' });
+  const DB = { prepare(sql) {
+    const statement = env.DB.prepare(sql);
+    if (!sql.startsWith('INSERT INTO sidebar_prefs')) return statement;
+    return { bind: (...values) => ({ run: async () => {
+      await env.DB.prepare("UPDATE memberships SET role='legacy-role' WHERE org_id=?1 AND user_github_id=?2")
+        .bind(orgId, actor.githubId).run();
+      return statement.bind(...values).run();
+    } }) };
+  } };
+  await expect(callChatTool({ ...env, DB }, actor, 'reorder_rooms', { conversationIds: ['b:planning'] }))
+    .rejects.toThrow('No accessible conversation.');
+  expect((await sidebarSnapshot(env.DB, orgId, actor.login)).version).toBeNull();
 });
 
 test('MCP Room reorder never starts a sidebar write when the permission read drops', async () => {
