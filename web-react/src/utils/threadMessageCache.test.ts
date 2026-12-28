@@ -237,6 +237,68 @@ it('refresh reconciliation keeps live/local edits, deletion, pending and failed 
 
 const numbered = (n: number) => ({ ...message(String(n), 'root'), createdAt: new Date(Date.UTC(2026, 9, 1, 0, 0, n)).toISOString() })
 const page = (from: number, to: number, nextCursor: string | null = null): ThreadSnapshot => ({ parent: message('root'), replies: Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => numbered(from + i)), more: Boolean(nextCursor), nextCursor })
+it('pages and reopens before a superseded hover succeeds', async () => {
+  const cache = new ThreadMessageCache()
+  const late = deferred<ReturnType<typeof ok> & { accept: () => void }>()
+  const hover = cache.load('b:a', 'root', () => late.promise)
+  await Promise.resolve()
+  await cache.loadForLink('b:a', 'root', async () => ok(page(51, 100, 'before-51')), new AbortController().signal)
+
+  const response = deferred<ReturnType<typeof ok>>()
+  const read = vi.fn(() => response.promise)
+  const older = cache.loadOlder('b:a', 'root', read)
+  expect(older).not.toBe(hover)
+  expect(cache.loadOlder('b:a', 'root', read)).toBe(older)
+  await Promise.resolve()
+  expect(read).toHaveBeenCalledExactlyOnceWith('before-51')
+  const edit = { ...numbered(40), body: 'live edit' }
+  cache.change(edit)
+  response.resolve(ok(page(1, 50)))
+  const expected = { ...page(1, 100), replies: page(1, 100).replies.map(reply => reply.id === edit.id ? edit : reply) }
+  expect(await older).toEqual(expected)
+
+  const reopen = vi.fn(async () => ok())
+  expect(await cache.load('b:a', 'root', reopen)).toEqual(expected)
+  const accept = vi.fn()
+  late.resolve({ ...ok(page(75, 124, 'stale')), accept })
+  expect(await hover).toEqual(expected)
+  expect(await cache.load('b:a', 'root', reopen)).toEqual(expected)
+  expect(accept).not.toHaveBeenCalled()
+  expect(reopen).not.toHaveBeenCalled()
+  expect(read).toHaveBeenCalledTimes(1)
+})
+it.each([false, true])('honors a superseded hover denial with paging (denial lands first: %s)', async denialFirst => {
+  const cache = new ThreadMessageCache()
+  const late = deferred<{ status: number; data: null }>()
+  const hover = cache.load('b:a', 'root', () => late.promise)
+  await Promise.resolve()
+  await cache.loadForLink('b:a', 'root', async () => ok(page(51, 100, 'before-51')), new AbortController().signal)
+
+  const response = deferred<ReturnType<typeof ok>>()
+  const read = vi.fn(() => response.promise)
+  const older = cache.loadOlder('b:a', 'root', read)
+  expect(older).not.toBe(hover)
+  expect(cache.loadOlder('b:a', 'root', read)).toBe(older)
+  await Promise.resolve()
+  expect(read).toHaveBeenCalledExactlyOnceWith('before-51')
+  if (!denialFirst) {
+    response.resolve(ok(page(1, 50)))
+    expect(await older).toEqual(page(1, 100))
+  }
+  late.resolve({ status: 403, data: null })
+  expect(await hover).toBe('denied')
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+
+  const reopen = vi.fn(async () => ({ status: 403, data: null }))
+  expect(await cache.load('b:a', 'root', reopen)).toBe('denied')
+  expect(reopen).toHaveBeenCalledExactlyOnceWith(undefined)
+  if (denialFirst) {
+    response.resolve(ok(page(1, 50)))
+    expect(await older).toBe('obsolete')
+  }
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+  expect(read).toHaveBeenCalledTimes(1)
+})
 it('loads latest 50 then deduplicates older requests, preserving paging metadata across local updates and reopen', async () => {
   const cache = new ThreadMessageCache()
   const first = vi.fn(async () => ok(page(51, 100, 'before-51')))
