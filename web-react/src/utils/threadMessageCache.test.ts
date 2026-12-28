@@ -57,6 +57,77 @@ it('checks a linked thread even with a fresh cache and a refresh already in flig
   expect(await pending).toBe('obsolete')
   expect(cache.get('b:a', 'root')).toBeUndefined()
 })
+it.each([
+  { linkFirst: false, newestFinishesFirst: true },
+  { linkFirst: false, newestFinishesFirst: false },
+  { linkFirst: true, newestFinishesFirst: true },
+  { linkFirst: true, newestFinishesFirst: false },
+])('keeps the newest successful snapshot ($linkFirst, $newestFinishesFirst)', async ({ linkFirst, newestFinishesFirst }) => {
+  const cache = new ThreadMessageCache()
+  const stale = deferred<ReturnType<typeof ok> & { accept: () => void }>()
+  const fresh = deferred<ReturnType<typeof ok> & { accept: () => void }>()
+  const start = (linked: boolean, read: () => Promise<ReturnType<typeof ok>>) => linked
+    ? cache.loadForLink('b:a', 'root', read, new AbortController().signal)
+    : cache.load('b:a', 'root', read, true)
+  const first = start(linkFirst, () => stale.promise)
+  await Promise.resolve()
+  const second = start(!linkFirst, () => fresh.promise)
+  await Promise.resolve()
+  cache.change(message('2', 'root', 'edited live'))
+  const acceptStale = vi.fn(), acceptFresh = vi.fn()
+  const respondStale = () => stale.resolve({ ...ok(snapshot('root', [message('1', 'root'), message('2', 'root')])), accept: acceptStale })
+  const respondFresh = () => fresh.resolve({ ...ok(snapshot('root', [message('2', 'root')])), accept: acceptFresh })
+  const reopen = vi.fn(async () => ok())
+  const expected = snapshot('root', [message('2', 'root', 'edited live')])
+  if (newestFinishesFirst) {
+    respondFresh()
+    expect(await second).toEqual(expected)
+    const visit = cache.load('b:a', 'root', reopen)
+    expect(visit).not.toBe(first)
+    expect(await visit).toEqual(expected)
+    respondStale()
+    expect(await first).toEqual(expected)
+    expect(acceptStale).not.toHaveBeenCalled()
+  } else {
+    respondStale()
+    await first
+    respondFresh()
+    expect(await second).toEqual(expected)
+    expect(acceptStale).toHaveBeenCalledTimes(1)
+  }
+  expect(acceptFresh).toHaveBeenCalledTimes(1)
+  expect(await cache.load('b:a', 'root', reopen)).toEqual(expected)
+  expect(reopen).not.toHaveBeenCalled()
+})
+it.each([false, true])('discards an older page if its starting snapshot was replaced (older started second: %s)', async olderStartedSecond => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(51, 100, 'old-51')))
+  const older = deferred<ReturnType<typeof ok>>(), latest = deferred<ReturnType<typeof ok>>()
+  const loadOlder = () => cache.loadOlder('b:a', 'root', () => older.promise)
+  const loadLatest = () => cache.loadForLink('b:a', 'root', () => latest.promise, new AbortController().signal)
+  const first = olderStartedSecond ? loadLatest() : loadOlder()
+  await Promise.resolve()
+  const second = olderStartedSecond ? loadOlder() : loadLatest()
+  await Promise.resolve()
+  const expected = page(52, 101, 'new-52')
+  latest.resolve(ok(expected))
+  expect(await (olderStartedSecond ? first : second)).toEqual(expected)
+  older.resolve(ok(page(1, 50)))
+  expect(await (olderStartedSecond ? second : first)).toEqual(expected)
+  expect(cache.get('b:a', 'root')).toEqual(expected)
+})
+it('honors late access denial from a superseded prefetch', async () => {
+  const cache = new ThreadMessageCache()
+  const denied = deferred<{ status: number; data: null }>()
+  const prefetch = cache.load('b:a', 'root', () => denied.promise)
+  await Promise.resolve()
+  const controller = new AbortController()
+  expect(await cache.loadForLink('b:a', 'root', async () => ok(), controller.signal)).toEqual(snapshot())
+  denied.resolve({ status: 403, data: null })
+  expect(await prefetch).toBe('denied')
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+  expect(cache.fresh('b:a', 'root')).toBe(false)
+})
 it('reads one page for a link and includes edits received during that read', async () => {
   const cache = new ThreadMessageCache()
   await cache.load('b:a', 'root', async () => ok({ ...snapshot(), more: true, nextCursor: 'older' }))

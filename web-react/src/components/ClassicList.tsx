@@ -284,7 +284,7 @@ const AHEAD_GAP_MS = 400
 /// A thread you are in: its first message, the last replies, how many.
 interface ThreadItem { parent: ChannelMessage; replies: ChannelMessage[]; replyCount: number; lastReplyAt: string; unread: boolean }
 /// Your sidebar's own arrangement.
-type MessageLink = { controller: AbortController; view?: string; pane?: number }
+type MessageLink = { controller: AbortController; view?: string; parentId?: string; pane?: number }
 type JumpTarget = { view: string; id: string; parentId?: string | null; link?: MessageLink }
 interface SidebarLayout { starred: string[]; sections: Array<{ id: string; name: string; views: string[]; collapsed?: boolean }>; order?: string[] }
 /// A group of the sidebar as it is drawn: its conversations, and what goes
@@ -1932,10 +1932,25 @@ export const ClassicList: React.FC<Props> = ({
     if (before) query.set('before', before)
     const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders, signal })
     const data = response.ok ? await response.json() : null
-    if (!signal?.aborted && data?.parent) readReferences([data.parent, ...(data.replies || [])])
-    return { status: response.status, data }
+    const accept = data?.parent ? () => readReferences([data.parent, ...(data.replies || [])]) : undefined
+    return { status: response.status, data, accept }
   }, [api.httpBase, api.orgId, authHeaders, messageCache])
-  const loadThread = useCallback((channel: string, parentId: string, force = false) => messageCache.threads.load(channel, parentId, before => readThreadPage(channel, parentId, before), force), [messageCache, readThreadPage])
+  const noticeThreadDenial = useCallback((channel: string, parentId: string) => {
+    if (cacheScope.current !== messageCache) return
+    const link = messageLink.current
+    if (link?.view === channel && link.parentId === parentId) {
+      cancelMessageLink()
+      setToast(t('That message is not somewhere you can read.'))
+    } else if (threadOwner.current === messageCache && shownNow.current.view === channel && shownNow.current.thread === parentId) {
+      setThread(null)
+      setProblem(t('That did not work. Try again.'))
+    }
+  }, [messageCache, t])
+  const loadThread = useCallback(async (channel: string, parentId: string, force = false) => {
+    const result = await messageCache.threads.load(channel, parentId, before => readThreadPage(channel, parentId, before), force)
+    if (result === 'denied') noticeThreadDenial(channel, parentId)
+    return result
+  }, [messageCache, readThreadPage, noticeThreadDenial])
   const prefetchThread = useCallback((channel: string, parentId: string | null | undefined) => {
     if (channel && parentId && !isTemp({ id: parentId })) void loadThread(channel, parentId)
   }, [loadThread])
@@ -3495,13 +3510,13 @@ export const ClassicList: React.FC<Props> = ({
   const togglePin = (channel: string, m: ChannelMessage) => void act('POST', '/channels/pins', channel, { messageId: m.id, pinned: !m.pinned })
   const refreshThread = async (channel: string, parentId: string, ask: number, before: ChannelMessage[], force = false) => {
     const result = await loadThread(channel, parentId, force)
-    if (ask !== threadAsk.current || cacheScope.current !== messageCache || result === 'obsolete') return false
+    if (ask !== threadAsk.current || cacheScope.current !== messageCache) return false
     if (result === 'denied') { setThread(null); setProblem(t('That did not work. Try again.')); return false }
-    if (!result) {
+    const snapshot = result && result !== 'obsolete' ? messageCache.threads.get(channel, parentId) : undefined
+    if (!snapshot) {
       setThread(prev => prev && prev.channel === channel && prev.parent.id === parentId ? { ...prev, loading: false, failed: true } : prev)
       return false
     }
-    const snapshot = messageCache.threads.get(channel, parentId) || result
     const back = heldFor(channel, parentId, snapshot.replies)
     setThread(prev => prev && prev.channel === channel && prev.parent.id === parentId
       ? { channel, more: snapshot.more, nextCursor: snapshot.nextCursor, parent: reconcileMessage(prev.parent, snapshot.parent), replies: withHeld(mergeLatestMessages(prev.replies, snapshot.replies, before, false, true), back) }
@@ -3513,14 +3528,16 @@ export const ClassicList: React.FC<Props> = ({
     const before = thread?.replies || []
     setThread(previous => previous?.parent.id === parentId ? { ...previous, loadingOlder: true, olderFailed: false } : previous)
     const result = await messageCache.threads.loadOlder(channel, parentId, cursor => readThreadPage(channel, parentId, cursor))
-    if (ask !== threadAsk.current || cacheScope.current !== messageCache || result === 'obsolete') return
+    if (result === 'denied') noticeThreadDenial(channel, parentId)
+    if (ask !== threadAsk.current || cacheScope.current !== messageCache) return
     if (result === 'denied') { setThread(null); return }
+    const snapshot = result && result !== 'obsolete' ? messageCache.threads.get(channel, parentId) : undefined
     const log = document.querySelector<HTMLElement>('.slk-thread-pane .slk-thread-log, .slk-inbox-thread .slk-thread-log')
     const anchor = log ? { height: log.scrollHeight, top: log.scrollTop } : null
-    setThread(previous => previous?.channel === channel && previous.parent.id === parentId ? result
-      ? { ...previous, ...result, channel, loadingOlder: false, olderFailed: false, replies: withHeld(mergeLatestMessages(previous.replies, result.replies, before, false, true), heldFor(channel, parentId, result.replies)) }
+    setThread(previous => previous?.channel === channel && previous.parent.id === parentId ? snapshot
+      ? { ...previous, ...snapshot, channel, loadingOlder: false, olderFailed: false, replies: withHeld(mergeLatestMessages(previous.replies, snapshot.replies, before, false, true), heldFor(channel, parentId, snapshot.replies)) }
       : { ...previous, loadingOlder: false, olderFailed: true } : previous)
-    if (result && log && anchor) requestAnimationFrame(() => { if (log.isConnected && ask === threadAsk.current) log.scrollTop = anchor.top + log.scrollHeight - anchor.height })
+    if (snapshot && log && anchor) requestAnimationFrame(() => { if (log.isConnected && ask === threadAsk.current) log.scrollTop = anchor.top + log.scrollHeight - anchor.height })
   }
   const showThreadReference = async (channel: string, parentId: string, id: string, link?: MessageLink) => {
     if (cacheScope.current !== messageCache || threadOwner.current !== messageCache) return
@@ -3830,15 +3847,16 @@ export const ClassicList: React.FC<Props> = ({
         const signal = link.controller.signal
         void messageCache.threads.loadForLink(j.view, parentId, before => readThreadPage(j.view, parentId, before, signal), signal).then(result => {
           if (signal.aborted || cacheScope.current !== messageCache || ask !== threadAsk.current + 1 || shownNow.current.view !== j.view) return
-          if (!result || typeof result === 'string') {
+          const snapshot = result && typeof result !== 'string' ? messageCache.threads.get(j.view, parentId) : undefined
+          if (!snapshot) {
             cancelMessageLink()
             if (result === 'denied') setToast(t('That message is not somewhere you can read.'))
-            else if (result !== 'obsolete') setProblem(t('That did not work. Try again.'))
+            else setProblem(t('That did not work. Try again.'))
             return
           }
           link.pane = ask
-          linkedReplyAfterRender.current = () => jumpInThread(result.replies.some(reply => reply.id === j.id))
-          void openThread(j.view, result.parent, false, result)
+          linkedReplyAfterRender.current = () => jumpInThread(snapshot.replies.some(reply => reply.id === j.id))
+          void openThread(j.view, snapshot.parent, false, snapshot)
         })
       } else {
         const parent = list?.find(m => m.id === parentId) || ({ id: parentId, channel: j.view, kind: 'message', body: '', authorName: null, authorRef: null, mine: false, cardId: null, createdAt: '' } as ChannelMessage)
@@ -3933,6 +3951,7 @@ export const ClassicList: React.FC<Props> = ({
           if (controller.signal.aborted || resourceClientNow.current !== client) return
           if (!where?.view) { setToast(t('That message is not somewhere you can read.')); return }
           link.view = where.view
+          link.parentId = where.parentId || undefined
           goWhenListed({ ...where, link })
         })
         .catch(() => {})
