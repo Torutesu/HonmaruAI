@@ -133,7 +133,7 @@ test('a retry claim only reads the earlier part of a tied queue', async () => {
   expect(rowsRead).toBeLessThan(50);
 });
 
-test.each([25, 60])('an unrelated retry passes %i cards blocked by an older live claim', async waiting => {
+test.each([25, 60, 80])('an unrelated retry passes %i cards blocked by an older live claim', async waiting => {
   const now = Date.now();
   const tied = [];
   for (let index = 0; index < waiting; index++) {

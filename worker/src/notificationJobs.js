@@ -109,10 +109,16 @@ export async function drainCardNotifications(env, send, now = Date.now()) {
   // Finish expired or exhausted jobs without disturbing a live claim.
   await env.DB.prepare("UPDATE notification_jobs SET state = 'failed', payload = '{}', lease_until = NULL, last_error = 'retry limit or expiry' WHERE state = 'pending' AND (created_at < ?1 OR attempts >= ?2) AND (lease_until IS NULL OR lease_until <= ?3)")
     .bind(new Date(now - 86400000).toISOString(), MAX_ATTEMPTS, at).run();
-  async function selectJobs(limit) {
-    const {results} = await env.DB.prepare(`SELECT id, login, attempts, due_at FROM notification_jobs
-      WHERE state = 'pending' AND due_at <= ?1 AND (lease_until IS NULL OR lease_until <= ?1) AND attempts < ?2
-      ORDER BY due_at, rowid LIMIT ?3`).bind(at, MAX_ATTEMPTS, limit).all();
+  async function selectJobs(limit, after) {
+    const eligible = `SELECT id, login, attempts, due_at, rowid AS queue_rowid FROM notification_jobs
+      WHERE state = 'pending' AND due_at <= ?1 AND (lease_until IS NULL OR lease_until <= ?1) AND attempts < ?2`;
+    // Separate the ranges so SQLite can seek past rows sharing the deadline.
+    const query = after ? `${eligible} AND due_at = ?4 AND rowid > ?5
+      UNION ALL
+      ${eligible} AND due_at > ?4` : eligible;
+    const cursor = after ? [after.due_at, after.queue_rowid] : [];
+    const {results} = await env.DB.prepare(`${query} ORDER BY due_at, queue_rowid LIMIT ?3`)
+      .bind(at, MAX_ATTEMPTS, limit, ...cursor).all();
     return results || [];
   }
   async function drainBatch(jobs) {
@@ -155,9 +161,10 @@ export async function drainCardNotifications(env, send, now = Date.now()) {
     if (candidates.length) {
       await drainBatch(candidates.slice(0, DRAIN_BATCH_SIZE));
     } else if (blockedLogins.size === 1 && lookahead.length === 2 * DRAIN_BATCH_SIZE) {
-      // One recipient can fill both pages during a long lease. Check one
-      // further page for the oldest unrelated card and use a single slot.
-      const next = (await selectJobs(3 * DRAIN_BATCH_SIZE)).find(job => !blockedLogins.has(job.login));
+      // One recipient can fill both pages during a long lease. Resume past
+      // those rows and use a single slot for the oldest unrelated card.
+      const next = (await selectJobs(3 * DRAIN_BATCH_SIZE, lookahead.at(-1)))
+        .find(job => !blockedLogins.has(job.login));
       if (next) await runCardNotification(env, next.id, send, now, next);
     }
   }
