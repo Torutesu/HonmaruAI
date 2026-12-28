@@ -3,17 +3,31 @@ import { scan } from "./dlp.js";
 import { sha256Hex } from "./auth.js";
 import { accessFor, mayRead } from "./access.js";
 
+const legacyAgentJoin = `LEFT JOIN custom_agents a ON a.org_id=m.org_id AND 'agent:'||a.id=m.author_login`;
+// SQLite can store a text ID or its raw bytes as distinct keys. Slice bytes
+// to preserve embedded NULs, probe both keys, then apply the original match.
+const agentIdBytes = "substr(CAST(m.author_login AS BLOB),7)";
+const indexedAgentJoin = `${legacyAgentJoin}
+    AND a.id IN (CAST(${agentIdBytes} AS TEXT), ${agentIdBytes})`;
+
 // Reused inside INSERT so a deletion/edit between preview and publication
 // cannot leave a public copy after the source mutation has already completed.
-const sourceStateSql = (org, channel, thread) => `SELECT json_group_array(json_array(
-  id,body,kind,author_login,created_at,parent_id,thread_title,name,attachments)) AS state
-  FROM (SELECT m.*,td.title AS thread_title,COALESCE(a.name,u.name,'') AS name,
+const sourceStateSql = (org, channel, thread) => {
+  const state = "json_group_array(json_array(id,body,kind,author_login,created_at,parent_id,thread_title,name,attachments))";
+  const rows = agentJoin => `SELECT m.*,m.rowid AS source_rowid,td.title AS thread_title,COALESCE(a.name,u.name,'') AS name,
     (SELECT COUNT(*) FROM message_files f WHERE f.org_id=m.org_id AND f.channel=m.channel AND f.message_id=m.id) AS attachments
     FROM channel_messages m LEFT JOIN users u ON u.login=m.author_login
     LEFT JOIN channel_thread_details td ON td.org_id=m.org_id AND td.message_id=m.id
-    LEFT JOIN custom_agents a ON a.org_id=m.org_id AND 'agent:'||a.id=m.author_login
+    ${agentJoin}
     WHERE m.org_id=${org} AND m.channel=${channel} AND (m.id=${thread} OR m.parent_id=${thread})
-      AND m.deleted_at IS NULL ORDER BY m.rowid)`;
+      AND m.deleted_at IS NULL ORDER BY m.rowid`;
+  // Two matches for one message used the legacy join order. Keep that
+  // order in the serialized state and resolve it within the same statement.
+  return `SELECT COALESCE(
+    (SELECT CASE WHEN COUNT(*)=COUNT(DISTINCT source_rowid) THEN ${state} END FROM (${rows(indexedAgentJoin)})),
+    (SELECT ${state} FROM (${rows(legacyAgentJoin)}))
+  ) AS state`;
+};
 
 async function sharingBoundary(db, orgId, channel, userId) {
   const creator = await db.prepare(`SELECT u.login FROM memberships m JOIN users u ON u.github_id=m.user_github_id
@@ -57,16 +71,20 @@ export async function previewThreadShare(db, orgId, channel, threadId) {
   const root = await getMessage(db, orgId, threadId);
   if (!root || root.deleted_at || root.parent_id || root.channel !== channel)
     return { error: "No such thread.", status: 404 };
-  const { results = [] } = await db.prepare(`SELECT m.id, m.body, m.kind, m.created_at,
+  const readRows = agentJoin => db.prepare(`SELECT m.id, m.body, m.kind, m.created_at,
     COALESCE(a.name,u.name,CASE WHEN m.kind='ai' THEN 'AI' ELSE 'Member' END) AS name,
     (SELECT COUNT(*) FROM message_files f WHERE f.org_id=m.org_id AND f.channel=m.channel AND f.message_id=m.id) AS attachments
     FROM channel_messages m LEFT JOIN users u ON u.login=m.author_login
-    LEFT JOIN custom_agents a ON a.org_id=m.org_id AND 'agent:'||a.id=m.author_login
+    ${agentJoin}
     WHERE m.org_id=?1 AND m.channel=?2 AND (m.id=?3 OR m.parent_id=?3)
       AND m.deleted_at IS NULL
       AND EXISTS (SELECT 1 FROM channel_messages r WHERE r.org_id=?1 AND r.id=?3 AND r.deleted_at IS NULL)
     ORDER BY CASE WHEN m.id=?3 THEN 0 ELSE 1 END,m.created_at,m.rowid`)
     .bind(orgId, channel, threadId).all();
+  let { results = [] } = await readRows(indexedAgentJoin);
+  if (new Set(results.map(row => row.id)).size !== results.length) {
+    ({ results = [] } = await readRows(legacyAgentJoin));
+  }
   if (!results.some(row => row.id === threadId)) return { error: "No such thread.", status: 404 };
   const snapshot = {
     version: 1,
