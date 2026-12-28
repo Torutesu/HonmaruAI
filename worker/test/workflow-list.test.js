@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { env } from 'cloudflare:test';
 import { beforeEach, expect, test } from 'vitest';
+import { ROLE_RANK } from '../src/auth.js';
 import { createSession, upsertMembership, upsertUser } from '../src/db.js';
 import { handleHarness } from '../src/harness/routes.js';
 import { listWorkflows, mayViewWorkflow } from '../src/harness/workflows.js';
@@ -17,23 +18,28 @@ async function room(orgId, slug, privateRoom = 0) {
     .bind(orgId, slug, privateRoom, at).run();
 }
 
-async function workflow(id, { orgId = org, channel = 'b:ops', source, trigger = 'manual', secret = null } = {}) {
+async function workflow(id, { orgId = org, channel = 'b:ops', channels = [channel], source, trigger = 'manual', secret = null } = {}) {
+  const steps = channels.map(channel => ({ type: 'post', channel, text: 'Done' }));
   await env.DB.prepare('INSERT INTO hx_workflows(id,org_id,name,trigger,steps,hook_secret,created_by,created_at,updated_at) VALUES(?1,?2,?1,?3,?4,?5,?6,?7,?7)')
-    .bind(id, orgId, JSON.stringify({ type: trigger }), JSON.stringify([{ type: 'post', channel, text: 'Done' }]), secret, viewerId, at).run();
+    .bind(id, orgId, JSON.stringify({ type: trigger }), JSON.stringify(steps), secret, viewerId, at).run();
   if (source) {
     await env.DB.prepare('INSERT INTO hx_workflow_sources(org_id,workflow_id,channel,thread_id,created_by) VALUES(?1,?2,?3,?2,?4)')
       .bind(orgId, id, source, viewerId).run();
   }
 }
 
-function observeReads(onRead) {
+function observeReads(onRead = () => {}, afterRead) {
   return {
     prepare(sql) {
       return {
         bind(...values) {
           const statement = env.DB.prepare(sql).bind(...values);
           return {
-            async all() { await onRead(sql); return statement.all(); },
+            async all() {
+              await onRead(sql);
+              const result = await statement.all();
+              return (await afterRead?.(sql, result)) ?? result;
+            },
             async first() { await onRead(sql); return statement.first(); },
             run: () => statement.run(),
           };
@@ -42,6 +48,9 @@ function observeReads(onRead) {
     },
   };
 }
+
+const setViewerRole = role => env.DB.prepare('UPDATE memberships SET role=?3 WHERE org_id=?1 AND user_github_id=?2')
+  .bind(org, viewerId, role).run();
 
 beforeEach(async () => {
   await upsertUser(env.DB, { githubId: viewerId, login: 'viewer' });
@@ -126,6 +135,70 @@ test('room access, source moves and changed steps are checked after workflow met
   assert.deepEqual((await listWorkflows(db, org, viewer)).map(item => item.id), []);
 });
 
+test('a late guest demotion hides both Room-only and multi-Room workflows', async () => {
+  await room(org, 'research');
+  await workflow('single');
+  await workflow('multiple', { channels: ['b:ops', 'b:research'] });
+  let demoted = false;
+  const db = observeReads(async sql => {
+    if (!sql.includes('readable_rooms AS MATERIALIZED')) return;
+    await setViewerRole('guest');
+    demoted = true;
+  });
+  const items = await listWorkflows(db, org, viewer);
+  assert.equal(demoted, true);
+  assert.deepEqual(items.map(item => item.id), []);
+});
+
+test.each(['\t GUEST\u00a0', 'unrecognized'])('a changed workspace role %j cannot release any workflow', async role => {
+  await room(org, 'research');
+  await workflow('single');
+  await workflow('multiple', { channels: ['b:ops', 'b:research'] });
+  let changed = false;
+  const db = observeReads(undefined, async sql => {
+    if (!sql.includes('FROM hx_workflows') || !sql.includes('ORDER BY')) return;
+    await setViewerRole(role);
+    changed = true;
+  });
+  const items = await listWorkflows(db, org, viewer);
+  assert.equal(changed, true);
+  assert.deepEqual(items.map(item => item.id), []);
+});
+
+test('a denied Room does not hide a visible fallback workflow from a current member', async () => {
+  await room(org, 'private', 1);
+  await room(org, 'research');
+  await workflow('denied', { channel: 'b:private' });
+  await workflow('multiple', { channels: ['b:ops', 'b:research'] });
+  assert.deepEqual((await listWorkflows(env.DB, org, viewer)).map(item => item.id), ['multiple']);
+});
+
+test('a listing of fallback workflows checks current membership and propagates read failures', async () => {
+  await room(org, 'research');
+  await workflow('fallback', { channels: ['b:ops', 'b:research'] });
+  assert.deepEqual((await listWorkflows(env.DB, org, viewer)).map(item => item.id), ['fallback']);
+  const membershipRead = 'SELECT role FROM memberships WHERE org_id=?1 AND user_github_id=?2';
+  const db = observeReads(sql => {
+    if (sql === membershipRead) throw new Error('membership read unavailable');
+  });
+  await expect(listWorkflows(db, org, viewer)).rejects.toThrow('membership read unavailable');
+  const removed = observeReads(async sql => {
+    if (sql === membershipRead) {
+      await env.DB.prepare('DELETE FROM memberships WHERE org_id=?1 AND user_github_id=?2').bind(org, viewerId).run();
+    }
+  });
+  assert.deepEqual((await listWorkflows(removed, org, viewer)).map(item => item.id), []);
+});
+
+test('all recognized non-guest roles can still list workflows', async () => {
+  await workflow('single');
+  for (const role of ROLE_RANK.keys()) {
+    if (role === 'guest') continue;
+    await setViewerRole(`\t ${role.toUpperCase()}\u00a0`);
+    assert.deepEqual((await listWorkflows(env.DB, org, viewer)).map(item => item.id), ['single']);
+  }
+});
+
 test('missing rooms, tombstones and failed reads never expose a workflow', async () => {
   await room(org, 'deleted');
   await workflow('missing', { channel: 'b:missing' });
@@ -139,6 +212,9 @@ test('missing rooms, tombstones and failed reads never expose a workflow', async
   await expect(listWorkflows(observeReads(sql => {
     if (sql.includes('FROM businesses')) throw new Error('room access read unavailable');
   }), org, viewer)).rejects.toThrow('room access read unavailable');
+  await expect(listWorkflows(observeReads(undefined, (sql, result) => {
+    if (sql.includes('readable_rooms AS MATERIALIZED')) return { ...result, success: false };
+  }), org, viewer)).rejects.toThrow('Could not read workflow listing permissions.');
 });
 
 test('listing seals legacy credentials without returning them', async () => {

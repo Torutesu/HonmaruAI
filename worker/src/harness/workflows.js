@@ -7,6 +7,7 @@ import {ensureWorkflowSafety,readWorkflowSafety,workflowSafetyColumns,workflowBu
 import {managedAutomationGuard,managedAutomationRelease,managedAutomationMayRun} from './appAutomationGuard.js';
 import {workflowApprovalClaimAuthority,workflowEffectAuthority} from './workflowEffectAuthority.js';
 import { mayUseApp, mayUseTable, mayWriteTableRecords } from './resourceAccess.js';
+import { ROLE_RANK } from '../auth.js';
 import { allowed } from '../permissions.js';
 import { appConnectionsForViewer,invokeAppConnection } from './appConnectionGrants.js';
 import { holdWorkflowEvent } from './workflowHeld.js';
@@ -689,26 +690,44 @@ export async function listWorkflows(db, orgId, { viewerId } = {}) {
     .bind(orgId, JSON.stringify(entries.map(({ wf }) => wf.id))).all();
   const safetyById = new Map(safetyRows.map(({ workflow_id, ...safety }) => [workflow_id, safety]));
 
-  // Read room access and the current source together, after other reads. A
-  // moved source or changed definition can require permissions we haven't checked.
+  // Recheck membership for every entry after the per-workflow checks. When
+  // there are Room candidates, read membership, Room access and sources in
+  // the same statement so a demotion cannot leave fallback entries visible.
   const rooms = new Map();
+  let viewerRole;
   if (roomCandidates.size) {
-    const { results: readable } = await db.prepare(`WITH candidates AS (
+    const { success, results: readable } = await db.prepare(`WITH candidates AS (
         SELECT key AS workflow_id,value AS channel FROM json_each(?3)
       ), readable_rooms AS MATERIALIZED (
         SELECT candidate.channel FROM (SELECT DISTINCT channel FROM candidates) candidate
         WHERE ${conversationWriteAuthority('?1', 'candidate.channel', '?2')}
           AND NOT EXISTS(SELECT 1 FROM hx_room_access room
             WHERE room.org_id=?1 AND room.channel=candidate.channel AND room.deleted_at IS NOT NULL)
+      ), readable_workflows AS (
+        SELECT w.id,w.trigger,w.steps,source.channel AS sourceChannel
+        FROM candidates candidate
+        JOIN readable_rooms room ON room.channel=candidate.channel
+        JOIN hx_workflows w ON w.org_id=?1 AND w.id=candidate.workflow_id
+        LEFT JOIN hx_workflow_sources source ON source.org_id=w.org_id AND source.workflow_id=w.id
+        WHERE source.workflow_id IS NULL OR source.channel=candidate.channel
       )
-      SELECT w.id,w.trigger,w.steps,source.channel AS sourceChannel
-      FROM candidates candidate
-      JOIN readable_rooms room ON room.channel=candidate.channel
-      JOIN hx_workflows w ON w.org_id=?1 AND w.id=candidate.workflow_id
-      LEFT JOIN hx_workflow_sources source ON source.org_id=w.org_id AND source.workflow_id=w.id
-      WHERE source.workflow_id IS NULL OR source.channel=candidate.channel`)
+      SELECT member.role AS viewerRole,w.*
+      FROM memberships member LEFT JOIN readable_workflows w ON 1
+      WHERE member.org_id=?1 AND member.user_github_id=?2`)
       .bind(orgId, String(viewerId), JSON.stringify(Object.fromEntries(roomCandidates))).all();
-    for (const room of readable) rooms.set(room.id, room);
+    if (success === false || !Array.isArray(readable)) throw new Error('Could not read workflow listing permissions.');
+    viewerRole = readable[0]?.viewerRole;
+    for (const room of readable) {
+      if (room.id != null) rooms.set(room.id, room);
+    }
+  } else if (viewerId) {
+    const member = await db.prepare('SELECT role FROM memberships WHERE org_id=?1 AND user_github_id=?2')
+      .bind(orgId, String(viewerId)).first();
+    viewerRole = member?.role;
+  }
+  if (viewerId) {
+    const role = typeof viewerRole === 'string' ? viewerRole.trim().toLowerCase() : null;
+    if (role === 'guest' || !ROLE_RANK.has(role)) return [];
   }
 
   const visible = [];
