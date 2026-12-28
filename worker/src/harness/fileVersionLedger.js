@@ -36,6 +36,7 @@ export async function appendFileVersion(db,{orgId,fileId,expectedVersion,created
  }
  if(stageId!==null)required(stageId,'upload stage');
  const operationId=crypto.randomUUID(),version=expectedVersion+1;
+ // The suffix seeks the upload recovery index. The full key and workspace still decide matches.
  const results=await db.batch([
   db.prepare(`INSERT INTO hx_workspace_file_versions(org_id,file_id,version,operation_id,kind,object_key,content_hash,content_type,size,created_by,created_login,created_at,restored_from)
    SELECT f.org_id,f.id,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT login FROM users WHERE github_id=?10),?11,?12 FROM hx_workspace_files f
@@ -43,7 +44,10 @@ export async function appendFileVersion(db,{orgId,fileId,expectedVersion,created
     AND ${authoritySql||fileScopeAuthority('f.org_id','f.scope','?10')}
     AND (?5!='deleted' OR ${fileDeleteAuthority('f.org_id','f.created_by','?10','f.scope')})
     AND (?5='deleted' OR (NOT EXISTS(SELECT 1 FROM media_deletions pending WHERE pending.key=?6)
-     AND NOT EXISTS(SELECT 1 FROM hx_workspace_file_versions retired JOIN hx_workspace_file_purges gone ON gone.org_id=retired.org_id AND gone.file_id=retired.file_id AND gone.version=retired.version WHERE retired.org_id=f.org_id AND retired.object_key=?6)))
+     AND NOT EXISTS(SELECT 1 FROM hx_workspace_file_versions retired JOIN hx_workspace_file_purges gone
+      ON gone.org_id=retired.org_id AND gone.file_id=retired.file_id AND gone.version=retired.version
+      WHERE retired.org_id=f.org_id AND retired.object_key=?6
+       AND substr(retired.object_key,-12)=substr(?6,-12))))
     AND (?14 IS NULL OR EXISTS(SELECT 1 FROM hx_workspace_file_uploads upload WHERE upload.org_id=f.org_id AND upload.file_id=f.id AND upload.id=?14 AND upload.object_key=?6 AND upload.created_by=?10 AND upload.expected_version=?13 AND upload.status='uploading' AND upload.expires_at>?15))
     AND (?12 IS NULL OR EXISTS(SELECT 1 FROM hx_workspace_file_versions old WHERE old.org_id=f.org_id AND old.file_id=f.id AND old.version=?12
       AND old.kind='content' AND old.content_hash=?7 AND old.content_type=?8 AND old.size=?9
