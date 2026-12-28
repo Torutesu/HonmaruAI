@@ -1042,6 +1042,8 @@ export async function readsFor(db, orgId, login, members, versioned = false) {
 /// Where this person can read: every public channel and the private ones
 /// they are in — for a guest, only the channels they were let into — their
 /// own DMs, and their group DMs. (`?1` the workspace, `?2` the login.)
+/// Build the private-room list once per statement. The room slug is NOT NULL,
+/// so the list contains only non-null keys using the stored channel prefix.
 /// viewOf with their access checks each row again, but the rule is whole
 /// here, as mayRead has it, so it holds before a LIMIT: a guest's search
 /// was cut to its newest 30 matches first, and matches in public channels
@@ -1049,7 +1051,7 @@ export async function readsFor(db, orgId, login, members, versioned = false) {
 export const VISIBLE = `(
   (m.channel LIKE 'b:%' AND (
      EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id = ?1 AND c.channel = m.channel AND c.login = ?2)
-     OR (NOT EXISTS (SELECT 1 FROM businesses b WHERE b.org_id = ?1 AND 'b:' || b.slug = m.channel AND b.private = 1)
+     OR (m.channel NOT IN (SELECT 'b:' || b.slug FROM businesses b WHERE b.org_id = ?1 AND b.private = 1)
          AND NOT EXISTS (SELECT 1 FROM memberships ms JOIN users gu ON gu.github_id = ms.user_github_id
                           WHERE ms.org_id = ?1 AND gu.login = ?2 AND LOWER(ms.role) = 'guest'))))
   OR m.channel LIKE 'dm:' || ?2 || '|%' OR m.channel LIKE 'dm:%|' || ?2
