@@ -663,8 +663,8 @@ CREATE TABLE IF NOT EXISTS channel_messages (
      Last, where migrations.sql's ALTER appends it on older databases. */
   keep_replies  INTEGER NOT NULL DEFAULT 0
 );
-/* The client ID and thread indexes are in migrations.sql after the ALTERs
-   that add their columns, for the same reason as `ref` above. */
+/* The index for `client_id` is in migrations.sql, after the ALTER that adds
+   it, for the same reason as `ref` above. */
 CREATE INDEX IF NOT EXISTS idx_channel_messages ON channel_messages(org_id, channel, created_at);
 
 /* One emoji from one person on one message. A browser is told who reacted

@@ -265,6 +265,12 @@ test("references scan the whole thread in pages and enforce app visibility", asy
 
 test("filtered references resume a bounded scan in row order and recheck access each page", async () => {
   const root = await say(toru, "Root");
+  await env.DB.prepare(`WITH RECURSIVE hidden(n) AS (
+    VALUES (1) UNION ALL SELECT n+1 FROM hidden WHERE n<1200
+  ) INSERT INTO channel_messages (id,org_id,channel,body,created_at,parent_id,deleted_at)
+    SELECT 'hidden-'||n,?1,CASE WHEN n%2=0 THEN 'b:cafe' ELSE 'b:other' END,
+      '](#/apps/private/other)', '2026-01-01',?2,CASE WHEN n%2=0 THEN '2026-01-01' END
+    FROM hidden`).bind(ORG, root.id).run();
   await env.DB.prepare(`WITH RECURSIVE replies(n) AS (
     VALUES (1) UNION ALL SELECT n+1 FROM replies WHERE n<514
   ) INSERT INTO channel_messages (id,org_id,channel,body,created_at,parent_id)
@@ -284,6 +290,17 @@ test("filtered references resume a bounded scan in row order and recheck access 
   expect(last.nextCursor).toBeNull();
   await env.DB.prepare("UPDATE channel_messages SET deleted_at='2026-01-01' WHERE org_id=?1 AND id=?2").bind(ORG, root.id).run();
   expect((await call(next, toru)).status).toBe(404);
+});
+
+test("reference scan seeks only live replies in the indexed room", async () => {
+  const index = await env.DB.prepare("SELECT sql FROM sqlite_master WHERE name='idx_channel_thread_reference_scan'").first();
+  expect(index.sql).toContain("WHERE deleted_at IS NULL AND parent_id IS NOT NULL");
+  const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN SELECT rowid
+    FROM channel_messages INDEXED BY idx_channel_thread_reference_scan
+    WHERE org_id=?1 AND channel=?2 AND parent_id=?3 AND deleted_at IS NULL AND rowid>?4
+    ORDER BY rowid LIMIT 1 OFFSET 512`).bind(ORG, "b:cafe", "root", 0).all();
+  expect(results.map(row => row.detail).join(" ")).toMatch(/SEARCH.*idx_channel_thread_reference_scan.*rowid>\?/);
+  expect(results.map(row => row.detail).join(" ")).not.toContain("TEMP B-TREE");
 });
 
 test("references exclude deleted messages, unsent files and files from another room", async () => {

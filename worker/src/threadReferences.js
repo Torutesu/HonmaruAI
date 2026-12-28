@@ -29,18 +29,19 @@ function referenceCandidates(db, orgId, key, id, after) {
   ), messages AS (
     SELECT rowid AS position, id, body FROM channel_messages
     WHERE org_id=?1 AND channel=?2 AND id=?3 AND deleted_at IS NULL AND rowid>?4
-      AND rowid<=COALESCE((SELECT position FROM boundary), 9223372036854775807)
+      AND rowid<=COALESCE((SELECT position-1 FROM boundary), 9223372036854775807)
     UNION ALL
     SELECT rowid AS position, id, body FROM channel_messages INDEXED BY idx_channel_thread_reference_scan
     WHERE org_id=?1 AND channel=?2 AND parent_id=?3 AND deleted_at IS NULL AND rowid>?4
-      AND rowid<=COALESCE((SELECT position FROM boundary), 9223372036854775807)
+      AND rowid<=COALESCE((SELECT position-1 FROM boundary), 9223372036854775807)
   )
-  SELECT position, id, body, position IS (SELECT position FROM boundary) AS scan_boundary
-  FROM messages
-  WHERE position IS (SELECT position FROM boundary) OR instr(body, ?5)>0 OR EXISTS (
+  SELECT position, id, body, 0 AS scan_boundary FROM messages
+  WHERE instr(body, ?5)>0 OR EXISTS (
     SELECT 1 FROM message_files f INDEXED BY idx_message_files
     WHERE f.org_id=?1 AND f.channel=?2 AND f.message_id=messages.id
   )
+  UNION ALL
+  SELECT position, NULL, NULL, 1 FROM boundary
   ORDER BY position LIMIT ${PAGE_SIZE + 1}`)
     .bind(orgId, key, id, after, APP_LINK_MARKER).all();
 }
