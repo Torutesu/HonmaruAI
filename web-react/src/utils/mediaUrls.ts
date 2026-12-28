@@ -20,6 +20,7 @@ export const fileSrc = (base: string, url: string) => (/^https?:\/\//.test(url) 
 
 interface Fresh { url: string; expiresAt: number }
 export interface PhotoAddress { src?: string; expiresAt: number; cacheable: boolean; denied: boolean }
+export interface FilePreviewAccess { reader: number; currentUrl: () => string | undefined }
 const fresh = new Map<string, Fresh>()
 const listeners = new Set<() => void>()
 let api: { httpBase: string; orgId: string; sessionToken: string } | null = null
@@ -223,8 +224,18 @@ export function useFileUrls(base: string, files: FileRef[] | undefined) {
     const timer = setTimeout(redraw, Math.min(Math.max(0, expires - Date.now()), 2 ** 31 - 1))
     return () => clearTimeout(timer)
   }, [expires])
+  const reader = scope
   return {
-    photoScope: scope,
+    photoScope: reader,
+    preview: (f: FileRef): FilePreviewAccess => ({
+      reader,
+      // Check the lease again for each lazy read, including reads already in flight.
+      currentUrl: () => {
+        if (scope !== reader || sessionRejected || addressDenied(f)) return
+        const current = addressOf(f)
+        if (!current.expiresAt || current.expiresAt > Date.now()) return fileSrc(base, current.url)
+      },
+    }),
     photo: (f: FileRef): PhotoAddress => {
       const current = addressOf(f)
       const denied = sessionRejected || addressDenied(f)

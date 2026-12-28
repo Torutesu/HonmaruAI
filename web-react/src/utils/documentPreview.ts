@@ -7,9 +7,13 @@ export function documentKind(type:string,name:string):DocumentKind|null{
  if(mime==='application/octet-stream'&&/\.(txt|md|json|log|yaml|yml|xml)$/i.test(name))return 'text'
  return null
 }
+export const PREVIEW_UNAVAILABLE='ファイルを取得できませんでした。閉じてから再度開いてください。'
+export const documentFetchOptions={credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'} as const
 export async function documentBytes(url:string,limit:number,signal:AbortSignal):Promise<Uint8Array>{
- const response=await fetch(url,{signal,credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'})
- if(!response.ok)throw new Error('ファイルを取得できませんでした。閉じてから再度開いてください。')
+ return readDocumentBytes(await fetch(url,{...documentFetchOptions,signal}),limit)
+}
+export async function readDocumentBytes(response:Response,limit:number):Promise<Uint8Array>{
+ if(!response.ok)throw new Error(PREVIEW_UNAVAILABLE)
  if(Number(response.headers.get('content-length'))>limit){await response.body?.cancel();throw new Error('プレビューできるサイズを超えています。ダウンロードして確認してください。')}
  if(!response.body)throw new Error('ファイルの内容を読み込めませんでした。')
  const reader=response.body.getReader(),chunks:Uint8Array[]=[]
