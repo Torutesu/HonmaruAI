@@ -412,17 +412,24 @@ final class ChatStore: ObservableObject {
     /// In the order the person dragged them into (on the web); the rest
     /// follow in the team's order.
     var channels: [ChatConversation] {
-        let list = businesses.map { ChatConversation(kind: .channel, view: "b:\($0.slug)", name: $0.name, member: nil, isPrivate: $0.isPrivate == true) }
-        return ChatConversation.inOrder(list, sidebar.order ?? [])
+        ChatConversation.inOrder(businesses.map(channelConversation), sidebar.order ?? [])
     }
+
+    private func channelConversation(_ business: ChatBusiness) -> ChatConversation {
+        ChatConversation(kind: .channel, view: "b:\(business.slug)", name: business.name, member: nil, isPrivate: business.isPrivate == true)
+    }
+
     /// Group DMs, named by their people, newest talk first.
     var groupConversations: [ChatConversation] {
-        groups.map { g in
-            let names = g.refs.map { ref in members.first { $0.ref == ref }?.name ?? String(localized: "a teammate") }
-            return ChatConversation(kind: .group, view: g.view, name: ListFormatter.localizedString(byJoining: names), member: nil, refs: g.refs)
-        }
-        .sorted { (activity[$0.view]?.lastAt ?? "") > (activity[$1.view]?.lastAt ?? "") }
+        groups.map(groupConversation)
+            .sorted { (activity[$0.view]?.lastAt ?? "") > (activity[$1.view]?.lastAt ?? "") }
     }
+
+    private func groupConversation(_ group: ChatGroup) -> ChatConversation {
+        let names = group.refs.map { ref in members.first { $0.ref == ref }?.name ?? String(localized: "a teammate") }
+        return ChatConversation(kind: .group, view: group.view, name: ListFormatter.localizedString(byJoining: names), member: nil, refs: group.refs)
+    }
+
     func emojiURL(_ name: String) -> URL? {
         let bare = name.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
         guard let e = emoji.first(where: { $0.name == bare }) else { return nil }
@@ -443,9 +450,14 @@ final class ChatStore: ObservableObject {
         return URL(string: "\(web.absoluteString)/#/m/\(id)\(org)")
     }
     var people: [ChatConversation] {
-        members.filter { !$0.mine }.map { ChatConversation(kind: .person, view: "dm:\($0.ref)", name: $0.name, member: $0) }
+        members.filter { !$0.mine }.map(personConversation)
             .sorted { (activity[$0.view]?.lastAt ?? "") > (activity[$1.view]?.lastAt ?? "") }
     }
+
+    private func personConversation(_ member: ChatMember) -> ChatConversation {
+        ChatConversation(kind: .person, view: "dm:\(member.ref)", name: member.name, member: member)
+    }
+
     /// Conversations with agents that have something in them, newest first.
     var agentConversations: [ChatConversation] {
         ChatConversation.agentConversations(agents: agents, activity: activity)
@@ -455,7 +467,19 @@ final class ChatStore: ObservableObject {
             let id = String(view.dropFirst(3))
             return agents.first { $0.id == id }.map { ChatConversation.forAgent($0) }
         }
-        return (channels + people + groupConversations).first { $0.view == view }
+        // The prefix is ASCII. Split before the ID even if it starts with a combining mark.
+        if view.utf8.starts(with: "b:".utf8) {
+            let slug = String(decoding: view.utf8.dropFirst(2), as: UTF8.self)
+            if let business = businesses.first(where: { $0.slug == slug }) {
+                return channelConversation(business)
+            }
+        } else if view.utf8.starts(with: "dm:".utf8) {
+            let ref = String(decoding: view.utf8.dropFirst(3), as: UTF8.self)
+            if let member = members.first(where: { !$0.mine && $0.ref == ref }) {
+                return personConversation(member)
+            }
+        }
+        return groups.first { $0.view == view }.map(groupConversation)
     }
 
     /// Said since you last read, and not muted.
@@ -465,7 +489,12 @@ final class ChatStore: ObservableObject {
     }
     var unreadInbox: Int { inbox.filter(\.unread).count }
     /// Direct and group conversations with something new, for the DMs tab.
-    var unreadDMs: Int { (people + groupConversations).filter { isFresh($0.view) }.count }
+    var unreadDMs: Int {
+        var count = 0
+        for member in members where !member.mine && isFresh("dm:\(member.ref)") { count += 1 }
+        for group in groups where isFresh(group.view) { count += 1 }
+        return count
+    }
     func mentions(in view: String) -> Int { inbox.filter { $0.unread && $0.type == "mention" && $0.message.channel == view }.count }
     func nameOf(ref: String) -> String {
         if ref == myRef { return String(localized: "You") }
