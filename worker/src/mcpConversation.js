@@ -80,3 +80,16 @@ export function mcpAudienceSql(scopes, alias = 'm') {
   const dmAllowed = scopes.includes('chat:dm') ? `OR ${channel} LIKE 'dm:%' OR ${channel} LIKE 'g:%'` : '';
   return `((${channel} LIKE 'b:%' AND ${privateAllowed} AND EXISTS(SELECT 1 FROM businesses live WHERE live.org_id=?1 AND 'b:'||live.slug=${channel} AND live.archived_at IS NULL)) ${dmAllowed})`;
 }
+
+export async function createListedMcpDmResolver(env, actor) {
+  // Reauthorize the selected page with a fresh workspace roster. Check the
+  // reader in that roster too, in case membership changed while it was loading.
+  const { user, members } = await mcpConversationContext(env, actor);
+  requireWorkspaceMember(actor, members.find(member => member.mine));
+  return async (view, channel) => {
+    const resolved = await resolveChannel(env.DB, actor.orgId, user, view, members);
+    if (resolved?.kind !== 'dm' || resolved.key !== channel) throw new McpInputError('No accessible conversation.');
+    requireConversationScopes(actor, resolved);
+    return resolved;
+  };
+}
