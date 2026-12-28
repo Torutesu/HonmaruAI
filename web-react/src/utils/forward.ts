@@ -1,8 +1,12 @@
 import type { ChannelMessage, FileRef } from '../types/card'
 import { fileSrc } from './mediaUrls'
 import { hashForMessage } from './route'
+import { refusedOutright } from './pendingSend'
 
 type Api = { httpBase: string; orgId: string; sessionToken: string }
+
+const MAX_FORWARD_ATTEMPTS = 32
+export class ForwardLimitError extends Error {}
 
 // Recheck access before copying. Signed addresses are only used for the
 // download, never sent as message content or given our session header.
@@ -47,27 +51,46 @@ export function createForwardSender(api: Api) {
     const link = `${location.origin}${location.pathname}${hashForMessage(message.id, api.orgId)}`
     const quoted = showMessage && message.body ? message.body.split('\n').map(line => `> ${line}`).join('\n') : ''
     const body = [note, quoted, showMessage && `— ${attribution}`, link].filter(Boolean).join('\n')
+    if (/\/(?:files|f)\/[^\s?]+\?[^\s]*\bs=/i.test(body)) throw new Error('Signed media link')
     const sourceFiles = showMessage ? message.files || [] : []
-    const key = JSON.stringify([channel, body, sourceFiles.map(file => file.id)])
+    const identity = JSON.stringify([channel, body, sourceFiles.map(file => file.id)])
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity))
+    const key = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('')
     const previous = attempts.get(key)
     if (previous?.pending) return previous.pending
+    // Evicting an unresolved ID could turn its next retry into a second message.
+    if (!previous && attempts.size >= MAX_FORWARD_ATTEMPTS) throw new ForwardLimitError('Too many unconfirmed forwards.')
 
-    // Closing the dialog does not tell us whether a send reached the server.
     const id = previous?.id ?? `tmp-${crypto.randomUUID()}`
-    const pending = sendForward(api, channel, body, sourceFiles, id)
+    const pending = (async () => {
+      let mayHaveSent = false
+      try {
+        const files = await copyForwardFiles(api, channel, sourceFiles)
+        mayHaveSent = true
+        const sent = await fetch(`${api.httpBase}/channels/messages`, {
+          method: 'POST', headers: { 'x-session-token': api.sessionToken, 'content-type': 'application/json' },
+          body: JSON.stringify({ orgId: api.orgId, channel, body, clientId: id, ...(files.length ? { files } : {}) }),
+        })
+        if (!sent.ok) {
+          // The policy-unavailable response comes before a message is written.
+          const policyUnavailable = sent.status === 503 && (await sent.json().catch(() => null))?.code === 'dlp-unavailable'
+          mayHaveSent = !refusedOutright(sent.status) && !policyUnavailable
+          throw new Error('Forward failed')
+        }
+        attempts.delete(key)
+      } catch (error) {
+        // A definite failure today cannot settle an earlier ambiguous send.
+        if (previous || mayHaveSent) attempts.set(key, { id })
+        else attempts.delete(key)
+        throw error
+      }
+    })()
     attempts.set(key, { id, pending })
-    try {
-      await pending
-      attempts.delete(key)
-    } catch (error) {
-      attempts.set(key, { id })
-      throw error
-    }
+    return pending
   }
 }
 
-async function sendForward(api: Api, channel: string, body: string, sourceFiles: FileRef[], clientId: string) {
-  if (/\/(?:files|f)\/[^\s?]+\?[^\s]*\bs=/i.test(body)) throw new Error('Signed media link')
+async function copyForwardFiles(api: Api, channel: string, sourceFiles: FileRef[]) {
   const headers = { 'x-session-token': api.sessionToken }
   const files: string[] = []
   // Claimed ids cannot be reused. Copy sequentially to bound peak memory.
@@ -85,9 +108,5 @@ async function sendForward(api: Api, channel: string, body: string, sourceFiles:
     if (!id || id === file.id) throw new Error('Upload failed')
     files.push(id)
   }
-  const sent = await fetch(`${api.httpBase}/channels/messages`, {
-    method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
-    body: JSON.stringify({ orgId: api.orgId, channel, body, clientId, ...(files.length ? { files } : {}) }),
-  })
-  if (!sent.ok) throw new Error('Forward failed')
+  return files
 }

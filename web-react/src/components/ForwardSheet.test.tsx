@@ -53,8 +53,8 @@ function forwardFixture(reply: (postNumber: number, clientId: string) => Promise
         onSend={async (to, comment, show) => {
           try {
             await forwardMessage(message, to, comment, 'Author', show)
-            return true
-          } catch { return false }
+            return null
+          } catch { return 'That did not send. Try again.' }
         }} />)
     })
     act(() => root().findByProps({ 'data-forward-to': 'b:target' }).props.onClick())
@@ -69,7 +69,7 @@ function forwardFixture(reply: (postNumber: number, clientId: string) => Promise
 test('reopened forward retries after a policy outage without duplicating a send whose reply was lost', async () => {
   const delivered = new Set<string>()
   const ui = forwardFixture((postNumber, clientId) => {
-    if (postNumber === 1) return Response.json({ code: 'dlp-unavailable' }, { status: 503 })
+    if (postNumber === 1 || postNumber === 3) return Response.json({ code: 'dlp-unavailable' }, { status: 503 })
     delivered.add(clientId)
     if (postNumber === 2) throw Error('Response lost')
     return Response.json({})
@@ -90,10 +90,16 @@ test('reopened forward retries after a policy outage without duplicating a send 
     ui.open()
     await ui.send()
     expect(delivered.size).toBe(1)
+    expect(ui.close).not.toHaveBeenCalled()
+
+    ui.open()
+    await ui.send()
+    expect(delivered.size).toBe(1)
     expect(ui.close).toHaveBeenCalledOnce()
-    expect(ui.posts.map((p) => p.files)).toEqual([['copy-0'], ['copy-1'], ['copy-2']])
-    expect(ui.posts[0].clientId).toMatch(/^tmp-/)
-    expect(ui.posts.every((post) => post.clientId === ui.posts[0].clientId && post.body === ui.posts[0].body)).toBe(true)
+    expect(ui.posts.map((p) => p.files)).toEqual([['copy-0'], ['copy-1'], ['copy-2'], ['copy-3']])
+    expect(ui.posts[0].clientId).not.toBe(ui.posts[1].clientId)
+    expect(ui.posts[1].clientId).toMatch(/^tmp-/)
+    expect(ui.posts.slice(1).every((post) => post.clientId === ui.posts[1].clientId && post.body === ui.posts[1].body)).toBe(true)
 
     // Once the send is confirmed, a new forward can intentionally send another copy.
     ui.open()
@@ -105,20 +111,24 @@ test('reopened forward retries after a policy outage without duplicating a send 
 })
 
 test('a reopened dialog joins the same forward while the first send is slow', async () => {
+  const digest = vi.spyOn(crypto.subtle, 'digest')
   let finish!: (response: Response) => void
   const pending = new Promise<Response>((resolve) => { finish = resolve })
   const ui = forwardFixture(() => pending)
   try {
     ui.open()
     await ui.start()
-    expect(ui.posts).toHaveLength(1)
+    await vi.waitFor(() => expect(ui.posts).toHaveLength(1))
 
     ui.open()
     await ui.start()
+    expect(digest).toHaveBeenCalledTimes(2)
+    await act(async () => { await digest.mock.results[1].value })
     expect(ui.posts).toHaveLength(1)
     expect(ui.uploads()).toBe(1)
   } finally {
     await act(async () => finish(Response.json({})))
     ui.unmount()
+    digest.mockRestore()
   }
 })

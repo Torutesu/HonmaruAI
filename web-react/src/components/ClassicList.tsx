@@ -94,7 +94,7 @@ import { ProfileCard } from './ProfileCard'
 import { isOnline, statusShown, awayShown, nextExpiry, localTime } from '../utils/people'
 import { Sheet, SheetRow, MessageSheet, PeoplePicker, ForwardSheet, longPress } from './Sheet'
 import { PhoneDestinationComposer } from './PhoneDestinationComposer'
-import { copyImage, createForwardSender } from '../utils/forward'
+import { copyImage, createForwardSender, ForwardLimitError } from '../utils/forward'
 import { clipboardFiles, useUploads, PendingUploads, MessageFiles } from './Attachments'
 import { configureMediaUrls } from '../utils/mediaUrls'
 import { perfSample, serverTotal, configurePerfSamples } from '../utils/perfSamples'
@@ -3258,15 +3258,18 @@ export const ClassicList: React.FC<Props> = ({
     const who = m.kind === 'ai' ? t('Your AI') : (m.authorName || t('a teammate'))
     try {
       await forwardMessage(m, to, comment, src?.kind === 'channel' ? `${who}, #${src.name}` : who, showMessage)
-    } catch {
-      if (cacheScope.current === messageCache) setProblem(t('That did not send. Try again.'))
-      return false
+    } catch (error) {
+      const failure = error instanceof ForwardLimitError
+        ? t('Too many forwards are still unconfirmed. Retry an earlier forward before starting another.')
+        : t('That did not send. Try again.')
+      if (cacheScope.current === messageCache) setProblem(failure)
+      return failure
     }
-    if (cacheScope.current !== messageCache) return false
+    if (cacheScope.current !== messageCache) return t('That did not send. Try again.')
     const dest = everything.find((x) => x.view === to)
     setToast(t('Forwarded to {name}', { name: dest ? (dest.kind === 'channel' ? `#${dest.name}` : dest.name) : '' }))
     void loadMessages(to)
-    return true
+    return null
   }
   const messagesRef = useRef(messages)
   messagesRef.current = messages

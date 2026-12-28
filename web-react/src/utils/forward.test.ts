@@ -43,6 +43,49 @@ it('rejects signed links in the source text or note before uploading', async () 
   expect(request).not.toHaveBeenCalled()
 })
 
+it('bounds uncertain forwards without forgetting an earlier send ID', async () => {
+  const request = vi.fn(async (_url: string, _init?: RequestInit): Promise<Response> => { throw new Error('Response lost') })
+  vi.stubGlobal('fetch', request)
+  const forward = createForwardSender(api)
+  for (let i = 0; i < 32; i++) {
+    await expect(forward(message, 'target', `Note ${i}`, 'Alice')).rejects.toThrow('Response lost')
+  }
+  const first = JSON.parse(String(request.mock.calls[0][1]?.body))
+
+  await expect(forward(message, 'target', 'New note', 'Alice', true)).rejects.toThrow('Too many unconfirmed forwards')
+  expect(request).toHaveBeenCalledTimes(32)
+
+  request.mockImplementation(async () => Response.json({}))
+  await forward(message, 'target', 'Note 0', 'Alice')
+  expect(JSON.parse(String(request.mock.calls[32][1]?.body)).clientId).toBe(first.clientId)
+  await forward(message, 'target', 'New note', 'Alice')
+  expect(request).toHaveBeenCalledTimes(34)
+})
+
+it('rejects signed links before hashing, and frees capacity after failed copies and policy refusals', async () => {
+  const digest = vi.spyOn(crypto.subtle, 'digest')
+  const request = vi.fn(async (url: string) => url.endsWith('/media/urls')
+    ? Response.json({ files: {} })
+    : Response.json({ code: 'dlp-unavailable' }, { status: 503 }))
+  vi.stubGlobal('fetch', request)
+  const forward = createForwardSender(api)
+  try {
+    await expect(forward(message, 'target', '/files/p?s=test', 'Alice')).rejects.toThrow('Signed media link')
+    expect(digest).not.toHaveBeenCalled()
+    expect(request).not.toHaveBeenCalled()
+    for (let i = 0; i < 33; i++) {
+      await expect(forward(message, 'target', `Copy ${i}`, 'Alice', true)).rejects.toThrow('File unavailable')
+      await expect(forward(message, 'target', `Refusal ${i}`, 'Alice')).rejects.toThrow('Forward failed')
+    }
+    expect(digest).toHaveBeenCalledTimes(66)
+    expect(request).toHaveBeenCalledTimes(66)
+    request.mockImplementation(async () => Response.json({}))
+    await forward(message, 'target', 'A fresh forward', 'Alice')
+  } finally {
+    digest.mockRestore()
+  }
+})
+
 it('writes image bytes rather than the signed address during the click', async () => {
   const request = vi.fn().mockResolvedValueOnce(Response.json({files:{old:{url:'/files/old?s=fresh'}}}))
     .mockResolvedValueOnce(new Response('x', {headers:{'content-type':'image/png'}}))

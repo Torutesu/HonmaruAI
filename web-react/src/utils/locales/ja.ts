@@ -1613,6 +1613,7 @@ const table: Record<string, string> = {
   'Enter to send · ⌘Enter sends and asks your AI for a decision': 'Enterで送信 · ⌘Enterで送信してAIに決定カードを作らせる',
   'Send as a decision': '決定カードとして送る',
   'That did not send. Try again.': '送信できませんでした。もう一度お試しください。',
+  'Too many forwards are still unconfirmed. Retry an earlier forward before starting another.': '転送結果を確認できていないメッセージが多すぎます。新しく転送する前に、先に転送したメッセージを再試行してください。',
   'That could not become a decision. Try again.': '決定カードにできませんでした。もう一度お試しください。',
   'New messages': '新しいメッセージ',
   '1 reply': '返信1件',

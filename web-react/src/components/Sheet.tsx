@@ -216,10 +216,10 @@ export const ForwardSheet: React.FC<{
   closed: boolean
   places: Array<{ view: string; name: string; kind: 'channel' | 'person' | 'group'; private?: boolean }>
   onClose: () => void
-  onSend: (to: string, comment: string, show: boolean) => Promise<boolean>
+  onSend: (to: string, comment: string, show: boolean) => Promise<string | null>
 }> = ({ message, base, closed, places, onClose, onSend }) => {
   const [show, setShow] = React.useState(!closed)
-  const [failed, setFailed] = React.useState(false)
+  const [failure, setFailure] = React.useState<string | null>(null)
   const t = useT()
   const [q, setQ] = React.useState('')
   const [to, setTo] = React.useState<string | null>(null)
@@ -239,7 +239,7 @@ export const ForwardSheet: React.FC<{
         : t('This is from a private conversation, so only a link goes. Whoever can read the original can open it.')}</p>
       {show && message.body && <blockquote className="msheet-quote">{message.body}</blockquote>}
       {show && !!message.files?.length && <div className="msheet-files"><MessageFiles base={base} files={message.files}/></div>}
-      {failed && <p role="alert">{t('That did not send. Try again.')}</p>}
+      {failure && <p role="alert">{failure}</p>}
       <label className="msheet-search">
         <Icon name="search" size={16} />
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('Find a conversation')} aria-label={t('Find a conversation')} />
@@ -259,11 +259,11 @@ export const ForwardSheet: React.FC<{
       <button type="button" className="msheet-go" disabled={!to || busy} data-forward-send="1" onClick={async () => {
         if (!to || busy) return
         setBusy(true)
-        setFailed(false)
-        const ok = await onSend(to, comment.trim(), show)
-        setFailed(!ok)
+        setFailure(null)
+        const problem = await onSend(to, comment.trim(), show)
+        setFailure(problem)
         setBusy(false)
-        if (ok) onClose()
+        if (!problem) onClose()
       }}>{busy ? t('Sending…') : t('Forward')}</button>
     </Sheet>
   )
