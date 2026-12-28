@@ -20,6 +20,8 @@ const WEEKDAYS_EN = [
   ["thursday", "thu", "thur", "thurs"], ["friday", "fri"], ["saturday", "sat"],
 ];
 const WEEKDAYS_JA = ["日", "月", "火", "水", "木", "金", "土"];
+const WALL_CLOCK_FORMATTER_LIMIT = 16;
+const wallClockFormatters = new Map();
 
 /// Whether a string names a time zone this runtime knows.
 export function isTimeZone(tz) {
@@ -35,10 +37,7 @@ export function isTimeZone(tz) {
 /// The wall clock in `tz` at `date`: year, month (1-12), day, hour, minute,
 /// weekday (0 = Sunday).
 export function zonedParts(date, tz) {
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz, hourCycle: "h23",
-    year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", weekday: "short",
-  });
+  const fmt = wallClockFormatter(tz);
   const out = {};
   for (const p of fmt.formatToParts(date)) out[p.type] = p.value;
   const weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(out.weekday);
@@ -46,6 +45,24 @@ export function zonedParts(date, tz) {
     year: Number(out.year), month: Number(out.month), day: Number(out.day),
     hour: Number(out.hour) % 24, minute: Number(out.minute), weekday,
   };
+}
+
+function wallClockFormatter(tz) {
+  const cached = wallClockFormatters.get(tz);
+  if (cached) return cached;
+
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz, hourCycle: "h23",
+    year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", weekday: "short",
+  });
+  // Keep only explicit zone strings whose construction succeeded.
+  if (typeof tz === "string" && tz && tz.length <= 64) {
+    if (wallClockFormatters.size >= WALL_CLOCK_FORMATTER_LIMIT) {
+      wallClockFormatters.delete(wallClockFormatters.keys().next().value);
+    }
+    wallClockFormatters.set(tz, fmt);
+  }
+  return fmt;
 }
 
 /// Minutes `tz` is ahead of UTC at `date`.

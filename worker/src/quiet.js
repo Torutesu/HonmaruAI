@@ -37,7 +37,10 @@ const minutes = (hhmm) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5
 /// ("22:00 to 06:00") are read as such.
 export function outsideSchedule(schedule, timezone, now = new Date()) {
   if (!schedule?.enabled) return false;
-  const p = zonedParts(now, isTimeZone(timezone) ? timezone : "UTC");
+  return outsideLocalHours(schedule, zonedParts(now, isTimeZone(timezone) ? timezone : "UTC"));
+}
+
+function outsideLocalHours(schedule, p) {
   const weekday = new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay();
   const at = p.hour * 60 + p.minute;
   const from = minutes(schedule.from);
@@ -66,8 +69,7 @@ export const HOLD_MAX_MS = 16 * 3_600_000;
 /// The instants after `after`, up to `limit`, at which a schedule's hours
 /// can open where the person is: the start of the hours, and midnight, on
 /// each local day in between.
-function scheduleStarts(schedule, timezone, after, limit) {
-  const tz = isTimeZone(timezone) ? timezone : "UTC";
+function scheduleStarts(schedule, tz, after, limit) {
   const p = zonedParts(new Date(after), tz);
   const day = new Date(Date.UTC(p.year, p.month - 1, p.day));
   const from = minutes(schedule.from);
@@ -94,23 +96,27 @@ export async function quietEnds(db, login, now = new Date()) {
   let at = now.getTime();
   const paused = row.notify_paused_until ? Date.parse(row.notify_paused_until) : 0;
   if (paused > at) at = paused;
+  const tz = schedule.enabled
+    ? (isTimeZone(row.timezone) ? row.timezone : "UTC")
+    : null;
+  const isOutside = t => outsideLocalHours(schedule, zonedParts(new Date(t), tz));
   // Step through the schedule a quarter-hour at a time, then to the minute.
   // The hours open at their start, or at a midnight that begins an allowed
   // day, so those instants are tried as well: hours shorter than a quarter
   // hour ("9:00 to 9:05") would otherwise fall between the steps.
-  if (outsideSchedule(schedule, row.timezone, new Date(at))) {
+  if (tz && isOutside(at)) {
     const times = new Set();
     for (let t = at; t <= limit; t += 15 * 60_000) times.add(t);
-    for (const t of scheduleStarts(schedule, row.timezone, at, limit)) times.add(t);
+    for (const t of scheduleStarts(schedule, tz, at, limit)) times.add(t);
     let open = null;
     let before = at;
     for (const t of [...times].sort((a, b) => a - b)) {
-      if (!outsideSchedule(schedule, row.timezone, new Date(t))) { open = t; break; }
+      if (!isOutside(t)) { open = t; break; }
       before = t;
     }
     if (open === null) return null;
     for (let t = before; t <= open; t += 60_000) {
-      if (!outsideSchedule(schedule, row.timezone, new Date(t))) { open = t; break; }
+      if (!isOutside(t)) { open = t; break; }
     }
     at = open;
   }
