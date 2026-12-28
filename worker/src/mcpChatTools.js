@@ -1,6 +1,6 @@
 import { sha256Hex } from './auth.js';
 import { getMessage, present, listThread, searchMessages, viewOf, VISIBLE, cleanEmoji, editMessage, deleteMessage, activityFeed, markActivitySeen, markRead, readThreadsSeenInActivity } from './channels.js';
-import { resolveMcpConversation, mcpConversationContext, resolveListedMcpRooms, mcpAudienceSql, messageLink } from './mcpConversation.js';
+import { resolveMcpConversation, mcpConversationContext, resolveListedMcpRooms, mcpRoomOrderWriteGuard, mcpAudienceSql, messageLink } from './mcpConversation.js';
 import { McpInputError, requireMcpScope, mcpResult, validateMcpInput } from './mcpSupport.js';
 import { prepareConversationMessage, acceptConversationMessage } from './conversationOperations.js';
 import { cancelScheduled, scheduleMessage } from './later.js';
@@ -363,18 +363,20 @@ export async function callChatTool(env, actor, name, args = {}, request = null, 
   }
   if (name === 'reorder_rooms') {
     const keys = args.conversationIds;
-    if (new Set(keys).size !== keys.length) throw new McpInputError('Room order cannot contain duplicates.');
-    for (const key of keys) {
-      if (!key.startsWith('b:')) throw new McpInputError('Only joined Rooms can be reordered.');
-      const resolved = await resolveMcpConversation(env, actor, key);
-      if (resolved.resolved.key !== key || !resolved.view) throw new McpInputError('Only joined Rooms can be reordered.');
+    const requested = new Set(keys);
+    if (requested.size !== keys.length) throw new McpInputError('Room order cannot contain duplicates.');
+    const firstNonRoom = keys.findIndex(key => !key.startsWith('b:'));
+    if (firstNonRoom !== -1) {
+      // Keep an earlier Room permission error ahead of a later non-Room key.
+      await resolveListedMcpRooms(env, actor, keys.slice(0, firstNonRoom));
+      throw new McpInputError('Only joined Rooms can be reordered.');
     }
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      const writeGuard = await mcpRoomOrderWriteGuard(env, actor, keys);
       const snapshot = await sidebarSnapshot(env.DB, actor.orgId, actor.login);
-      const requested = keys.map(key => key.startsWith('b:') ? key : `b:${key}`);
-      const order = [...requested, ...snapshot.sidebar.order.filter(key => !requested.includes(key))];
-      const saved = await saveSidebarIfVersion(env.DB, actor.orgId, actor.login, { ...snapshot.sidebar, order }, snapshot.version);
-      if (saved) return mcpResult({ reordered: requested, sidebar: saved.sidebar, version: saved.version });
+      const order = [...keys, ...snapshot.sidebar.order.filter(key => !requested.has(key))];
+      const saved = await saveSidebarIfVersion(env.DB, actor.orgId, actor.login, { ...snapshot.sidebar, order }, snapshot.version, writeGuard);
+      if (saved) return mcpResult({ reordered: keys, sidebar: saved.sidebar, version: saved.version });
     }
     throw new McpInputError('Sidebar order changed repeatedly. Reload and retry.');
   }

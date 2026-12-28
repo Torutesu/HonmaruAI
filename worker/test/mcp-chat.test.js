@@ -288,6 +288,101 @@ test('MCP Room mute is personal and reorder preserves the rest of the versioned 
   await expect(call('reorder_rooms', { conversationIds: ['dm:alex|beth'] })).rejects.toThrow('Only joined Rooms');
 });
 
+test('MCP Room reorder uses one permission read for 200 Rooms and preserves request order', async () => {
+  const conversationIds = Array.from({ length: 200 }, (_, i) => `b:room-${199 - i}`);
+  await env.DB.prepare(`INSERT INTO businesses (org_id,slug,name,created_at)
+    SELECT ?1,substr(value,3),value,'2026-01-01' FROM json_each(?2)`).bind(orgId, JSON.stringify(conversationIds)).run();
+
+  let calls = 0;
+  const DB = { prepare: sql => { calls++; return env.DB.prepare(sql); } };
+  const result = await callChatTool({ ...env, DB }, actor, 'reorder_rooms', { conversationIds });
+  expect(result.structuredContent).toMatchObject({ reordered: conversationIds, sidebar: { order: conversationIds } });
+  expect(calls).toBe(3);
+});
+
+test('MCP Room reorder reports the first invalid key and never writes a rejected request', async () => {
+  const dm = 'dm:alex|beth';
+  await upsertBusiness(env.DB, orgId, { name: 'Archived', createdBy: 'mcp-a' });
+  await upsertBusiness(env.DB, orgId, { name: 'Deleted', createdBy: 'mcp-a' });
+  await env.DB.prepare("UPDATE businesses SET archived_at=created_at WHERE org_id=?1 AND slug='archived'").bind(orgId).run();
+  await env.DB.prepare("INSERT INTO hx_room_access(org_id,channel,version,deleted_at) VALUES(?1,'b:deleted',1,'2026-01-01')").bind(orgId).run();
+  for (const [conversationIds, error] of [
+    [['b:missing', dm], 'No accessible conversation.'],
+    [['b:private', dm], 'This connection requires the chat:private permission.'],
+    [[dm, 'b:missing'], 'Only joined Rooms can be reordered.'],
+    [['b:general', dm, 'b:missing'], 'Only joined Rooms can be reordered.'],
+    [['b:General'], 'No accessible conversation.'],
+    [['b:general', 'b:archived'], 'No accessible conversation.'],
+    [['b:general', 'b:deleted'], 'No accessible conversation.'],
+  ]) {
+    await expect(call('reorder_rooms', { conversationIds })).rejects.toThrow(error);
+  }
+  await expect(call('reorder_rooms', { conversationIds: ['b:general'] }, { ...actor, scopes: [] }))
+    .rejects.toThrow('This connection requires the channels:write permission.');
+  expect((await sidebarSnapshot(env.DB, orgId, actor.login)).version).toBeNull();
+});
+
+test('MCP Room reorder preserves legacy role handling and checks the current login', async () => {
+  const reorder = () => call('reorder_rooms', { conversationIds: ['b:general'] });
+  const setRole = role => env.DB.prepare('UPDATE memberships SET role=?3 WHERE org_id=?1 AND user_github_id=?2')
+    .bind(orgId, actor.githubId, role).run();
+  for (const legacyRole of ['', 'legacy-role']) {
+    await setRole(legacyRole);
+    await expect(reorder()).resolves.toMatchObject({ reordered: ['b:general'] });
+  }
+  const before = await sidebarSnapshot(env.DB, orgId, actor.login);
+  await setRole(' \tGuEsT\n');
+  await expect(reorder()).rejects.toThrow('Workspace access is no longer available.');
+  await setRole('member');
+  await env.DB.prepare("UPDATE users SET login='renamed' WHERE github_id=?1").bind(actor.githubId).run();
+  await expect(reorder()).rejects.toThrow('Workspace access is no longer available.');
+  expect(await sidebarSnapshot(env.DB, orgId, actor.login)).toEqual(before);
+});
+
+test('MCP Room reorder never starts a sidebar write when the permission read drops', async () => {
+  const dropped = new Error('Room authorization read dropped');
+  const DB = { prepare(sql) {
+    if (sql.includes('WITH member AS')) return { bind: () => ({ all: async () => { throw dropped; } }) };
+    throw new Error('Unexpected database call after authorization failed');
+  } };
+  await expect(callChatTool({ ...env, DB }, actor, 'reorder_rooms', { conversationIds: ['b:general'] })).rejects.toBe(dropped);
+  expect((await sidebarSnapshot(env.DB, orgId, actor.login)).version).toBeNull();
+});
+
+test('MCP Room reorder retries with the latest sidebar after another device saves', async () => {
+  let sidebarWrites = 0;
+  const DB = { prepare(sql) {
+    const statement = env.DB.prepare(sql);
+    if (!/^(INSERT INTO|UPDATE) sidebar_prefs/.test(sql)) return statement;
+    return { bind: (...values) => ({ run: async () => {
+      if (++sidebarWrites === 1) {
+        await saveSidebarIfVersion(env.DB, orgId, actor.login, { starred: ['b:private'], order: ['b:private'] }, null);
+      }
+      return statement.bind(...values).run();
+    } }) };
+  } };
+  const result = await callChatTool({ ...env, DB }, actor, 'reorder_rooms', { conversationIds: ['b:general'] });
+  expect(result.structuredContent.sidebar).toMatchObject({ starred: ['b:private'], order: ['b:general', 'b:private'] });
+  expect(sidebarWrites).toBe(2);
+});
+
+test.each([false, true])('MCP Room reorder cannot write after Room access is revoked (existing sidebar: %s)', async existing => {
+  if (existing) await saveSidebarIfVersion(env.DB, orgId, actor.login, { starred: ['b:general'] }, null);
+  const before = await sidebarSnapshot(env.DB, orgId, actor.login);
+  const principal = { ...actor, scopes: [...actor.scopes, 'chat:private'] };
+  const DB = { prepare(sql) {
+    const statement = env.DB.prepare(sql);
+    if (!/^(INSERT INTO|UPDATE) sidebar_prefs/.test(sql)) return statement;
+    return { bind: (...values) => ({ run: async () => {
+      await env.DB.prepare("DELETE FROM conversation_members WHERE org_id=?1 AND channel='b:private' AND login=?2").bind(orgId, actor.login).run();
+      return statement.bind(...values).run();
+    } }) };
+  } };
+  await expect(callChatTool({ ...env, DB }, principal, 'reorder_rooms', { conversationIds: ['b:general', 'b:private'] }))
+    .rejects.toThrow('No accessible conversation.');
+  expect(await sidebarSnapshot(env.DB, orgId, actor.login)).toEqual(before);
+});
+
 test('MCP Room member list/add/remove uses opaque refs, room relations and admin safeguards', async () => {
   actor.scopes = [...actor.scopes, 'chat:private'];
   await initializeRoomRoles(env.DB, orgId, 'b:private', actor.githubId);
