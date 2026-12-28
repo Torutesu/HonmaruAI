@@ -245,3 +245,140 @@ test("Sent lists what you said, newest first, only where you can still read it",
   expect((await (await get(`/channels/sent?${q({ orgId: ORG })}`, mika)).json()).items.map((m) => m.body)).toEqual(["Thanks"]);
   expect((await get(`/channels/sent?${q({ orgId: ORG })}`, "nope")).status).toBe(401);
 });
+
+const listRequest = (list, bindings = env) => worker.fetch(
+  new Request(`https://example.com/channels/${list}?${q({ orgId: ORG })}`, { headers: headers(toru) }),
+  bindings, ctx,
+);
+
+function countListReads() {
+  const hydrations = [];
+  return {
+    hydrations,
+    bindings: { ...env, DB: {
+      prepare(sql) {
+        const statement = env.DB.prepare(sql);
+        if (!sql.includes("WITH replies AS MATERIALIZED")) return statement;
+        return { bind(...args) {
+          hydrations.push(args.slice(1, -1));
+          return statement.bind(...args);
+        } };
+      },
+    } },
+  };
+}
+
+test("Later and Sent batch only readable rows, keeping order and per-room presentation", async () => {
+  await env.DB.prepare("INSERT INTO businesses (org_id, slug, name, private, created_at) VALUES (?1, 'board', 'Board', 1, '2026-01-01')").bind(ORG).run();
+  const dmKey = "dm:mika|toru";
+  const dmView = `dm:${refs.Mika}`;
+  const other = "b:library";
+  await env.DB.prepare(`INSERT INTO channel_messages (id, org_id, channel, author_login, body, created_at, reply_to_id)
+    VALUES ('cafe-q', ?1, 'b:cafe', 'mika', 'Cafe original', '2026-01-01', NULL),
+      ('dm-q', ?1, ?2, 'mika', 'DM original', '2026-01-01', NULL),
+      ('library-q', ?1, ?3, 'mika', 'Library original', '2026-01-01', NULL),
+      ('cafe-r', ?1, 'b:cafe', 'toru', 'Cafe reply', '2026-01-02', 'cafe-q'),
+      ('dm-r', ?1, ?2, 'toru', 'DM reply', '2026-01-03', 'dm-q'),
+      ('library-r', ?1, ?3, 'toru', 'Library reply', '2026-01-04', 'library-q'),
+      ('hidden', ?1, 'b:board', 'toru', 'Private', '2026-01-05', NULL)`).bind(ORG, dmKey, other).run();
+  await env.DB.prepare(`INSERT INTO channel_messages (id, org_id, channel, author_login, body, created_at, parent_id)
+    VALUES ('cafe-thread-reply', ?1, 'b:cafe', 'mika', 'Thread reply', '2026-01-06', 'cafe-r')`).bind(ORG).run();
+  await env.DB.prepare(`INSERT INTO saved_items (id, org_id, login, message_id, channel, created_at, remind_at)
+    VALUES ('saved-cafe', ?1, 'toru', 'cafe-r', 'b:cafe', '2026-02-01', '2026-02-10'),
+      ('saved-cafe-again', ?1, 'toru', 'cafe-r', 'b:cafe', '2026-02-02', NULL),
+      ('saved-dm', ?1, 'toru', 'dm-r', ?2, '2026-02-03', NULL),
+      ('saved-library', ?1, 'toru', 'library-r', ?3, '2026-02-04', NULL),
+      ('saved-hidden', ?1, 'toru', 'hidden', 'b:board', '2026-02-05', NULL)`).bind(ORG, dmKey, other).run();
+  await env.DB.prepare(`INSERT INTO message_reactions (org_id, message_id, emoji, login, created_at)
+    VALUES (?1, 'cafe-r', '👍', 'toru', '2026-01-06'), (?1, 'dm-r', '👍', 'mika', '2026-01-06'),
+      (?1, 'cafe-r', '🔥', 'kenji', '2026-01-06'), (?1, 'cafe-r', '👍', 'mika', '2026-01-06'),
+      (?1, 'library-r', '🔥', 'mika', '2026-01-06'), (?1, 'hidden', '🔥', 'toru', '2026-01-06')`).bind(ORG).run();
+  await env.DB.prepare(`INSERT INTO message_files (id, org_id, channel, message_id, uploader, name, type, size, created_at)
+    VALUES ('f_000000000000000000000001', ?1, ?2, 'dm-r', 'toru', 'note.txt', 'text/plain', 4, '2026-01-06')`).bind(ORG, dmKey).run();
+
+  const { hydrations, bindings } = countListReads();
+  bindings.FILE_SIGNING_KEY = "synthetic-list-file-key";
+  const sent = await listRequest("sent", bindings);
+  const later = await listRequest("later", bindings);
+  await settle();
+  expect(sent.status).toBe(200);
+  expect(later.status).toBe(200);
+  const { items: messages } = await sent.json();
+  const { items: saved } = await later.json();
+
+  expect(messages.map((m) => m.id)).toEqual(["library-r", "dm-r", "cafe-r"]);
+  expect(saved.map((s) => [s.id, s.savedAt, s.remindAt, s.message.id, s.message.createdAt])).toEqual([
+    ["saved-cafe", "2026-02-01", "2026-02-10", "cafe-r", "2026-01-02"],
+    ["saved-library", "2026-02-04", null, "library-r", "2026-01-04"],
+    ["saved-dm", "2026-02-03", null, "dm-r", "2026-01-03"],
+    ["saved-cafe-again", "2026-02-02", null, "cafe-r", "2026-01-02"],
+  ]);
+  expect(saved.map((s) => s.message)).toEqual([messages[2], messages[0], messages[1], messages[2]]);
+  expect(messages.map((m) => [m.channel, m.replyTo.excerpt, m.replyTo.source.channel])).toEqual([
+    [other, "Library original", other], [dmView, "DM original", dmView], ["b:cafe", "Cafe original", "b:cafe"],
+  ]);
+  expect(messages[0].reactions.map((r) => r.emoji)).toEqual(["🔥"]);
+  expect(messages[1].reactions.map((r) => r.emoji)).toEqual(["👍"]);
+  expect(messages[2].replyCount).toBe(1);
+  expect(messages[2].reactions).toEqual([
+    { emoji: "👍", count: 2, refs: [refs.Toru, refs.Mika], mine: true },
+    { emoji: "🔥", count: 1, refs: [refs.Kenji], mine: false },
+  ]);
+  expect(messages[1].files).toEqual([expect.objectContaining({
+    name: "note.txt", url: expect.stringMatching(/^\/files\/f_\w+\?v=2&e=\d+&s=[a-f0-9]+$/),
+  })]);
+  expect(hydrations).toHaveLength(2);
+  expect(hydrations.flat()).not.toContain("hidden");
+});
+
+test("list batches honor the Later and Sent limits on large accounts and keep distinct agents", async () => {
+  await env.DB.prepare("INSERT INTO businesses (org_id, slug, name, private, created_at) VALUES (?1, 'board', 'Board', 1, '2026-01-01')").bind(ORG).run();
+  await env.DB.prepare(`WITH RECURSIVE nums(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM nums WHERE n<5000)
+    INSERT INTO channel_messages (id, org_id, channel, author_login, kind, body, created_at)
+    SELECT 'bulk-'||n, ?1, CASE WHEN n>4880 THEN 'b:board' ELSE 'b:cafe' END, 'toru', 'message', 'Bulk', printf('%05d',n)
+      FROM nums`).bind(ORG).run();
+  await env.DB.prepare(`WITH RECURSIVE nums(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM nums WHERE n<140)
+    INSERT INTO custom_agents (org_id, id, handle, name, instructions, scope, owner_login, created_at, updated_at, avatar_url)
+    SELECT ?1, 'a'||n, 'a'||n, 'Agent '||n, '', 'team', 'toru', '2026-01-01', '2026-01-01',
+      CASE WHEN n=92 THEN 'https://example.com/agents/avatar/agent-avatar-11111111-1111-4111-8111-111111111111' END FROM nums`).bind(ORG).run();
+  await env.DB.prepare(`INSERT INTO channel_messages (id, org_id, channel, author_login, kind, body, created_at)
+    SELECT 'm-'||id, org_id, 'b:cafe', 'agent:'||id, 'agent', name, printf('%05d',substr(id,2))
+      FROM custom_agents WHERE org_id = ?1`).bind(ORG).run();
+  await env.DB.prepare(`INSERT INTO saved_items (id, org_id, login, message_id, channel, created_at)
+    SELECT 's-'||id, org_id, 'toru', id, channel, created_at FROM channel_messages WHERE org_id = ?1 AND kind = 'agent'`).bind(ORG).run();
+
+  const { bindings, hydrations } = countListReads();
+  const sent = await listRequest("sent", bindings);
+  const later = await listRequest("later", bindings);
+  await settle();
+  expect(sent.status).toBe(200);
+  expect(later.status).toBe(200);
+  expect((await sent.json()).items.map((m) => m.id)).toEqual(Array.from({ length: 50 }, (_, i) => `bulk-${4880 - i}`));
+  const { items } = await later.json();
+  expect(items.map((item) => item.message.agent?.id)).toEqual(Array.from({ length: 100 }, (_, i) => `a${140 - i}`));
+  expect(new URL(items.find((item) => item.message.id === "m-a92").message.agent.avatarUrl).searchParams.get("agent")).toBe("a92");
+  expect(hydrations.length).toBeLessThanOrEqual(8);
+  expect(hydrations.every((ids) => ids.length <= 90)).toBe(true);
+
+  await env.DB.prepare(`UPDATE channel_messages SET channel = 'b:board'
+    WHERE org_id = ?1 AND author_login = 'toru' AND created_at > '04800'`).bind(ORG).run();
+  const capped = await listRequest("sent", bindings);
+  await settle();
+  expect(await capped.json()).toEqual({ items: [] });
+});
+
+test("list reads fail closed on a database drop and return the same items on retry", async () => {
+  await say(toru, "Still here");
+  await env.DB.prepare(`INSERT INTO saved_items (id, org_id, login, message_id, channel, created_at)
+    SELECT 'saved', org_id, 'toru', id, channel, created_at FROM channel_messages WHERE org_id = ?1`).bind(ORG).run();
+  for (const list of ["sent", "later"]) {
+    const expected = await (await listRequest(list)).json();
+    for (const sql of [/SELECT channel FROM conversation_members/, /SELECT \* FROM message_files/]) {
+      const failed = await listRequest(list, failing(sql));
+      expect(failed.status).toBeGreaterThanOrEqual(500);
+      expect(await failed.text()).not.toContain("Still here");
+      expect(await (await listRequest(list)).json()).toEqual(expected);
+    }
+  }
+  await settle();
+});
