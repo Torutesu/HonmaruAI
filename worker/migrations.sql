@@ -108,6 +108,9 @@ CREATE INDEX IF NOT EXISTS idx_cards_org_created ON cards(org_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_cards_recent_decided ON cards (org_id, COALESCE(julianday(decided_at), julianday(json_extract(data, '$.decision.decidedAt')), julianday(created_at), 0) DESC, card_id DESC) WHERE COALESCE(status, json_extract(data, '$.status'), 'pending') <> 'pending';
 CREATE INDEX IF NOT EXISTS idx_cards_legacy_pending ON cards (org_id) WHERE status IS NULL AND COALESCE(json_extract(data, '$.status'), 'pending') = 'pending';
 CREATE INDEX IF NOT EXISTS idx_channel_messages_author ON channel_messages(org_id, author_login, created_at);
+-- Bounded gallery lookup after an empty message window.
+CREATE INDEX IF NOT EXISTS idx_gallery_message_links ON channel_messages(org_id, channel) WHERE instr(body, '://') > 0;
+CREATE INDEX IF NOT EXISTS idx_gallery_claimed_files ON message_files(org_id, channel) WHERE +message_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_push_queue_created ON push_queue(created_at);
 CREATE INDEX IF NOT EXISTS idx_activity_reads_read ON activity_reads(read_at);
 CREATE TABLE IF NOT EXISTS session_workspaces (token TEXT NOT NULL, org_id TEXT NOT NULL, last_seen_at TEXT NOT NULL, ended_at TEXT, PRIMARY KEY (token, org_id));
@@ -714,7 +717,3 @@ ALTER TABLE channel_messages ADD COLUMN keep_replies INTEGER NOT NULL DEFAULT 0;
 -- #1233: a narrower token for the iPhone share extension.
 CREATE TABLE IF NOT EXISTS share_tokens (token TEXT PRIMARY KEY, session TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_share_tokens_session ON share_tokens(session);
-
--- Bounded gallery lookup after an empty message window.
-CREATE INDEX IF NOT EXISTS idx_gallery_message_links ON channel_messages(org_id, channel) WHERE instr(body, '://') > 0;
-CREATE INDEX IF NOT EXISTS idx_gallery_claimed_files ON message_files(org_id, channel) WHERE +message_id IS NOT NULL;
