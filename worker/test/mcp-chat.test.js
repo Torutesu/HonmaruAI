@@ -121,6 +121,39 @@ test('MCP conversation listing fails closed when the room authorization read dro
   await expect(listWithDb(prepare, { type: 'channel' })).rejects.toBe(dropped);
 });
 
+test('MCP conversation listing reuses one fresh roster for multiple direct messages', async () => {
+  await seed('dm:alex|beth', 'hello');
+  await seed('dm:alex|cara', 'hello');
+  const cara = (await listMembers(env.DB, orgId, actor.githubId)).find(member => member.login === 'cara');
+  const principal = { ...actor, scopes: [...actor.scopes, 'chat:dm'] };
+  let rosterReads = 0;
+  const prepare = sql => {
+    if (sql.includes(' AS userId')) rosterReads++;
+    return env.DB.prepare(sql);
+  };
+  const result = await listWithDb(prepare, { type: 'dm' }, principal);
+  expect(result.structuredContent).toEqual({ conversations: [
+    { id: `dm:${other.ref}`, name: 'beth', type: 'dm', private: false },
+    { id: `dm:${cara.ref}`, name: 'cara', type: 'dm', private: false },
+  ], nextCursor: null });
+  expect(rosterReads).toBe(2);
+});
+
+test('MCP conversation listing rejects a DM if its peer login changed after selection', async () => {
+  await seed('dm:alex|beth', 'hello');
+  const principal = { ...actor, scopes: [...actor.scopes, 'chat:dm'] };
+  const prepare = sql => {
+    const statement = env.DB.prepare(sql);
+    if (!sql.includes('WITH conversations AS')) return statement;
+    return { bind: (...values) => ({ all: async () => {
+      const page = await statement.bind(...values).all();
+      await env.DB.prepare("UPDATE users SET login='renamed' WHERE github_id=?1").bind('mcp-b').run();
+      return page;
+    } }) };
+  };
+  await expect(listWithDb(prepare, { type: 'dm' }, principal)).rejects.toThrow('No accessible conversation.');
+});
+
 test('MCP Room discovery is public-only and join/leave change the token owner membership without adding an Agent', async () => {
   await upsertBusiness(env.DB, orgId, { name: 'Planning', createdBy: 'mcp-b' });
   await env.DB.prepare("UPDATE businesses SET private=0 WHERE org_id=?1 AND slug='planning'").bind(orgId).run();

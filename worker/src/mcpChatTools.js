@@ -29,6 +29,7 @@ import { dropFiles } from './files.js';
 import { sentFile, fileConversation } from './fileConversations.js';
 import { conversationFile, workspaceFileConversation } from './harness/fileConversation.js';
 import { readableFile } from './mcpContentTools.js';
+import { createListedMcpDmResolver } from './mcpConversation.js';
 
 const id = { type: 'string', minLength: 1, maxLength: 200 };
 const text = { type: 'string', maxLength: 4000 };
@@ -252,10 +253,16 @@ export async function callChatTool(env, actor, name, args = {}, request = null, 
       return view ? [{ row, view }] : [];
     });
     const roomChannels = candidates.filter(({ row }) => row.type === 'channel').map(({ view }) => view);
+    let resolveDm;
     let rooms;
     try {
       for (const candidate of candidates) {
-        if (candidate.row.type !== 'channel') candidate.resolved = (await resolveMcpConversation(env, actor, candidate.view)).resolved;
+        if (candidate.row.type === 'dm') {
+          resolveDm ??= await createListedMcpDmResolver(env, actor);
+          candidate.resolved = await resolveDm(candidate.view, candidate.row.channel);
+        } else if (candidate.row.type !== 'channel') {
+          candidate.resolved = (await resolveMcpConversation(env, actor, candidate.view)).resolved;
+        }
       }
     } finally {
       // Rooms sort before DMs and groups. Check them last for freshness, while
