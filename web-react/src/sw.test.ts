@@ -282,7 +282,7 @@ describe('a new version of the worker', () => {
 })
 
 describe('the offline shell', () => {
-  const page = (html: string, path = '/') => {
+  const page = (html: string | ReadableStream<Uint8Array>, path = '/') => {
     const withUrl = (res: Response): Response => Object.defineProperties(res, {
       url: { value: `https://app.example${path}` },
       clone: { value: () => withUrl(Response.prototype.clone.call(res)) },
@@ -566,10 +566,11 @@ describe('the offline shell', () => {
     expect(await (await w.startNavigation('/').response).text()).toBe(fresh)
   })
 
-  it('publishes a complete rollback when a concurrent tab gets a server error', async () => {
+  it.each(['server error', 'interrupted document'])('publishes a complete rollback after a concurrent %s', async failure => {
     const rollback = built.replace(entry, '/assets/index-rollback.js')
     const asset = deferred()
     let markRequested!: () => void
+    let dropBody!: () => void
     const requested = new Promise<void>(resolve => { markRequested = resolve })
     let documents = 0
     const w = worker({
@@ -577,7 +578,10 @@ describe('the offline shell', () => {
       fetch: async req => {
         if (new URL(req.url).pathname === '/') {
           if (documents++ === 0) return page(rollback)
-          return new Response(null, { status: 503 })
+          if (failure === 'server error') return new Response(null, { status: 503 })
+          return page(new ReadableStream({
+            start(controller) { dropBody = () => controller.error(new Error('connection dropped')) },
+          }))
         }
         markRequested()
         return asset.response
@@ -587,7 +591,8 @@ describe('the offline shell', () => {
     const first = w.startNavigation('/', { cache: 'reload' })
     await requested
     const unavailable = w.startNavigation('/', { cache: 'reload' })
-    expect((await unavailable.response).status).toBe(503)
+    expect((await unavailable.response).status).toBe(failure === 'server error' ? 503 : 200)
+    if (failure === 'interrupted document') dropBody()
     await unavailable.work
     asset.deliver(assets[entry].clone())
     await first.work

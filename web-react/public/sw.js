@@ -131,8 +131,7 @@ let publishedShellVersion = 0
 let shellWrite = Promise.resolve()
 const redirectRecheckUntil = new Map()
 
-async function refreshShell(cache, document, version, signal, assetOptions) {
-  const assets = await shellAssets(document)
+async function refreshShell(cache, document, assets, version, signal, assetOptions) {
   if (!assets || version < latestOriginResponse) return
   const missing = await missingShellAssets(cache, assets)
   if (missing.length && !await fillShellAssets(cache, missing, signal, assetOptions)) return
@@ -160,8 +159,9 @@ async function seedFreshInstallation(cache) {
   const { signal, stop } = requestDeadline(request, 2500)
   try {
     const document = await fetch(request, { signal })
+    const assets = await shellAssets(document)
     // The first page may already have downloaded the versioned assets.
-    await refreshShell(cache, document, 0, signal, { cache: 'force-cache', credentials: 'omit' })
+    await refreshShell(cache, document, assets, 0, signal, { cache: 'force-cache', credentials: 'omit' })
   } finally {
     stop()
   }
@@ -251,6 +251,9 @@ function serveNavigation(event, url) {
   }).finally(() => clearTimeout(grace)))
   event.waitUntil(network.then(async document => {
     const cacheable = publicRequest && canSaveDocument(document)
+    const copy = cacheable && (app || isInfoAddress(url)) ? document.clone() : null
+    // Wait for the full app document before letting it supersede a pending publication.
+    const assets = app && copy ? await shellAssets(copy) : null
     if (app && version >= latestOriginResponse && !signal.aborted) {
       const redirected = document.type === 'opaqueredirect' || document.redirected || [301, 302, 303, 307, 308].includes(document.status)
       // A server error cannot supersede a usable release another tab is staging.
@@ -261,15 +264,11 @@ function serveNavigation(event, url) {
         redirectRecheckUntil.delete(url.pathname)
       }
     }
-    if (!cacheable) return
-    if (app) {
-      const copy = document.clone()
-      const store = await cache
-      if (store) await refreshShell(store, copy, version, signal)
-    } else if (isInfoAddress(url)) {
-      const copy = document.clone()
-      await (await cache)?.put(req, copy)
-    }
+    if (!copy) return
+    const store = await cache
+    if (!store) return
+    if (app) await refreshShell(store, copy, assets, version, signal)
+    else await store.put(req, copy)
   }).catch(() => {}).finally(stop))
 }
 
