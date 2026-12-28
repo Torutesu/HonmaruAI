@@ -53,6 +53,44 @@ test('simple revision pages check permissions once and see room revocations on t
  expect(await readPage()).toEqual({revisions:[],sourceReads:2});
 });
 
+test('linked and mixed revision pages require current workspace membership before returning history',async()=>{
+ for(let n=0;n<20;n++)await env.DB.prepare('UPDATE hx_workflows SET name=?1 WHERE org_id=?2 AND id=?3').bind(`Name ${n}`,'revision-org',workflow.id).run();
+ const readAfterPage=async(change)=>{
+  const db={prepare(sql){
+   const statement=env.DB.prepare(sql);
+   if(!sql.includes('FROM hx_workflow_revisions'))return statement;
+   return {bind(...args){
+    const bound=statement.bind(...args);
+    return {async all(){
+     const page=await bound.all();
+     await change();
+     return page;
+    }};
+   }};
+  }};
+  return workflowRevisions(db,'revision-org',workflow.id,'revision-user');
+ };
+ const link=()=>env.DB.prepare("INSERT INTO hx_workflow_sources(org_id,workflow_id,channel,thread_id,created_by) VALUES('revision-org',?1,'b:public','test-thread','revision-user')").bind(workflow.id).run();
+ const unlink=()=>env.DB.prepare("DELETE FROM hx_workflow_sources WHERE org_id='revision-org' AND workflow_id=?1").bind(workflow.id).run();
+ const setRole=role=>env.DB.prepare("UPDATE memberships SET role=?1 WHERE org_id='revision-org' AND user_github_id='revision-user'").bind(role).run();
+ const linked=await readAfterPage(link);
+ expect(linked.items).toHaveLength(20);
+ expect(linked.nextCursor).toBe(2);
+ await unlink();
+ expect(await readAfterPage(async()=>{
+  await link();
+  await setRole('\t GUEST\u00a0');
+ })).toEqual({items:[],nextCursor:2});
+
+ await unlink();
+ await setRole('designer');
+ await updateWorkflow(env.DB,'revision-org',workflow.id,{steps:[...workflow.steps,...workflow.steps]});
+ const mixed=await read();
+ expect(mixed.items).toHaveLength(20);
+ expect(mixed.nextCursor).toBe(3);
+ expect(await readAfterPage(()=>setRole('\t GUEST\u00a0'))).toEqual({items:[],nextCursor:3});
+});
+
 test('history pagination is bounded and workflow deletion owns its cleanup',async()=>{
  for(let n=0;n<22;n++)await env.DB.prepare('UPDATE hx_workflows SET name=?1 WHERE id=?2').bind(`Name ${n}`,workflow.id).run();
  const first=await read();expect(first.items).toHaveLength(20);expect(first.nextCursor).toBe(4);

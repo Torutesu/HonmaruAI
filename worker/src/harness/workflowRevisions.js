@@ -4,6 +4,8 @@ import { conversationWriteAuthority } from './conversationWriteAuthority.js';
 import {getWorkflow,mayViewWorkflow,updateWorkflow} from './workflows.js';
 
 const memberRoles = JSON.stringify([...ROLE_RANK.keys()].filter(role => role !== 'guest'));
+const revisionMember = `EXISTS (SELECT 1 FROM memberships m WHERE m.org_id=?1 AND m.user_github_id=?2
+ AND typeof(m.role)='text' AND LOWER(TRIM(m.role)) IN (SELECT value FROM json_each(?3)))`;
 
 function singlePostRoom(definition) {
  const { trigger, steps } = definition ?? {};
@@ -20,17 +22,16 @@ async function unlinkedRevisionRooms(db,orgId,workflowId,viewerId,channels) {
  // goes through mayViewWorkflow, including sources that are not business rooms.
  // Require known member roles and live rooms before using the shared SQL guard.
  const {success,results}=await db.prepare(`WITH source AS (
-   SELECT 1 FROM hx_workflow_sources WHERE org_id=?1 AND workflow_id=?3
+   SELECT 1 FROM hx_workflow_sources WHERE org_id=?1 AND workflow_id=?4
  )
  SELECT NULL AS channel FROM source
  UNION ALL
- SELECT rooms.value AS channel FROM json_each(?4) rooms
+ SELECT rooms.value AS channel FROM json_each(?5) rooms
  WHERE NOT EXISTS (SELECT 1 FROM source)
-   AND EXISTS (SELECT 1 FROM memberships m WHERE m.org_id=?1 AND m.user_github_id=?2
-     AND typeof(m.role)='text' AND LOWER(TRIM(m.role)) IN (SELECT value FROM json_each(?5)))
+   AND ${revisionMember}
    AND NOT EXISTS (SELECT 1 FROM hx_room_access r WHERE r.org_id=?1 AND r.channel=rooms.value AND r.deleted_at IS NOT NULL)
    AND ${conversationWriteAuthority('?1','rooms.value','?2')}`)
-  .bind(orgId,String(viewerId),workflowId,JSON.stringify([...new Set(channels)]),memberRoles).all();
+  .bind(orgId,String(viewerId),memberRoles,workflowId,JSON.stringify([...new Set(channels)])).all();
  if(success!==true||!Array.isArray(results))throw new Error('Could not read workflow revision permissions.');
  if(results.some(row=>row.channel===null))return null;
  return new Set(results.map(row=>row.channel));
@@ -56,7 +57,14 @@ export async function workflowRevisions(db,orgId,workflowId,viewerId,{before}={}
    :visibleRooms.has(definition.steps[0].channel);
   if(visible)items.push({revision,recordedAt:recorded_at,definition:{...definition,enabled:Boolean(definition.enabled)}});
  }
- return {items,nextCursor:results.length>20?page.at(-1).revision:null};
+ const nextCursor=results.length>20?page.at(-1).revision:null;
+ // The per-resource path can span several reads. Confirm the viewer still has
+ // a recognized member role before returning anything that path admitted.
+ if(visibleRooms===null&&items.length){
+  const member=await db.prepare(`SELECT 1 WHERE ${revisionMember}`).bind(orgId,String(viewerId),memberRoles).first();
+  if(!member)return {items:[],nextCursor};
+ }
+ return {items,nextCursor};
 }
 
 // Restoring an old definition is a normal edit that appends a new immutable
