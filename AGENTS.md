@@ -22,6 +22,9 @@ specifics for the mobile app.
 - `scripts/verify.sh` runs what CI runs, in one command (`--quick` skips the Worker suite,
   `--e2e` adds the end-to-end run). At least run the targeted tests for what you changed,
   and the full Worker suite before merging anything under `worker/src/`.
+- When sharing a machine with other builds, add `--serial-vitest` to verification
+  or set `VITEST_MAX_WORKERS=1` for a targeted Vitest run. This trades elapsed
+  time for lower peak memory without skipping files.
 - A fix comes with a test that fails without it. Run it against the old code once to see
   it fail.
 - Run end-to-end tests from a separate git worktree, not from a checkout another task is
