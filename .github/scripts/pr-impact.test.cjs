@@ -41,3 +41,10 @@ test('empty input runs all suites and a move out of Worker keeps coverage', () =
 test('web privacy changes run both browser and iOS release checks', () => {
   assert.deepEqual(select(['web-react/public/privacy.html']), { required: 'true', worker: 'false', browser: 'true' });
 });
+
+test('the Worker imports the admin API specification from docs', () => {
+  const full = { worker: true, browser: true };
+  assert.deepEqual(impact(['docs/admin-api.openapi.json']), full);
+  assert.deepEqual(impact(['docs/guide.md', 'docs/new-input.js']), full);
+  assert.deepEqual(impact(['docs/guide.md']), { worker: false, browser: false });
+});
