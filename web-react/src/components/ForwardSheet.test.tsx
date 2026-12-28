@@ -1,8 +1,8 @@
 import React from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
-import { expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { ChannelMessage } from '../types/card'
-import { forwardMessage } from '../utils/forward'
+import { createForwardSender } from '../utils/forward'
 import { ForwardSheet } from './Sheet'
 
 vi.mock('react-dom', async (original) => ({
@@ -11,70 +11,114 @@ vi.mock('react-dom', async (original) => ({
 }))
 vi.mock('./Attachments', () => ({ MessageFiles: () => null }))
 
-test('forward retries after an attachment policy outage without duplicating a send whose reply was lost', async () => {
+beforeEach(() => {
   vi.stubGlobal('document', Object.assign(new EventTarget(), { body: {} }))
   vi.stubGlobal('location', { origin: 'https://chat.test', pathname: '/' })
   vi.stubGlobal('requestAnimationFrame', vi.fn())
   vi.stubGlobal('cancelAnimationFrame', vi.fn())
+})
+afterEach(() => vi.unstubAllGlobals())
 
-  const api = { httpBase: 'https://api.test', orgId: 'org', sessionToken: 'test' }
-  const message: ChannelMessage = {
-    id: 'original', channel: 'b:source', kind: 'message', body: 'A note', authorName: 'Author',
-    authorRef: 'author', mine: false, cardId: null, createdAt: '2026-12-27T00:00:00Z',
-    files: [{ id: 'source', name: 'note.txt', type: 'text/plain', size: 1, url: '/files/source' }],
-  }
-  const posts: Array<{ clientId?: string; body: string; files: string[] }> = []
-  const delivered = new Set<string>()
+const api = { httpBase: 'https://api.test', orgId: 'org', sessionToken: 'test' }
+const message: ChannelMessage = {
+  id: 'original', channel: 'b:source', kind: 'message', body: 'A note', authorName: 'Author',
+  authorRef: 'author', mine: false, cardId: null, createdAt: '2026-12-27T00:00:00Z',
+  files: [{ id: 'source', name: 'note.txt', type: 'text/plain', size: 1, url: '/files/source' }],
+}
+
+function forwardFixture(reply: (postNumber: number, clientId: string) => Promise<Response> | Response) {
+  const forwardMessage = createForwardSender(api)
+  const posts: Array<{ clientId: string; body: string; files: string[] }> = []
+  let uploads = 0
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (url.endsWith('/media/urls')) return Response.json({ files: { source: { url: '/files/source?s=test' } } })
     if (url.includes('/files/source?')) return new Response('x')
-    if (url.includes('/channels/files?')) return Response.json({ file: { id: 'copy-' + posts.length } })
+    if (url.includes('/channels/files?')) return Response.json({ file: { id: 'copy-' + uploads++ } })
     expect(url).toBe('https://api.test/channels/messages')
     const body = JSON.parse(String(init?.body))
     posts.push(body)
-    if (posts.length === 1) return Response.json({ code: 'dlp-unavailable' }, { status: 503 })
-    delivered.add(body.clientId ?? 'unkeyed-' + posts.length)
-    if (posts.length === 2) throw Error('Response lost')
-    return Response.json({})
+    return reply(posts.length, body.clientId)
   }))
 
   const close = vi.fn()
   let tree: ReactTestRenderer | undefined
-  try {
+  const unmount = () => act(() => tree?.unmount())
+  const root = () => tree!.root
+  const note = () => root().findByProps({ 'aria-label': 'Add a message (optional)' })
+  const open = () => {
+    unmount()
     act(() => {
       tree = create(<ForwardSheet base={api.httpBase} message={message} closed={false}
         places={[{ view: 'b:target', name: 'Target', kind: 'channel' }]} onClose={close}
-        onSend={async (to, comment, show, clientId) => {
+        onSend={async (to, comment, show) => {
           try {
-            await forwardMessage(api, message, to, comment, 'Author', show, clientId)
+            await forwardMessage(message, to, comment, 'Author', show)
             return true
           } catch { return false }
         }} />)
     })
-    const root = tree!.root
-    act(() => root.findByProps({ 'data-forward-to': 'b:target' }).props.onClick())
-    const note = root.findByProps({ 'aria-label': 'Add a message (optional)' })
-    act(() => note.props.onChange({ target: { value: 'Please review' } }))
-    const send = () => act(async () => root.findByProps({ 'data-forward-send': '1' }).props.onClick())
+    act(() => root().findByProps({ 'data-forward-to': 'b:target' }).props.onClick())
+    act(() => note().props.onChange({ target: { value: 'Please review' } }))
+  }
+  const click = () => root().findByProps({ 'data-forward-send': '1' }).props.onClick()
+  const send = () => act(async () => { await click() })
+  const start = () => act(async () => { void click() })
+  return { open, close, unmount, root, note, posts, send, start, uploads: () => uploads }
+}
 
-    await send()
+test('reopened forward retries after a policy outage without duplicating a send whose reply was lost', async () => {
+  const delivered = new Set<string>()
+  const ui = forwardFixture((postNumber, clientId) => {
+    if (postNumber === 1) return Response.json({ code: 'dlp-unavailable' }, { status: 503 })
+    delivered.add(clientId)
+    if (postNumber === 2) throw Error('Response lost')
+    return Response.json({})
+  })
+
+  try {
+    ui.open()
+    await ui.send()
     expect(delivered.size).toBe(0)
-    expect(root.findByProps({ role: 'alert' }).children).toContain('That did not send. Try again.')
-    expect(note.props.value).toBe('Please review')
-    expect(close).not.toHaveBeenCalled()
+    expect(ui.root().findByProps({ role: 'alert' }).children).toContain('That did not send. Try again.')
+    expect(ui.note().props.value).toBe('Please review')
+    expect(ui.close).not.toHaveBeenCalled()
 
-    await send()
+    await ui.send()
     expect(delivered.size).toBe(1)
-    expect(close).not.toHaveBeenCalled()
+    expect(ui.close).not.toHaveBeenCalled()
 
-    await send()
+    ui.open()
+    await ui.send()
     expect(delivered.size).toBe(1)
-    expect(close).toHaveBeenCalledOnce()
-    expect(posts.map((p) => p.files)).toEqual([['copy-0'], ['copy-1'], ['copy-2']])
-    expect(posts[0].clientId).toMatch(/^tmp-/)
-    expect(posts.every((post) => post.clientId === posts[0].clientId && post.body === posts[0].body)).toBe(true)
+    expect(ui.close).toHaveBeenCalledOnce()
+    expect(ui.posts.map((p) => p.files)).toEqual([['copy-0'], ['copy-1'], ['copy-2']])
+    expect(ui.posts[0].clientId).toMatch(/^tmp-/)
+    expect(ui.posts.every((post) => post.clientId === ui.posts[0].clientId && post.body === ui.posts[0].body)).toBe(true)
+
+    // Once the send is confirmed, a new forward can intentionally send another copy.
+    ui.open()
+    await ui.send()
+    expect(delivered.size).toBe(2)
   } finally {
-    act(() => tree?.unmount())
-    vi.unstubAllGlobals()
+    ui.unmount()
+  }
+})
+
+test('a reopened dialog joins the same forward while the first send is slow', async () => {
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>((resolve) => { finish = resolve })
+  const ui = forwardFixture(() => pending)
+  try {
+    ui.open()
+    await ui.start()
+    expect(ui.posts).toHaveLength(1)
+
+    ui.open()
+    await ui.start()
+    expect(ui.posts).toHaveLength(1)
+    expect(ui.uploads()).toBe(1)
+  } finally {
+    await act(async () => finish(Response.json({})))
+    ui.unmount()
   }
 })

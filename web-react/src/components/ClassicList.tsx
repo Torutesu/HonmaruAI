@@ -94,7 +94,7 @@ import { ProfileCard } from './ProfileCard'
 import { isOnline, statusShown, awayShown, nextExpiry, localTime } from '../utils/people'
 import { Sheet, SheetRow, MessageSheet, PeoplePicker, ForwardSheet, longPress } from './Sheet'
 import { PhoneDestinationComposer } from './PhoneDestinationComposer'
-import { copyImage, forwardMessage } from '../utils/forward'
+import { copyImage, createForwardSender } from '../utils/forward'
 import { clipboardFiles, useUploads, PendingUploads, MessageFiles } from './Attachments'
 import { configureMediaUrls } from '../utils/mediaUrls'
 import { perfSample, serverTotal, configurePerfSamples } from '../utils/perfSamples'
@@ -3226,6 +3226,7 @@ export const ClassicList: React.FC<Props> = ({
   const [reactAt, setReactAt] = useState<{ channel: string; m: ChannelMessage; x: number; y: number; anchor: string } | null>(null)
   const closeReactAt = useCallback(() => setReactAt(null), [])
   const [forwarding, setForwarding] = useState<{ channel: string; m: ChannelMessage } | null>(null)
+  const forwardMessage = useMemo(() => createForwardSender(api), [api.httpBase, api.orgId, api.sessionToken, userId])
   /// "Mark unread from here": the conversation (or the thread) is read only
   /// up to just before this message, on every device.
   const markUnread = async (channel: string, m: ChannelMessage) => {
@@ -3252,15 +3253,16 @@ export const ClassicList: React.FC<Props> = ({
   }
   // Only a known public channel may default to sharing the message.
   const isClosed = (view: string) => !everything.some(x => x.view === view && x.kind === 'channel' && x.private === false)
-  const forwardTo = async (from: string, m: ChannelMessage, to: string, comment: string, showMessage: boolean, clientId: string) => {
+  const forwardTo = async (from: string, m: ChannelMessage, to: string, comment: string, showMessage: boolean) => {
     const src = everything.find(x => x.view === from)
     const who = m.kind === 'ai' ? t('Your AI') : (m.authorName || t('a teammate'))
     try {
-      await forwardMessage(api, m, to, comment, src?.kind === 'channel' ? `${who}, #${src.name}` : who, showMessage, clientId)
+      await forwardMessage(m, to, comment, src?.kind === 'channel' ? `${who}, #${src.name}` : who, showMessage)
     } catch {
-      setProblem(t('That did not send. Try again.'))
+      if (cacheScope.current === messageCache) setProblem(t('That did not send. Try again.'))
       return false
     }
+    if (cacheScope.current !== messageCache) return false
     const dest = everything.find((x) => x.view === to)
     setToast(t('Forwarded to {name}', { name: dest ? (dest.kind === 'channel' ? `#${dest.name}` : dest.name) : '' }))
     void loadMessages(to)
@@ -6331,8 +6333,8 @@ export const ClassicList: React.FC<Props> = ({
           message={forwarding.m}
           closed={isClosed(forwarding.channel)}
           places={everything.filter((x) => x.view && x.kind !== 'app' && x.kind !== 'agent' && x.view !== forwarding.channel).map((x) => ({ view: x.view!, name: x.name, kind: x.kind as 'channel' | 'person' | 'group', private: x.private }))}
-          onClose={() => setForwarding(null)}
-          onSend={(to, comment, show, clientId) => forwardTo(forwarding.channel, forwarding.m, to, comment, show, clientId)}
+          onClose={() => setForwarding(current => current === forwarding ? null : current)}
+          onSend={(to, comment, show) => forwardTo(forwarding.channel, forwarding.m, to, comment, show)}
         />
       )}
       {harness&&settings&&current?.managed&&current.view&&<RoomSettings key={`${api.httpBase}:${api.orgId}:${api.sessionToken}:${current.view}`} api={api} view={current.view} onClose={()=>setSettings(false)} onSaved={()=>{setChannelsTick(n=>n+1);window.dispatchEvent(new Event('honmaru:reload-businesses'))}}/>}

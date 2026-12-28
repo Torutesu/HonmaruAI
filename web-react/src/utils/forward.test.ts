@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import { parseRoute } from './route'
-import { copyImage, forwardMessage } from './forward'
+import { copyImage, createForwardSender } from './forward'
 beforeEach(() => { vi.stubGlobal('location', { origin:'https://chat.test', pathname:'/' }) })
 const api = { httpBase:'https://api.test', sessionToken:'user', orgId:'org:a' }
 const file = { id:'old', name:'p.png', type:'image/png', size:1, url:'/files/old?s=secret' }
@@ -9,17 +9,17 @@ afterEach(() => { vi.unstubAllGlobals() })
 it('shares only a scoped link and note without reading private files by default', async () => {
   const request = vi.fn().mockResolvedValue(Response.json({}))
   vi.stubGlobal('fetch', request)
-  await forwardMessage(api, message, 'target', 'note', 'Alice')
+  await createForwardSender(api)(message, 'target', 'note', 'Alice')
   expect(request).toHaveBeenCalledTimes(1)
   const link = JSON.parse(request.mock.calls[0][1].body).body.split('\n')[1]
   expect(parseRoute(new URL(link).hash)).toMatchObject({messageId:'msg', messageOrg:'org:a'})
-  expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({orgId:'org:a',channel:'target',body:'note\nhttps://chat.test/#/m/msg/org%3Aa'})
+  expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({orgId:'org:a',channel:'target',body:'note\nhttps://chat.test/#/m/msg/org%3Aa',clientId:expect.stringMatching(/^tmp-/)})
 })
 it('copies bytes under a fresh id and never sends signed URLs', async () => {
   const request = vi.fn().mockResolvedValueOnce(Response.json({files:{old:{url:'/files/old?s=fresh'}}}))
     .mockResolvedValueOnce(new Response('x')).mockResolvedValueOnce(Response.json({file:{id:'new'}})).mockResolvedValueOnce(Response.json({}))
   vi.stubGlobal('fetch', request)
-  await forwardMessage(api, message, 'target', 'note', 'Alice', true)
+  await createForwardSender(api)(message, 'target', 'note', 'Alice', true)
   expect(request.mock.calls[1][0]).toBe('https://api.test/files/old?s=fresh')
   expect(request.mock.calls[2][0]).toContain('channel=target')
   expect(await request.mock.calls[2][1].body.text()).toBe('x')
@@ -31,15 +31,15 @@ it('copies bytes under a fresh id and never sends signed URLs', async () => {
 it('aborts instead of forwarding a partial message when a file is unavailable', async () => {
   const request = vi.fn().mockResolvedValue(Response.json({files:{}}))
   vi.stubGlobal('fetch', request)
-  await expect(forwardMessage(api, message, 'target', '', 'Alice', true)).rejects.toThrow()
+  await expect(createForwardSender(api)(message, 'target', '', 'Alice', true)).rejects.toThrow()
   expect(request).toHaveBeenCalledTimes(1)
 })
 
 it('rejects signed links in the source text or note before uploading', async () => {
   const request = vi.fn()
   vi.stubGlobal('fetch', request)
-  await expect(forwardMessage(api, { ...message, body:'https://cdn.test/f/key/org/file?t=image&s=secret' }, 'target', '', 'Alice', true)).rejects.toThrow()
-  await expect(forwardMessage(api, message, 'target', '/files/p?e=1&s=secret', 'Alice')).rejects.toThrow()
+  await expect(createForwardSender(api)({ ...message, body:'https://cdn.test/f/key/org/file?t=image&s=secret' }, 'target', '', 'Alice', true)).rejects.toThrow()
+  await expect(createForwardSender(api)(message, 'target', '/files/p?e=1&s=secret', 'Alice')).rejects.toThrow()
   expect(request).not.toHaveBeenCalled()
 })
 

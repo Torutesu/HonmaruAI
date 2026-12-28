@@ -39,16 +39,39 @@ export async function copyImage(api: Api, file: FileRef) {
   await navigator.clipboard.write([new ClipboardItem({ 'image/png': png() })])
 }
 
-export async function forwardMessage(api: Api, message: Pick<ChannelMessage, 'id' | 'body' | 'files'>,
-  channel: string, note: string, attribution: string, showMessage = false, clientId?: string) {
-  const link = `${location.origin}${location.pathname}${hashForMessage(message.id, api.orgId)}`
-  const quoted = showMessage && message.body ? message.body.split('\n').map(line => `> ${line}`).join('\n') : ''
-  const body = [note, quoted, showMessage && `— ${attribution}`, link].filter(Boolean).join('\n')
+export function createForwardSender(api: Api) {
+  const attempts = new Map<string, { id: string; pending?: Promise<void> }>()
+
+  return async (message: Pick<ChannelMessage, 'id' | 'body' | 'files'>,
+    channel: string, note: string, attribution: string, showMessage = false) => {
+    const link = `${location.origin}${location.pathname}${hashForMessage(message.id, api.orgId)}`
+    const quoted = showMessage && message.body ? message.body.split('\n').map(line => `> ${line}`).join('\n') : ''
+    const body = [note, quoted, showMessage && `— ${attribution}`, link].filter(Boolean).join('\n')
+    const sourceFiles = showMessage ? message.files || [] : []
+    const key = JSON.stringify([channel, body, sourceFiles.map(file => file.id)])
+    const previous = attempts.get(key)
+    if (previous?.pending) return previous.pending
+
+    // Closing the dialog does not tell us whether a send reached the server.
+    const id = previous?.id ?? `tmp-${crypto.randomUUID()}`
+    const pending = sendForward(api, channel, body, sourceFiles, id)
+    attempts.set(key, { id, pending })
+    try {
+      await pending
+      attempts.delete(key)
+    } catch (error) {
+      attempts.set(key, { id })
+      throw error
+    }
+  }
+}
+
+async function sendForward(api: Api, channel: string, body: string, sourceFiles: FileRef[], clientId: string) {
   if (/\/(?:files|f)\/[^\s?]+\?[^\s]*\bs=/i.test(body)) throw new Error('Signed media link')
   const headers = { 'x-session-token': api.sessionToken }
   const files: string[] = []
   // Claimed ids cannot be reused. Copy sequentially to bound peak memory.
-  for (const file of showMessage ? message.files || [] : []) {
+  for (const file of sourceFiles) {
     const blob = await readFile(api, file)
     const qs = new URLSearchParams({ orgId: api.orgId, channel, name: file.name })
     if (file.width && file.height) {
