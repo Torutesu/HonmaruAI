@@ -224,6 +224,36 @@ test('the first commit with a new session hides the previous presence', async ()
   expect(ui.presence()).toEqual({ 'new-visible': 'online' })
 })
 
+test.each(['session change', 'heartbeat timeout'])('keeps current presence after an old socket closes following a %s', async (reason) => {
+  vi.useFakeTimers()
+  const ui = await mount()
+  act(() => ui.socket.receive('old'))
+
+  let replacement: Socket
+  if (reason === 'session change') {
+    replacement = await ui.render('one', 'reader', 'new-session')
+  } else {
+    advance(35_000)
+    expect(ui.presence()).toEqual({})
+    advance(2000)
+    expect(sockets).toHaveLength(2)
+    replacement = sockets[1]
+    act(() => replacement.open())
+  }
+
+  act(() => replacement.receive('current'))
+  act(() => ui.socket.receive('obsolete'))
+  act(() => ui.socket.drop())
+  act(() => replacement.receive('followup'))
+  advance(32)
+  expect(ui.presence()).toEqual({ current: 'online', followup: 'online' })
+  advance(2000)
+  expect(sockets).toHaveLength(2)
+
+  act(() => replacement.drop())
+  expect(ui.presence()).toEqual({})
+})
+
 test('a visible tab flushes presence without waiting for a throttled timer', async () => {
   vi.useFakeTimers()
   const ui = await mount()

@@ -120,6 +120,7 @@ export class WebSocketClient {
         this.ws = ws
 
         ws.onopen = () => {
+          if (this.ws !== ws) return
           this.startHeartbeat(ws)
           try {
             const joinPayload = {
@@ -140,6 +141,7 @@ export class WebSocketClient {
         }
 
         ws.onmessage = (event) => {
+          if (this.ws !== ws) return
           // Anything heard means the socket is alive.
           this.heard()
           if (event.data === 'pong') return
@@ -161,6 +163,7 @@ export class WebSocketClient {
         // throws on a missing argument turns a disconnect into an unhandled
         // error instead of a reconnect.
         ws.onclose = (event?: { code?: number; reason?: string }) => {
+          if (this.ws !== ws) return
           this.stopHeartbeat()
           this.ws = null
           this.joined = false
@@ -260,10 +263,10 @@ export class WebSocketClient {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
-    if (this.ws) {
-      this.ws.close()
-      this.ws = null
-    }
+    const ws = this.ws
+    this.ws = null
+    this.joined = false
+    ws?.close()
   }
 
   /// Now, by the relay's clock.
