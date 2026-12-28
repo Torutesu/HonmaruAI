@@ -161,6 +161,22 @@ test("malformed guest roles require an explicit seat for public chat", async () 
   expect(await liveChannelReaders(env.DB, ORG, "b:cafe", ["ann"])).toEqual(["ann"]);
 });
 
+test("chat search respects the same seat requirement as reading and sending messages", async () => {
+  const text = "Role parity fixture";
+  expect((await say(toru, "b:cafe", text)).status).toBe(201);
+  await env.DB.prepare("UPDATE memberships SET role='unrecognized' WHERE org_id=?1 AND user_github_id='9904'")
+    .bind(ORG).run();
+
+  expect((await list(ann, "b:cafe")).status).toBe(404);
+  expect((await say(ann, "b:cafe", "Unseated message")).status).toBe(404);
+  expect(await search(ann, text)).toEqual([]);
+  expect((await search(kenji, text)).map(row => row.body)).toEqual([text]);
+
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?1,'b:cafe','ann','now')")
+    .bind(ORG).run();
+  expect((await search(ann, text)).map(row => row.body)).toEqual([text]);
+});
+
 test("a workspace admin without explicit private-room membership cannot read or find it", async () => {
   await call("/businesses", toru, { method: "POST", body: { orgId: ORG, name: "Admin Audit", private: true, members: [refs.Mika] } });
   await env.DB.prepare("DELETE FROM conversation_members WHERE org_id = ?1 AND channel = 'b:admin-audit' AND login = 'toru'").bind(ORG).run();
