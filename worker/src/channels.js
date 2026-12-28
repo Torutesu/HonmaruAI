@@ -1046,12 +1046,13 @@ export async function readsFor(db, orgId, login, members, versioned = false) {
 /// here, as mayRead has it, so it holds before a LIMIT: a guest's search
 /// was cut to its newest 30 matches first, and matches in public channels
 /// they cannot read could fill them and hide every one they can.
+/// Check the workspace's guest role before looking up each unjoined room.
 export const VISIBLE = `(
   (m.channel LIKE 'b:%' AND (
      EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id = ?1 AND c.channel = m.channel AND c.login = ?2)
-     OR (NOT EXISTS (SELECT 1 FROM businesses b WHERE b.org_id = ?1 AND 'b:' || b.slug = m.channel AND b.private = 1)
-         AND NOT EXISTS (SELECT 1 FROM memberships ms JOIN users gu ON gu.github_id = ms.user_github_id
-                          WHERE ms.org_id = ?1 AND gu.login = ?2 AND LOWER(ms.role) = 'guest'))))
+     OR (NOT EXISTS (SELECT 1 FROM memberships ms JOIN users gu ON gu.github_id = ms.user_github_id
+                       WHERE ms.org_id = ?1 AND gu.login = ?2 AND LOWER(ms.role) = 'guest')
+         AND NOT EXISTS (SELECT 1 FROM businesses b WHERE b.org_id = ?1 AND 'b:' || b.slug = m.channel AND b.private = 1))))
   OR m.channel LIKE 'dm:' || ?2 || '|%' OR m.channel LIKE 'dm:%|' || ?2
   OR (m.channel LIKE 'g:%' AND EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id = ?1 AND c.channel = m.channel AND c.login = ?2)))`;
 
@@ -1059,6 +1060,11 @@ export const VISIBLE = `(
 const inboxThreadScope = (slot) => `AND m.id IN (
   SELECT id FROM channel_messages WHERE org_id = ?1 AND parent_id = ?${slot}
   UNION ALL SELECT ?${slot})`;
+
+// Preserve the workspace parent-index scan order within each timestamp.
+const inboxTieOrder = "m.parent_id, m.rowid";
+// Opt into the inbox index for every rowid. Unary + avoids a competing rowid seek.
+const inboxRowidBound = "AND +m.rowid <= 9223372036854775807";
 
 export async function replyInboxDeliveries(db, orgId, row, members, logins) {
   const parentId = row.parent_id;
@@ -1101,15 +1107,22 @@ export async function replyInboxDeliveries(db, orgId, row, members, logins) {
 /// said anywhere you can read — the last 30 days, newest first.
 export async function activityFeed(db, orgId, login, members, { days = 30, limit = 60, parentId = null } = {}) {
   const since = new Date(Date.now() - days * 86400000).toISOString();
+  // A single-thread refresh seeks to recent live replies and checks the root
+  // by ID. Keep the root out of the reply branch even for a self-linked row.
+  const messages = parentId
+    ? `(SELECT id FROM channel_messages WHERE org_id = ?1 AND parent_id = ?4
+          AND deleted_at IS NULL AND created_at >= ?3 AND id IS NOT ?4
+        UNION ALL SELECT ?4) wanted CROSS JOIN channel_messages m ON m.id = wanted.id`
+    : "channel_messages m";
   const [recent, mine, read, kw, left] = await Promise.all([
     db.prepare(
       `SELECT m.*, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name,
               (SELECT o.author_login FROM channel_messages o WHERE o.org_id = m.org_id AND o.id = m.reply_to_id AND o.channel = m.channel AND o.deleted_at IS NULL) AS reply_to_login
-         FROM channel_messages m LEFT JOIN users u ON u.login = m.author_login
+         FROM ${messages} LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND ${VISIBLE} AND m.deleted_at IS NULL AND m.created_at >= ?3
           AND (m.author_login IS NULL OR m.author_login != ?2)
-          ${parentId ? inboxThreadScope(4) : ""}
-        ORDER BY m.created_at DESC LIMIT 500`
+          ${parentId ? "" : inboxRowidBound}
+        ORDER BY m.created_at DESC, ${inboxTieOrder} LIMIT 500`
     ).bind(orgId, login, since, ...(parentId ? [parentId] : [])).all(),
     db.prepare(
       `SELECT DISTINCT COALESCE(m.parent_id, m.id) AS thread FROM channel_messages m
@@ -1272,8 +1285,8 @@ export async function threadsFor(db, orgId, login, members, { days = 30, limit =
     db.prepare(
       `SELECT m.*, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name FROM channel_messages m LEFT JOIN users u ON u.login = m.author_login
         WHERE m.org_id = ?1 AND ${VISIBLE} AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL AND m.created_at >= ?3
-          ${parentId ? "AND m.parent_id = ?4" : ""}
-        ORDER BY m.created_at DESC LIMIT 1000`
+          ${parentId ? "AND m.parent_id = ?4" : inboxRowidBound}
+        ORDER BY m.created_at DESC, ${parentId ? "m.rowid DESC" : inboxTieOrder} LIMIT 1000`
     ).bind(orgId, login, since, ...(parentId ? [parentId] : [])).all(),
     db.prepare(
       `SELECT DISTINCT COALESCE(m.parent_id, m.id) AS thread FROM channel_messages m
@@ -1297,12 +1310,15 @@ export async function threadsFor(db, orgId, login, members, { days = 30, limit =
   const candidateIds = [...byParent.keys()];
   for (let i = 0; i < candidateIds.length; i += 89) {
     const chunk = candidateIds.slice(i, i + 89);
+    const requested = chunk.map((_, j) => `(?${j + 3})`).join(',');
+    // Look up these parents by ID before reading workspace-scoped metadata.
     const { results = [] } = await db.prepare(
       `SELECT m.*, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name,
         cr.last_read_at AS thread_read_at
-       FROM channel_messages m LEFT JOIN users u ON u.login = m.author_login
+       FROM (VALUES ${requested}) wanted CROSS JOIN channel_messages m ON m.id = wanted.column1
+       LEFT JOIN users u ON u.login = m.author_login
        LEFT JOIN channel_reads cr ON cr.org_id = m.org_id AND cr.login = ?2 AND cr.channel = 't:' || m.id
-       WHERE m.org_id = ?1 AND m.id IN (${chunk.map((_, j) => `?${j + 3}`).join(',')})`
+       WHERE m.org_id = ?1`
     ).bind(orgId, login, ...chunk).all();
     for (const parent of results) parents.set(parent.id, parent);
   }
