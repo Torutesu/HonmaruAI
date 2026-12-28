@@ -31,6 +31,28 @@ test('versions from private resources remain hidden after the current definition
  expect(JSON.stringify(result)).not.toContain('Private content');
  expect((await workflowRevisions(env.DB,'other',workflow.id,'revision-user')).status).toBe(404);
 });
+
+test('simple revision pages check permissions once and see room revocations on the next read',async()=>{
+ await env.DB.prepare("INSERT INTO businesses(org_id,slug,name,private,created_at) VALUES('revision-org','private','Private',1,'now')").run();
+ await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_by,added_at) VALUES('revision-org','b:private','revision-user','revision-user','now')").run();
+ await updateWorkflow(env.DB,'revision-org',workflow.id,{steps:[{type:'post',channel:'b:private',text:'Private content'}]});
+ await updateWorkflow(env.DB,'revision-org',workflow.id,{steps:workflow.steps});
+ const readPage=async()=>{
+  let sourceReads=0;
+  const db={prepare(sql){
+   if(sql.includes('FROM hx_workflow_sources'))sourceReads++;
+   return env.DB.prepare(sql);
+  }};
+  const result=await workflowRevisions(db,'revision-org',workflow.id,'revision-user');
+  return {revisions:result.items.map(item=>item.revision),sourceReads};
+ };
+ expect(await readPage()).toEqual({revisions:[3,2,1],sourceReads:2});
+ await env.DB.prepare("DELETE FROM conversation_members WHERE org_id='revision-org' AND channel='b:private' AND login='revision-user'").run();
+ expect(await readPage()).toEqual({revisions:[3,1],sourceReads:2});
+ await env.DB.prepare("UPDATE memberships SET role=?1 WHERE org_id='revision-org' AND user_github_id='revision-user'").bind('\tGuest\n').run();
+ expect(await readPage()).toEqual({revisions:[],sourceReads:2});
+});
+
 test('history pagination is bounded and workflow deletion owns its cleanup',async()=>{
  for(let n=0;n<22;n++)await env.DB.prepare('UPDATE hx_workflows SET name=?1 WHERE id=?2').bind(`Name ${n}`,workflow.id).run();
  const first=await read();expect(first.items).toHaveLength(20);expect(first.nextCursor).toBe(4);
