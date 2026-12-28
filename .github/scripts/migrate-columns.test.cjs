@@ -167,6 +167,51 @@ test('outbox index retirement skips drops for indexes absent from the verified c
   }
 });
 
+test('an already upgraded outbox reuses column inspection and the migration batch', async () => {
+  const alter = 'ALTER TABLE channel_messages ADD COLUMN pinned_at TEXT;';
+  const later = 'CREATE INDEX IF NOT EXISTS channel_message_pins ON channel_messages(pinned_at);';
+  const catalog = outboxSnapshot(outboxPending, outboxCompleted);
+  const inspections = [], batches = [], singles = [];
+  const code = await migrateColumns({
+    statements: [outboxPending, outboxCompleted, ...outboxDrops, alter, later],
+    inspect: sql => {
+      inspections.push(sql);
+      const results = [];
+      if (sql.includes('PRAGMA table_info')) results.push({success:true,results:[{name:'pinned_at'}]});
+      if (sql.includes('FROM sqlite_schema')) results.push(...JSON.parse(catalog.stdout));
+      return {status:0,stdout:JSON.stringify(results)};
+    },
+    executeBatch: sql => { batches.push(sql); return {status:0}; },
+    execute: sql => { singles.push(sql); return {status:0}; },
+    log: () => {},
+  });
+  assert.equal(code,0);
+  assert.equal(inspections.length,1);
+  assert.match(inspections[0], /PRAGMA table_info.*FROM sqlite_schema/);
+  assert.deepEqual(batches,[[outboxPending, outboxCompleted, later].join('\n')]);
+  assert.deepEqual(singles,[]);
+});
+
+test('a failed combined inspection preserves the separate column and index checks', async () => {
+  const alter = 'ALTER TABLE channel_messages ADD COLUMN pinned_at TEXT;';
+  const inspections = [], singles = [];
+  const code = await migrateColumns({
+    statements: [outboxPending, outboxCompleted, ...outboxDrops, alter],
+    inspect: sql => {
+      inspections.push(sql);
+      if (sql.includes('PRAGMA table_info') && sql.includes('FROM sqlite_schema')) return {status:1};
+      if (sql.includes('PRAGMA table_info')) return snapshot([{column_name:'pinned_at'}]);
+      return outboxSnapshot(outboxPending,outboxCompleted,legacyOutboxDue);
+    },
+    executeBatch: () => ({status:0}),
+    execute: sql => { singles.push(sql); return {status:0}; },
+    log: () => {},
+  });
+  assert.equal(code,0);
+  assert.equal(inspections.length,3);
+  assert.deepEqual(singles,[outboxDrops[0]]);
+});
+
 test('outbox index retirement preserves legacy indexes when replacement definitions cannot be verified', async () => {
   for (const inspect of [
     undefined,
