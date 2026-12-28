@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { ReauthDialog } from './components/ReauthDialog'
 import { DlpDialog } from './components/DlpDialog'
 import { Dashboard } from './components/Dashboard'
@@ -20,6 +20,7 @@ import { disableWebPush, sessionIsCurrent } from './utils/push'
 import { boundSsoStart, discardSsoStart, takeSsoVerifierForCurrentSession } from './utils/ssoBinding'
 import { authStorageSnapshot, saveWorkspaceSwitch, sessionFence } from './utils/sessionFence'
 import { forgetOwnOutbox } from './utils/pendingSend'
+import { createForwardSender, createForwardSession, type ForwardSession } from './utils/forward'
 import { bindSidebarSession, hasPendingSidebarQueues, clearSidebarSessionQueues, clearSidebarWorkspaceQueues, clearSidebarIfTokenChanged } from './utils/sidebarSync'
 import { getLocale } from './utils/locale'
 import './theme.css'
@@ -61,6 +62,7 @@ type AccountScope = { server: string; token: string; user: string | null; org: s
 
 function App() {
   const [hash,setHash]=useState(()=>location.hash)
+  const [forwardSession] = useState(createForwardSession)
   const [sidebarSessionWarning,setSidebarSessionWarning]=useState(false)
   useEffect(()=>{const change=()=>setHash(location.hash);window.addEventListener('hashchange',change);window.addEventListener('honmaru:session-ready',change);return()=>{window.removeEventListener('hashchange',change);window.removeEventListener('honmaru:session-ready',change)}},[])
   // Public pages can temporarily unmount AccountApp. Keep the session
@@ -72,8 +74,11 @@ function App() {
       if(clearSidebarIfTokenChanged(token))setSidebarSessionWarning(true)
     }
     window.addEventListener('storage',onStorage)
-    return()=>window.removeEventListener('storage',onStorage)
-  },[])
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      forwardSession.clear()
+    }
+  },[forwardSession])
   useEffect(()=>{
     const beforeUnload=(event:BeforeUnloadEvent)=>{
       if(!hasPendingSidebarQueues())return
@@ -95,10 +100,10 @@ function App() {
   if(guestApp&&guestSession)return <>{warning}<ExternalGuestApp key={hash} httpBase={httpBase(localStorage.getItem('host')||DEFAULT_HOST)} orgId={decodeURIComponent(guestApp[1])} appId={decodeURIComponent(guestApp[2])} sessionToken={guestSession}/></>
   const appShare=hash.startsWith('#/app-share/') ? hash.slice('#/app-share/'.length).match(/^(app_[a-f0-9]{64})$/) : null
   if(appShare)return <>{warning}<PublicAppShare key={hash} httpBase={httpBase(DEFAULT_HOST)} token={appShare[1]}/></>
-  return <>{warning}<AccountApp/></>
+  return <>{warning}<AccountApp forwardSession={forwardSession}/></>
 }
 
-function AccountApp() {
+function AccountApp({ forwardSession }: { forwardSession: ForwardSession }) {
   const [mcpRequest, setMcpRequest] = useState(() => pendingMcpRequest(location.hash))
   useEffect(() => {
     const change = () => setMcpRequest(pendingMcpRequest(location.hash))
@@ -120,6 +125,9 @@ function AccountApp() {
   const [orgId, setOrgId] = useState<string>('')
   const [sessionToken, setSessionToken] = useState<string>('')
   const [host, setHost] = useState<string>(DEFAULT_HOST)
+  const forwardMessage = useMemo(() => createForwardSender(
+    { httpBase: httpBase(host), orgId, sessionToken, userId: userId ?? '' }, forwardSession,
+  ), [host, orgId, sessionToken, userId, forwardSession])
   const scopeRef = useRef<AccountScope>({ server: httpBase(host), token: sessionToken, user: userId, org: orgId })
   scopeRef.current = { server: httpBase(host), token: sessionToken, user: userId, org: orgId }
   const sameSession = (scope: AccountScope) => {
@@ -644,6 +652,7 @@ function AccountApp() {
       if (!window.confirm(prompt)) return
     }
     warnDiscardedSidebar(clearSidebarSessionQueues())
+    forwardSession.clear()
     const base = httpBase(host)
     const token = sessionToken
     // Who this browser belongs to now, by session rather than by name. A tab
@@ -843,6 +852,7 @@ function AccountApp() {
         orgId={orgId}
         relayUrl={wsBase(host)}
         sessionToken={sessionToken}
+        forwardMessage={forwardMessage}
         onLogout={handleLogout}
         onAccountDeleted={() => logout(true)}
         onSwitchOrg={switchOrg}

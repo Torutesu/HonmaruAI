@@ -1,3 +1,4 @@
+import type { ForwardSender } from '../utils/forward'
 import {useJamSnapshot} from '../utils/useJamSnapshot'
 import {sessionFence} from '../utils/sessionFence'
 import { isWorkspaceBudgetNoticeContextCurrent, shouldRestoreWorkspaceBudgetNotice, workspaceBudgetNoticeDismissalKey } from '../utils/workspaceBudgetNotice'
@@ -79,6 +80,7 @@ interface Props {
   orgId: string
   relayUrl: string
   sessionToken: string
+  forwardMessage: ForwardSender
   onLogout: () => void
   onAccountDeleted?: () => void
   onSwitchOrg: (orgId: string) => void
@@ -108,7 +110,7 @@ const DECIDED_WORD: Record<string, string> = {
 /// is a sheet over it that closes back to the feed.
 const HARNESS_SCREENS = new Set<Screen>(['home', 'harness', 'apps', 'workflows', 'approvals', 'skills', 'hxagents', 'gateways'])
 
-export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionToken, onLogout, onAccountDeleted, onSwitchOrg, onLeft }) => {
+export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionToken, forwardMessage, onLogout, onAccountDeleted, onSwitchOrg, onLeft }) => {
   const t = useT()
   // The last snapshot this browser saw, until the relay sends a new one —
   // and instead of nothing when it cannot.
@@ -1257,6 +1259,7 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
           onNudge={handleNudge}
           onDecide={(id, action) => handleDecision(id, action)}
           api={api}
+          forwardMessage={forwardMessage}
           translationEnabled={translationPreference?.owner === translationOwner ? translationPreference.enabled : null}
           translationPreferenceRevision={translationPreference?.owner === translationOwner ? translationPreference.revision : 0}
           onSearch={() => setPalette(true)}

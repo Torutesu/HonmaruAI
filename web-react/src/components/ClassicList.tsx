@@ -94,7 +94,7 @@ import { ProfileCard } from './ProfileCard'
 import { isOnline, statusShown, awayShown, nextExpiry, localTime } from '../utils/people'
 import { Sheet, SheetRow, MessageSheet, PeoplePicker, ForwardSheet, longPress } from './Sheet'
 import { PhoneDestinationComposer } from './PhoneDestinationComposer'
-import { copyImage, createForwardSender, ForwardLimitError } from '../utils/forward'
+import { copyImage, ForwardLimitError, type ForwardSender } from '../utils/forward'
 import { clipboardFiles, useUploads, PendingUploads, MessageFiles } from './Attachments'
 import { configureMediaUrls } from '../utils/mediaUrls'
 import { perfSample, serverTotal, configurePerfSamples } from '../utils/perfSamples'
@@ -156,6 +156,7 @@ interface Props {
   onDecide: (cardId: string, action: string, options?: { optionId?: string; replyText?: string; note?: string }) => void
   /// Where the channels' messages come from.
   api: { httpBase: string; orgId: string; sessionToken: string }
+  forwardMessage: ForwardSender
   onSearch: () => void
   onCompose: () => void
   /// Tell your AI something from the list, as you would write to anyone.
@@ -366,7 +367,7 @@ function when(iso?: string): string {
 /// sidebar, then the conversation with a way back.
 export const ClassicList: React.FC<Props> = ({
   linkedFile = null, jamStates, harness = false, newRequest = 0, homeRequest = 0, sourceAppId = null, sourceAppSection, sourceAppDraft, linkedThreadId = null, userId, translationEnabled = null, translationPreferenceRevision = 0, orgName, pending, sent, decided, olderDecisions, businesses, presence,
-  onOpen, onNudge, onDecide, api, onSearch, onCompose, onTellAI, onDeleteCard, onViewChange, onOpenRecord, onImmersive, renderCard, onWorkspace, onApps, onWorkflow, workspaceMenu,
+  onOpen, onNudge, onDecide, api, forwardMessage, onSearch, onCompose, onTellAI, onDeleteCard, onViewChange, onOpenRecord, onImmersive, renderCard, onWorkspace, onApps, onWorkflow, workspaceMenu,
   onCreateRoom, onCreateChannel, onRenameChannel, onDeleteChannel, onOpenScreen, onOpenAgentProfile, onPlaces, onStatus, statusOpen, active = true,
 }) => {
   // Keep drafts mounted beneath shell overlays, but remove covered controls
@@ -3226,7 +3227,6 @@ export const ClassicList: React.FC<Props> = ({
   const [reactAt, setReactAt] = useState<{ channel: string; m: ChannelMessage; x: number; y: number; anchor: string } | null>(null)
   const closeReactAt = useCallback(() => setReactAt(null), [])
   const [forwarding, setForwarding] = useState<{ channel: string; m: ChannelMessage } | null>(null)
-  const forwardMessage = useMemo(() => createForwardSender({ ...api, userId }), [api.httpBase, api.orgId, api.sessionToken, userId])
   /// "Mark unread from here": the conversation (or the thread) is read only
   /// up to just before this message, on every device.
   const markUnread = async (channel: string, m: ChannelMessage) => {

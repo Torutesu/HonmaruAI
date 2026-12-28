@@ -5,6 +5,10 @@ import { refusedOutright } from './pendingSend'
 import { sessionFence } from './sessionFence'
 
 type Api = { httpBase: string; orgId: string; sessionToken: string }
+type ForwardAttempt = { id: string; pending?: Promise<void> }
+
+export type ForwardSession = ReturnType<typeof createForwardSession>
+export type ForwardSender = ReturnType<typeof createForwardSender>
 
 const MAX_FORWARD_ATTEMPTS = 32
 export class ForwardLimitError extends Error {}
@@ -46,8 +50,28 @@ export async function copyImage(api: Api, file: FileRef) {
   await navigator.clipboard.write([new ClipboardItem({ 'image/png': png() })])
 }
 
-export function createForwardSender({ userId, ...api }: Api & { userId: string }) {
-  const attempts = new Map<string, { id: string; pending?: Promise<void> }>()
+// This belongs to the tab shell, so a chat or account view can remount.
+export function createForwardSession() {
+  let active: { scope: string; fence: ReturnType<typeof sessionFence>; attempts: Map<string, ForwardAttempt> } | null = null
+  const clear = () => {
+    active?.fence.release()
+    active = null
+  }
+  return {
+    clear,
+    attemptsFor(scope: string, api: Api) {
+      if (!active || active.scope !== scope || !active.fence.current()) {
+        clear()
+        active = { scope, fence: sessionFence(api.httpBase, api.sessionToken), attempts: new Map() }
+      }
+      return active.attempts
+    },
+  }
+}
+
+export function createForwardSender({ userId, ...api }: Api & { userId: string }, session?: ForwardSession) {
+  let localAttempts: Map<string, ForwardAttempt> | undefined
+  const scope = JSON.stringify([api.httpBase, api.orgId, api.sessionToken, userId])
 
   return async (message: Pick<ChannelMessage, 'id' | 'body' | 'files'>,
     channel: string, note: string, attribution: string, showMessage = false) => {
@@ -68,6 +92,7 @@ export function createForwardSender({ userId, ...api }: Api & { userId: string }
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity))
       requireCurrent()
       const key = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('')
+      const attempts = session?.attemptsFor(scope, api) ?? (localAttempts ??= new Map())
       const previous = attempts.get(key)
       if (previous?.pending) {
         await previous.pending

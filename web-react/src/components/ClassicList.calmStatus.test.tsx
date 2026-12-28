@@ -42,6 +42,7 @@ test('loading older messages and waiting for an upload are said only while they 
       tree = create(<ClassicList
         jamStates={{}} userId="reader" orgName="Test" pending={[]} sent={[]} decided={[]}
         businesses={[{ slug: 'general', name: 'General' }]} presence={{}}
+        forwardMessage={async () => {}}
         api={{ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'session' }}
         onOpen={noOp} onNudge={noOp} onDecide={noOp} onSearch={noOp} onCompose={noOp}
         onTellAI={noOp} onImmersive={noOp} renderCard={() => null} onWorkspace={noOp}
