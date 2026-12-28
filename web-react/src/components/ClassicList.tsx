@@ -5315,7 +5315,6 @@ export const ClassicList: React.FC<Props> = ({
             )}
             <PendingUploads items={threadUploads.items} onRemove={threadUploads.remove} />
             {threadUploads.busy && uploadWait === thread.parent.id && <p className="cl-saving" role="status">{t('Wait for the files to finish uploading.')}</p>}
-            {threadHl.layer}
             <DraftSuggestion draft={threadSuggestion} onAppend={()=>{
               if(!threadParentId||!threadSuggestion)return
               setThreadDraft(previous=>[previous,threadSuggestion].filter(value=>value.trim()).join('\n\n'))
@@ -5353,6 +5352,7 @@ export const ClassicList: React.FC<Props> = ({
                 if (enterKey(e) && !e.shiftKey && wide) { e.preventDefault(); void send(thread.channel, false, thread.parent.id) }
               }}
             />
+            {threadHl.layer}
             {threadMention.menu}
             <div className="slk-composer-bar">
               {!harness && <button type="button" className="slk-attach-btn" onClick={() => threadAttachInput.current?.click()} aria-label={t('Attach files')} title={t('Attach files')}><Icon name="paperclip" size={17} /></button>}
@@ -5929,7 +5929,6 @@ export const ClassicList: React.FC<Props> = ({
             {replying && <ReplyingBar quote={displayQuote(replying, view!)} name={quoteName(replying)} textId="slk-replying-text" onCancel={() => { setReplyingTo(null); composer.current?.focus() }} />}
             <PendingUploads items={uploads.items} onRemove={uploads.remove} />
             {uploads.busy && uploadWait === thread.view && <p className="cl-saving" role="status">{t('Wait for the files to finish uploading.')}</p>}
-            {draftHl.layer}
             <textarea
               ref={composer}
               onPaste={(e) => { const files = clipboardFiles(e.clipboardData); if (files.length) { e.preventDefault(); uploads.add(files, thread.view!) } }}
@@ -5977,6 +5976,7 @@ export const ClassicList: React.FC<Props> = ({
                 if (enterKey(e) && !e.shiftKey && wide) { e.preventDefault(); void send(thread.view!, false) }
               }}
             />
+            {draftHl.layer}
             {mention.menu}
             <SlashMenu draft={draft} onPick={(name) => { setDraft(`/${name} `); composer.current?.focus() }} />
             <div className="slk-composer-bar">
