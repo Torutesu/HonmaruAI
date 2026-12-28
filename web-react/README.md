@@ -36,9 +36,8 @@ VITE_API_HOST=… npm run build     # production build in dist/
 ## Check it
 
 ```bash
-npx tsc --noEmit    # types
 npx vitest run      # the WebSocket client, against a fake socket
-npm run build       # what CI runs
+npm run build       # type check, then bundle
 ../e2e/run.sh       # the real thing: a Worker on workerd, a D1, this build, a browser
 ```
 
