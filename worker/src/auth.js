@@ -67,6 +67,17 @@ export const ROLE_RANK = new Map([
   ["owner", 4],
 ]);
 
+const nonGuestWorkspaceRoles = [...ROLE_RANK.keys()]
+  .filter(role => role !== "guest")
+  .map(role => `'${role.replaceAll("'", "''")}'`)
+  .join(",");
+
+// Role columns are trusted SQL expressions. SQLite trims ordinary spaces,
+// so use known role names to keep malformed values from granting access.
+export function nonGuestWorkspaceRoleSql(role) {
+  return `typeof(${role})='text' AND LOWER(TRIM(${role})) IN (${nonGuestWorkspaceRoles})`;
+}
+
 function toHex(buffer) {
   return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }

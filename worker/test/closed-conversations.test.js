@@ -139,6 +139,28 @@ test("guest isolation treats legacy mixed-case roles consistently across room li
   expect(await businesses(ann)).toEqual([]);
 });
 
+test("malformed guest roles require an explicit seat for public chat", async () => {
+  const { liveChannelReaders } = await import("../src/access.js");
+  await env.DB.batch([
+    env.DB.prepare("UPDATE memberships SET role=?1 WHERE org_id=?2 AND user_github_id='9904'")
+      .bind("\t GuEsT \u00a0", ORG),
+    env.DB.prepare("UPDATE memberships SET role=' DeSiGnEr ' WHERE org_id=?1 AND user_github_id='9903'")
+      .bind(ORG),
+    env.DB.prepare("DELETE FROM conversation_members WHERE org_id=?1 AND channel='b:cafe' AND login='ann'")
+      .bind(ORG),
+  ]);
+
+  expect((await say(toru, "b:cafe", "Room message")).status).toBe(201);
+  expect((await list(ann, "b:cafe")).status).toBe(404);
+  expect((await list(kenji, "b:cafe")).status).toBe(200);
+  expect(await liveChannelReaders(env.DB, ORG, "b:cafe", ["ann", "kenji"])).toEqual(["kenji"]);
+
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?1,'b:cafe','ann','now')")
+    .bind(ORG).run();
+  expect((await list(ann, "b:cafe")).status).toBe(200);
+  expect(await liveChannelReaders(env.DB, ORG, "b:cafe", ["ann"])).toEqual(["ann"]);
+});
+
 test("a workspace admin without explicit private-room membership cannot read or find it", async () => {
   await call("/businesses", toru, { method: "POST", body: { orgId: ORG, name: "Admin Audit", private: true, members: [refs.Mika] } });
   await env.DB.prepare("DELETE FROM conversation_members WHERE org_id = ?1 AND channel = 'b:admin-audit' AND login = 'toru'").bind(ORG).run();

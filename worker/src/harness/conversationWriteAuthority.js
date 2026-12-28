@@ -1,9 +1,4 @@
-import { ROLE_RANK } from '../auth.js';
-
-const previewRoles = [...ROLE_RANK.keys()]
-  .filter(role => role !== 'guest')
-  .map(role => `'${role.replaceAll("'", "''")}'`)
-  .join(',');
+import { nonGuestWorkspaceRoleSql } from '../auth.js';
 
 // Internal callers pass trusted SQL expressions. Keep the narrower write
 // grants while letting read fences recognize the shared resolver's legacy
@@ -28,9 +23,7 @@ function businessRoomAuthority(org, channel, read) {
 }
 
 function conversationAuthority(org, channel, actor, read, businessOnly = false) {
-  // SQLite trims ordinary spaces. Require a recognized role so malformed
-  // guest values and unknown roles cannot release previews.
-  const activeRole = read ? `typeof(m.role)='text' AND LOWER(TRIM(m.role)) IN (${previewRoles})`
+  const activeRole = read ? nonGuestWorkspaceRoleSql('m.role')
     : "LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'";
   const peerJoin = read ? 'LEFT JOIN' : 'JOIN';
   const peerLogin = read ? 'COALESCE(other.login,otherMember.user_github_id)' : 'other.login';
