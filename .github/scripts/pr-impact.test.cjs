@@ -18,3 +18,26 @@ test('mixed, unknown and empty changes keep coverage', () => {
     assert.deepEqual(impact(['web-react/src/App.tsx', file]), full, file);
   }
 });
+
+function select(paths) {
+  const output = require('node:child_process').execFileSync(process.execPath, [require.resolve('./pr-impact.cjs')], {
+    input: paths.join('\0') + '\0', encoding: 'utf8',
+  });
+  return Object.fromEntries(output.trim().split('\n').map(line => line.split('=')));
+}
+
+test('native test-only PRs always run the simulator, even when browser and Worker jobs skip', () => {
+  for (const path of ['TikTokForWorkTests/ModelTests.swift', 'TikTokForWorkUITests/ReviewFlowUITests.swift']) {
+    assert.deepEqual(select([path]), { required: 'true', worker: 'false', browser: 'false' }, path);
+  }
+});
+
+test('empty input runs all suites and a move out of Worker keeps coverage', () => {
+  const all = { required: 'true', worker: 'true', browser: 'true' };
+  assert.deepEqual(select([]), all);
+  assert.deepEqual(select(['worker/src/old.js', 'TikTokForWorkTests/new.swift']), all);
+});
+
+test('web privacy changes run both browser and iOS release checks', () => {
+  assert.deepEqual(select(['web-react/public/privacy.html']), { required: 'true', worker: 'false', browser: 'true' });
+});
