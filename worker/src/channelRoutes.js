@@ -2899,7 +2899,15 @@ export async function handleChannels(request, env, url, { route, after }) {
     if (result.created) {
       await audit(env,request,{orgId:body.orgId,action:"channel.created",actor:person(who.user),entity:{type:"channel",id:result.room.slug,name:result.room.name}});
       const members = await listMembers(env.DB,body.orgId,who.session.github_id);
-      await announceTo(env,body.orgId,await Promise.all(members.map(async m=>({to:m.login,event:customEvent("businesses",{businesses:await listBusinesses(env.DB,body.orgId,{viewer:m.login})})}))));
+      // Each viewer reads their own Rooms. Only pending member keys are shared.
+      const memberKeysByLogin = new Map();
+      const deliveries = await Promise.all(members.map(async ({ login }) => ({
+        to: login,
+        event: customEvent("businesses", {
+          businesses: await listBusinesses(env.DB, body.orgId, { viewer: login, memberKeysByLogin }),
+        }),
+      })));
+      await announceTo(env, body.orgId, deliveries);
       for (const agentId of result.grantedAgentIds || []) await announceAgentAccessChanged(env,body.orgId,agentId,[who.user.login]);
     }
     return json({...result,businesses:await listBusinesses(env.DB,body.orgId,{viewer:who.user.login})},result.created?201:200);

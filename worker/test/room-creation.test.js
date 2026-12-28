@@ -1,6 +1,6 @@
 import {env} from 'cloudflare:test';
-import {beforeEach,test,expect} from 'vitest';
-import {upsertUser,upsertMembership,listBusinesses} from '../src/db.js';
+import {beforeEach,test,expect,vi} from 'vitest';
+import {upsertUser,upsertMembership,listBusinesses,createSession,upsertBusiness} from '../src/db.js';
 import {memberRef} from '../src/team.js';
 import {createManagedRoom} from '../src/harness/roomCreation.js';
 import {roomRoleState,deleteManagedRoom} from '../src/harness/roomRoles.js';
@@ -143,6 +143,52 @@ test('creation HTTP API authenticates, replays the same room, and keeps private 
  const listing=await worker.fetch(new Request('https://example.com/businesses?orgId='+org,{headers:{'x-session-token':reader}}),env,context);
  expect((await listing.json()).businesses).toEqual([]);
  await Promise.all(pending);
+});
+
+test('Room creation reuses member keys across deliveries while keeping each recipient’s Room list', async () => {
+ const {default:worker} = await import('../src/index.js');
+ const existing = await createManagedRoom(env.DB, org, 'creator', draft({memberRefs:[await memberRef(org, 'guest')]}));
+ expect(existing.created).toBe(true);
+ const existingSlug = existing.room.slug;
+ await upsertBusiness(env.DB, org, {name:'Public Room', createdBy:'creator'});
+ const token = await createSession(env.DB, 'creator', 'test');
+ const readerRef = await memberRef(org, 'reader');
+ const pending = [];
+ const deliveries = [];
+ const routeEnv = {...env, ORG_RELAY:{idFromName:name=>name, get:()=>({fetch:async (_url, init)=>{
+  deliveries.push(...JSON.parse(init.body).deliveries);
+  return new Response('{}');
+ }})}};
+ const logins = ['creator', 'guest', 'reader'];
+ const decoder = new TextDecoder();
+ const digest = vi.spyOn(crypto.subtle, 'digest');
+ try {
+  for (let i = 0; i < 2; i++) {
+   deliveries.length = 0;
+   digest.mockClear();
+   const response = await worker.fetch(new Request('https://example.com/channels/rooms', {
+    method:'POST', headers:{'content-type':'application/json', 'x-session-token':token},
+    body:JSON.stringify({orgId:org, ...draft({requestId:`creation-batch-${i}-test`, memberRefs:[readerRef]})}),
+   }), routeEnv, {waitUntil:promise=>pending.push(promise)});
+   expect(response.status).toBe(201);
+   const {room, businesses} = await response.json();
+   const byRecipient = Object.fromEntries(deliveries.map(({to, event})=>[to, event.value.businesses]));
+   expect(Object.keys(byRecipient).sort()).toEqual(logins);
+   expect(byRecipient.creator).toEqual(businesses);
+   expect(byRecipient.guest.map(room=>room.slug)).toEqual([existingSlug]);
+   expect(byRecipient.reader.map(room=>room.slug)).toEqual(expect.arrayContaining(['public-room', room.slug]));
+   expect(byRecipient.reader.some(room=>room.slug === existingSlug)).toBe(false);
+   expect(byRecipient.reader.find(business=>business.slug === room.slug).memberKeys).toEqual(
+    businesses.find(business=>business.slug === room.slug).memberKeys,
+   );
+   const roomKeyInputs = digest.mock.calls.map(([, input])=>decoder.decode(input)).filter(input=>logins.includes(input));
+   // One key per login in the delivery batch and one in the creator's response.
+   expect(roomKeyInputs.sort()).toEqual(logins.flatMap(login=>[login, login]));
+  }
+ } finally {
+  digest.mockRestore();
+  await Promise.all(pending);
+ }
 });
 
 test('managed room details show explicit people and assigned agents, with room-specific capabilities',async()=>{
