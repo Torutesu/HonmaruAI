@@ -1535,6 +1535,17 @@ export const ClassicList: React.FC<Props> = ({
 
   // ---- The sidebar ----
 
+  const membersByDmView = useMemo(() => {
+    const byView = new Map<string, Member>()
+    for (const member of members) {
+      const view = `dm:${member.ref}`
+      // Keep the first match even if a snapshot repeats a ref.
+      if (!byView.has(view)) byView.set(view, member)
+    }
+    return byView
+  }, [members])
+  const memberForDm = (view?: string) => view ? membersByDmView.get(view) : undefined
+
   const lead = (thread: Thread, size: 'row' | 'head') => {
     const online = thread.login ? presence[thread.login] === 'online' : false
     if (thread.kind === 'channel') {
@@ -1558,7 +1569,7 @@ export const ClassicList: React.FC<Props> = ({
     if (thread.kind === 'person') {
       return (
         <span className={`cl-lead cl-avatar has-face sz-${size}`} aria-hidden="true">
-          <Avatar name={thread.name} url={members.find((m) => thread.view === `dm:${m.ref}`)?.avatarUrl} size={size === 'head' ? 30 : 20} />
+          <Avatar name={thread.name} url={memberForDm(thread.view)?.avatarUrl} size={size === 'head' ? 30 : 20} />
           <span className={`cl-presence${online ? ' on' : ''}`} />
         </span>
       )
@@ -1605,7 +1616,7 @@ export const ClassicList: React.FC<Props> = ({
           {lead(thread, 'row')}
           <span className="cl-title">{thread.name}</span>
           {thread.kind === 'person' && (() => {
-            const m = members.find((x) => thread.view === `dm:${x.ref}`)
+            const m = memberForDm(thread.view)
             if (!m) return null
             const status = statusShown(m.status, Date.now())
             const away = awayShown(m.awayUntil, Date.now())
