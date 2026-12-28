@@ -97,6 +97,10 @@ class El {
   /// MediaError's number, and how far it had played.
   error: { code: number } | null = null
   currentTime = 0
+  readyState = 0
+  readonly NETWORK_EMPTY = 0
+  networkState = this.NETWORK_EMPTY
+  load = vi.fn(() => { this.networkState = this.NETWORK_EMPTY })
   /// How many times it was told to play.
   played = 0
   paused = true
@@ -114,6 +118,7 @@ class El {
   insertBefore(c: El, before: El) { c.parentNode?.removeChild(c); c.parentNode = this; this.childNodes.splice(this.childNodes.indexOf(before), 0, c); return c }
   removeChild(c: El) { this.childNodes = this.childNodes.filter((n) => n !== c); c.parentNode = null; return c }
   setAttribute(name: string, value: string) { this.attrs[name] = String(value) }
+  hasAttribute(name: string) { return Object.hasOwn(this.attrs, name) }
   removeAttribute(name: string) { delete this.attrs[name] }
   addEventListener(type: string, fn: Listener) { (this.listeners[type] ??= []).push(fn) }
   removeEventListener(type: string, fn: Listener) { this.listeners[type] = (this.listeners[type] ?? []).filter((f) => f !== fn) }
@@ -329,7 +334,7 @@ describe('MessageFiles, read again', () => {
     close()
   })
 
-  it('waits for a visible video, loads the latest address, and keeps that source after leaving', () => {
+  it('cancels an unseen frame on leaving, retries with the latest address, and keeps an established player', () => {
     let visibility: IntersectionObserverCallback
     vi.stubGlobal('IntersectionObserver', class {
       constructor(callback: IntersectionObserverCallback) { visibility = callback }
@@ -347,12 +352,19 @@ describe('MessageFiles, read again', () => {
       showVideo(false, 0)
       showVideo(true, 0)
       expect(video.attrs.src).toBeUndefined()
+      showVideo(true, 200)
+      expect(video.attrs.src).toBe(`${BASE}/files/f_v?e=1&s=abc#t=0.001`)
+      video.networkState = 2
+      showVideo(false, 0)
+      expect(video.attrs.src).toBeUndefined()
+      expect(video.load).toHaveBeenCalledOnce()
       show([later(clip)])
       expect(video.attrs.src).toBeUndefined()
       expect(box.all('a')[0].attrs.href).toBe(`${BASE}/files/f_v?e=2&s=xyz&download=1`)
       showVideo(true, 200)
       const loadedSource = `${BASE}/files/f_v?e=2&s=xyz#t=0.001`
       expect(video.attrs.src).toBe(loadedSource)
+      video.readyState = 2
       video.currentTime = 12
       video.paused = false
       show([clip])
@@ -363,6 +375,9 @@ describe('MessageFiles, read again', () => {
       showVideo(true, 200)
       expect(video.attrs.src).toBe(loadedSource)
       expect(video.currentTime).toBe(12)
+      showVideo(false, 0)
+      expect(video.attrs.src).toBe(loadedSource)
+      expect(video.load).toHaveBeenCalledOnce()
     } finally {
       close()
       vi.stubGlobal('IntersectionObserver', undefined)

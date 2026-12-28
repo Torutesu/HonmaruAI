@@ -3,6 +3,10 @@ import { prepareAttachmentVideo, watchAttachmentVideo, toggleVideoFullscreen } f
 
 class Video extends EventTarget {
   ownerDocument = Object.assign(new EventTarget(), { fullscreenElement: null as Video | null, exitFullscreen: vi.fn(async () => {}) })
+  isConnected = true
+  hasAttribute = vi.fn((name: string) => name === 'src')
+  removeAttribute = vi.fn()
+  load = vi.fn()
   paused = false
   currentTime = 12
   pause = vi.fn(() => { this.paused = true })
@@ -95,6 +99,18 @@ describe('attachment video playback', () => {
     current.dispatchEvent(new Event('play'))
     expect(old.pause).not.toHaveBeenCalled()
     stopCurrent()
+  })
+  it('aborts a detached player on cleanup while preserving a connected player', () => {
+    const detached = new Video(), connected = new Video()
+    const stopDetached = watchAttachmentVideo(asVideo(detached))
+    const stopConnected = watchAttachmentVideo(asVideo(connected))
+    detached.isConnected = false
+    stopDetached()
+    stopConnected()
+    expect(detached.removeAttribute).toHaveBeenCalledWith('src')
+    expect(detached.load).toHaveBeenCalledOnce()
+    expect(connected.removeAttribute).not.toHaveBeenCalled()
+    expect(connected.load).not.toHaveBeenCalled()
   })
 })
 

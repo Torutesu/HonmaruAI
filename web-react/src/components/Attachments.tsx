@@ -448,8 +448,9 @@ const UNPLAYABLE = 4
 /// loads nothing until it is played. One this browser cannot play
 /// becomes the card that saves it.
 ///
-/// Once a player has a source, it holds onto that address. A file's signed
-/// address is a new one each day, and the message read again brings it; handed to
+/// A video that leaves before its metadata arrives can release its request.
+/// A player keeps its source through playback. A file's signed address
+/// is a new one each day, and the message read again brings it; handed to
 /// the player, that would stop what is playing and take it back to the
 /// start, though the old address is good for a day yet. The new one is
 /// taken up only when the old one fails.
@@ -478,9 +479,21 @@ const Player: React.FC<{ file: FileRef; kind: 'video' | 'audio'; src: string; on
   /// Its address ran out under it: a new one is on its way, and it goes on
   /// from there when it comes.
   const waiting = useRef(false)
+  const cancelVideoStart = useCallback(() => {
+    if (waiting.current || reached.current > 0) return false
+    setFrom(null)
+    return true
+  }, [])
   useEffect(() => {
-    if (kind === 'video' && video.current && !broken) return watchAttachmentVideo(video.current, startVideo)
-  }, [kind, drops, broken, startVideo])
+    if (kind === 'video' && video.current && !broken) {
+      return watchAttachmentVideo(video.current, startVideo, drops ? undefined : cancelVideoStart)
+    }
+  }, [kind, drops, broken, startVideo, cancelVideoStart])
+  useEffect(() => {
+    const player = video.current
+    // Once React clears src, reset the player to abort its pending request.
+    if (from === null && player && player.networkState !== player.NETWORK_EMPTY) player.load()
+  }, [from])
   useEffect(() => {
     if (!waiting.current || src === from) return
     waiting.current = false
