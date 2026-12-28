@@ -3226,7 +3226,7 @@ export const ClassicList: React.FC<Props> = ({
   const [reactAt, setReactAt] = useState<{ channel: string; m: ChannelMessage; x: number; y: number; anchor: string } | null>(null)
   const closeReactAt = useCallback(() => setReactAt(null), [])
   const [forwarding, setForwarding] = useState<{ channel: string; m: ChannelMessage } | null>(null)
-  const forwardMessage = useMemo(() => createForwardSender(api), [api.httpBase, api.orgId, api.sessionToken, userId])
+  const forwardMessage = useMemo(() => createForwardSender({ ...api, userId }), [api.httpBase, api.orgId, api.sessionToken, userId])
   /// "Mark unread from here": the conversation (or the thread) is read only
   /// up to just before this message, on every device.
   const markUnread = async (channel: string, m: ChannelMessage) => {

@@ -13,13 +13,17 @@ vi.mock('./Attachments', () => ({ MessageFiles: () => null }))
 
 beforeEach(() => {
   vi.stubGlobal('document', Object.assign(new EventTarget(), { body: {} }))
-  vi.stubGlobal('location', { origin: 'https://chat.test', pathname: '/' })
+  const location = { origin: 'https://chat.test', pathname: '/', href: 'https://chat.test/', protocol: 'https:' }
+  vi.stubGlobal('location', location)
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { location }))
+  const saved = new Map([['sessionToken', api.sessionToken], ['userId', api.userId], ['orgId', api.orgId], ['host', 'api.test']])
+  vi.stubGlobal('localStorage', { getItem: (key: string) => saved.get(key) ?? null })
   vi.stubGlobal('requestAnimationFrame', vi.fn())
   vi.stubGlobal('cancelAnimationFrame', vi.fn())
 })
 afterEach(() => vi.unstubAllGlobals())
 
-const api = { httpBase: 'https://api.test', orgId: 'org', sessionToken: 'test' }
+const api = { httpBase: 'https://api.test', orgId: 'org', sessionToken: 'test', userId: 'sender' }
 const message: ChannelMessage = {
   id: 'original', channel: 'b:source', kind: 'message', body: 'A note', authorName: 'Author',
   authorRef: 'author', mine: false, cardId: null, createdAt: '2026-12-27T00:00:00Z',

@@ -1,8 +1,18 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import { parseRoute } from './route'
 import { copyImage, createForwardSender } from './forward'
-beforeEach(() => { vi.stubGlobal('location', { origin:'https://chat.test', pathname:'/' }) })
-const api = { httpBase:'https://api.test', sessionToken:'user', orgId:'org:a' }
+const api = { httpBase: 'https://api.test', sessionToken: 'alice-token', orgId: 'org:a', userId: 'alice' }
+beforeEach(() => {
+  const location = { origin: 'https://chat.test', pathname: '/', href: 'https://chat.test/', protocol: 'https:' }
+  vi.stubGlobal('location', location)
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { location }))
+  const identity = new Map([['sessionToken', api.sessionToken], ['userId', api.userId], ['orgId', api.orgId], ['host', 'api.test']])
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => identity.get(key) ?? null,
+    setItem: (key: string, value: string) => identity.set(key, value),
+    removeItem: (key: string) => identity.delete(key),
+  })
+})
 const file = { id:'old', name:'p.png', type:'image/png', size:1, url:'/files/old?s=secret' }
 const message = { id:'msg', body:'caption', files:[file] }
 afterEach(() => { vi.unstubAllGlobals() })
@@ -84,6 +94,58 @@ it('rejects signed links before hashing, and frees capacity after failed copies 
   } finally {
     digest.mockRestore()
   }
+})
+
+it('blocks an old account retry before posting and gives the new account a fresh send ID', async () => {
+  const posts: Array<{ token: string | null; id: string }> = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    posts.push({ token: new Headers(init.headers).get('x-session-token'), id: JSON.parse(String(init.body)).clientId })
+    if (posts.length === 1) throw new Error('Response lost')
+    return Response.json({})
+  }))
+  const forward = createForwardSender(api)
+  await expect(forward(message, 'target', 'Same note', 'Alice')).rejects.toThrow('Response lost')
+
+  localStorage.setItem('sessionToken', 'bob-token')
+  localStorage.setItem('userId', 'bob')
+  // The old tab still has its callback while the new session is being restored.
+  await expect(forward(message, 'target', 'Same note', 'Alice')).rejects.toThrow('Session changed.')
+  expect(posts).toHaveLength(1)
+
+  await createForwardSender({ ...api, sessionToken: 'bob-token', userId: 'bob' })(message, 'target', 'Same note', 'Alice')
+  expect(posts.map(post => post.token)).toEqual(['alice-token', 'bob-token'])
+  expect(posts[1].id).not.toBe(posts[0].id)
+})
+
+it('stops an ambiguous attachment retry if logout happens during the upload', async () => {
+  let finishUpload!: (response: Response) => void
+  const upload = new Promise<Response>(resolve => { finishUpload = resolve })
+  let startedRetryUpload!: () => void
+  const retryStarted = new Promise<void>(resolve => { startedRetryUpload = resolve })
+  const posts: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/media/urls')) return Response.json({ files: { old: { url: '/files/old?s=test' } } })
+    if (url.includes('/files/old?')) return new Response('x')
+    if (url.includes('/channels/files?')) {
+      if (!posts.length) return Response.json({ file: { id: 'copy-1' } })
+      startedRetryUpload()
+      return upload
+    }
+    expect(url).toBe('https://api.test/channels/messages')
+    posts.push(JSON.parse(String(init?.body)).clientId)
+    if (posts.length === 1) throw new Error('Response lost')
+    return Response.json({})
+  }))
+
+  const forward = createForwardSender(api)
+  await expect(forward(message, 'target', 'Same note', 'Alice', true)).rejects.toThrow('Response lost')
+  const pending = forward(message, 'target', 'Same note', 'Alice', true)
+  await retryStarted
+  localStorage.removeItem('sessionToken')
+  localStorage.removeItem('userId')
+  finishUpload(Response.json({ file: { id: 'copy-2' } }))
+  await expect(pending).rejects.toThrow('Session changed.')
+  expect(posts).toHaveLength(1)
 })
 
 it('writes image bytes rather than the signed address during the click', async () => {
