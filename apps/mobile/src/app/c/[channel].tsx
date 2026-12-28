@@ -74,7 +74,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
   const focused = useRef(false)
   const scrolled = useRef<ThreadSelection | null>(null)
   const pending = useRef<'page' | 'complete' | null>(null)
-  const history = useRef<{ cursor: string | null; expanded: boolean; oldest?: ChatMessage }>({ cursor: null, expanded: false })
+  const history = useRef<{ cursor: string | null; expanded: boolean; oldest?: ChatMessage; finishOnOlder?: boolean }>({ cursor: null, expanded: false })
   const listRows = useMemo(() => threadId ? messages.slice(1) : messages, [threadId, messages])
   const bottom = useSafeAreaInsets().bottom
   const title = name ? (channel.startsWith('b:') ? '# ' : '') + name : channel
@@ -112,22 +112,27 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
       let at: string | undefined
       if (thread) {
         const query = { ...scope, messageId: thread.id }
-        const full = complete || thread.fromReply || previous.expanded
-        const limit = olderCursor ? olderReplyLimit : full ? undefined : firstReplyLimit
-        let page = await api.request<ThreadPage>('/channels/thread', { query: { ...query, limit, before: olderCursor } })
+        const finish = Boolean(olderCursor && previous.finishOnOlder)
+        const pageCursor = finish ? undefined : olderCursor
+        const full = complete || finish || thread.fromReply || previous.expanded
+        const limit = pageCursor ? olderReplyLimit : full ? undefined : firstReplyLimit
+        let page = await api.request<ThreadPage>('/channels/thread', { query: { ...query, limit, before: pageCursor } })
         if (!isCurrent()) return
         const needFull = !olderCursor && !coversOldest(page, previous.oldest)
         if (needFull) {
           page = await api.request<ThreadPage>('/channels/thread', { query })
           if (!isCurrent()) return
         }
-        const nextCursor = threadCursor(page, olderCursor)
+        const nextCursor = threadCursor(page, pageCursor)
+        const remaining = page.parent.replyCount - page.replies.length
         history.current = {
           cursor: nextCursor,
           expanded: full || needFull || Boolean(olderCursor) || page.more === undefined,
           oldest: page.replies[0],
+          // Finish in one request when this first window would need two more pages.
+          finishOnOlder: !olderCursor && Boolean(nextCursor) && remaining > olderReplyLimit && remaining <= 2 * olderReplyLimit,
         }
-        setMessages(current => threadRows(page, current, olderCursor))
+        setMessages(current => threadRows(page, current, pageCursor))
         setCursor(nextCursor)
         at = (page.replies.at(-1) ?? page.parent).createdAt
       } else {

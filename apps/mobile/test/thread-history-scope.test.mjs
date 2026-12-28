@@ -151,6 +151,30 @@ test('an older page keeps its scroll policy through the data update and a refres
   await refresh
 })
 
+test('medium thread history finishes with one request and retains the visible reply keys', async () => {
+  const view = opened()
+  const threadParent = { ...parent, replyCount: 120 }
+  const recentPage = [recent, ...Array.from({ length: 29 }, (_, index) => ({ ...recent, id: 'recent-' + index }))]
+  const earlier = Array.from({ length: 90 }, (_, index) => ({ ...older, id: 'older-' + index }))
+  const visibleKey = recentPage[8].id
+  const refresh = view.load()
+  assert.equal(view.requests[0].options.query.limit, 30)
+  view.requests[0].resolve({ parent: threadParent, replies: recentPage, more: true, nextCursor: 'older-cursor' })
+  await refresh
+
+  const paging = view.load({ before: view.state.cursor })
+  assert.equal(view.requests[2].options.query.limit, undefined)
+  assert.equal(view.requests[2].options.query.before, undefined)
+  view.requests[2].resolve({ parent: threadParent, replies: [...earlier, ...recentPage] })
+  await paging
+
+  assert.equal(view.state.messages.length, 121)
+  assert.equal(view.state.messages[99].id, visibleKey)
+  assert.equal(view.state.keepHistoryPosition, true)
+  assert.equal(view.state.cursor, null)
+  assert.deepEqual(view.requests.map(request => request.path), ['/channels/thread', '/channels/read', '/channels/thread'])
+})
+
 test('a refresh racing load all still loads the full history and drops the stale response', async () => {
   const view = opened()
   const explicit = view.load({ all: true })
