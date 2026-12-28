@@ -2071,14 +2071,16 @@ export async function handleChannels(request, env, url, { route, after }) {
     const raw = url.searchParams.get('q') || '';
     if (!raw.trim() || raw.length > 200) return json({ message: 'Enter a search phrase of up to 200 characters.' }, 400);
     const headers = { ...CORS_HEADERS, 'cache-control': 'no-store, no-transform', 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' };
-    let cancelled = false, closed = false;
+    const streamAbort = new AbortController();
+    const signal = AbortSignal.any([request.signal, streamAbort.signal]);
+    let closed = false;
     const stream = new ReadableStream({
       start(controller) {
         const encoder = new TextEncoder();
         const send = (event, data) => {
-          if (closed || cancelled || request.signal.aborted) return;
+          if (closed || signal.aborted) return;
           try { controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)); }
-          catch { closed = true; }
+          catch { closed = true; streamAbort.abort(); }
         };
         const finish = () => { if (!closed) { closed = true; try { controller.close(); } catch {} } };
         const resourcesEnabled = async () => await getMode(env.DB, orgId) === 'harness'
@@ -2086,9 +2088,11 @@ export async function handleChannels(request, env, url, { route, after }) {
         send('progress', { step: 'messages' });
         void (async () => {
           try {
+            if (signal.aborted) return;
             const members = await listMembers(env.DB, orgId, who.session.github_id);
+            if (signal.aborted) return;
             const messages = await searchMessages(env.DB, orgId, who.user.login, members, raw);
-            if (cancelled || request.signal.aborted) return;
+            if (signal.aborted) return;
             const rows = messages.messages || [];
             const stats = {
               messages: rows.length,
@@ -2100,17 +2104,20 @@ export async function handleChannels(request, env, url, { route, after }) {
               ? await searchHarnessResources(env, orgId, who.session.github_id, raw, {
                   file: url.searchParams.get('fileCursor'), record: url.searchParams.get('recordCursor'),
                   skipFiles: url.searchParams.get('skipFiles') === '1', skipRecords: url.searchParams.get('skipRecords') === '1',
+                  signal,
                 })
               : { files: [], records: [], filesTruncated: false, filesNextCursor: null, recordsTruncated: false, recordsNextCursor: null };
-            if (cancelled || request.signal.aborted) return;
+            if (signal.aborted) return;
             // A long file scan must not let a revoked session or Room membership
             // turn an earlier search snapshot into a result disclosure.
             forgetRequestSessions();
             const current = await caller(env, request, orgId);
+            if (signal.aborted) return;
             if (current.denied) { send('error', { message: 'Search access changed. Run the search again.' }); return; }
             const channels = [...new Set(rows.map(item => item.channel))];
             const otherChannels = channels.filter(channel => !channel?.startsWith('b:'));
             const currentMembers = otherChannels.length ? await listMembers(env.DB, orgId, current.session.github_id) : null;
+            if (signal.aborted) return;
             const roomKeys = channels.filter(channel => {
               if (!channel?.startsWith('b:')) return false;
               const slug = channel.slice(2);
@@ -2150,6 +2157,7 @@ export async function handleChannels(request, env, url, { route, after }) {
               }
             }
             for (const channel of otherChannels) {
+              if (signal.aborted) return;
               const resolved = await resolveChannel(env.DB, orgId, current.user, channel, currentMembers);
               if (resolved && viewOf(resolved.key, current.user.login, currentMembers)) currentChannels.add(channel);
             }
@@ -2170,7 +2178,7 @@ export async function handleChannels(request, env, url, { route, after }) {
           } finally { finish(); }
         })();
       },
-      cancel() { cancelled = true; closed = true; },
+      cancel() { closed = true; streamAbort.abort(); },
     });
     return new Response(stream, { status: 200, headers });
   }

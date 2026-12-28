@@ -76,15 +76,19 @@ beforeEach(async () => {
   token = await createSession(env.DB, '801', 'progress_alice');
   await env.DB.prepare("INSERT INTO org_settings (org_id, mode, updated_by, updated_at) VALUES (?1, 'harness', '801', '2026-01-01')")
     .bind(orgId).run();
+  await seedFile('progress-doc');
+});
+
+async function seedFile(fileId) {
   const bytes = new TextEncoder().encode('NeedleStar file body');
-  const objectKey = `org/${encodeURIComponent(orgId)}/workspace-files/progress-doc`;
+  const objectKey = `org/${encodeURIComponent(orgId)}/workspace-files/${fileId}`;
   await env.MEDIA.put(objectKey, bytes);
-  await createFileLedger(env.DB, { orgId, fileId: 'progress-doc', scope: 'workspace', path: 'progress.txt', createdBy: '801' });
+  await createFileLedger(env.DB, { orgId, fileId, scope: 'workspace', path: `${fileId}.txt`, createdBy: '801' });
   await appendFileVersion(env.DB, {
-    orgId, fileId: 'progress-doc', expectedVersion: 0, createdBy: '801', objectKey,
+    orgId, fileId, expectedVersion: 0, createdBy: '801', objectKey,
     contentHash: createHash('sha256').update(bytes).digest('hex'), contentType: 'text/plain', size: bytes.byteLength,
   });
-});
+}
 
 test('final search reads Room authority once and preserves the streamed response', async () => {
   const channels = ['b:general', 'b:private', 'b:legacy', 'b:other', 'b:busy', 'b:busy', 'dm:alice|bob', 'g:0123456789abcdef', 'ag:example|alice'];
@@ -200,4 +204,120 @@ test('a live viewer still receives the safe hits when every candidate Room is de
   expect(events[2].data.messages.map(message => message.channel)).toEqual([`dm:${await memberRef(orgId, '802')}`]);
   expect(events[2].data.files.map(file => file.id)).toEqual(['progress-doc']);
   expect(roomReads).toBe(1);
+});
+
+test('cancellation during the second file body stops later file and authorization reads', async () => {
+  await seedFile('second-doc');
+  await seedFile('third-doc');
+  const abort = new AbortController();
+  let objectsRead = 0;
+  let readsAfterCancel = 0;
+  const request = new Request(`https://example.com/channels/search/progress?${query}`, {
+    headers: { 'x-session-token': token }, signal: abort.signal,
+  });
+  const response = await worker.fetch(request, {
+    ...env,
+    DB: {
+      batch: env.DB.batch.bind(env.DB),
+      prepare(sql) {
+        if (abort.signal.aborted) readsAfterCancel++;
+        return env.DB.prepare(sql);
+      },
+    },
+    MEDIA: { async get(key) {
+      const object = await env.MEDIA.get(key);
+      const attempt = ++objectsRead;
+      return {
+        size: object.size,
+        async arrayBuffer() {
+          const body = object.arrayBuffer();
+          if (attempt === 2) abort.abort();
+          return body;
+        },
+      };
+    } },
+  });
+  const canceledStream = await response.text();
+  expect(canceledStream).toContain('event: progress');
+  expect(canceledStream).not.toContain('event: complete');
+  expect(canceledStream).not.toContain('event: error');
+  expect(objectsRead).toBe(2);
+  expect(readsAfterCancel).toBe(0);
+
+  const { events } = await progress();
+  expect(events.at(-1).name).toBe('complete');
+  expect(events.at(-1).data.files).toHaveLength(3);
+});
+
+test('cancellation of the response discards an unopened file body returned by the current lookup', async () => {
+  await seedFile('second-doc');
+  const lookupStarted = Promise.withResolvers();
+  const releaseLookup = Promise.withResolvers();
+  const bodyAction = Promise.withResolvers();
+  let objectsRead = 0;
+  const request = new Request(`https://example.com/channels/search/progress?${query}`, { headers: { 'x-session-token': token } });
+  const response = await worker.fetch(request, {
+    ...env,
+    MEDIA: { async get(key) {
+      const object = await env.MEDIA.get(key);
+      if (++objectsRead === 1) return object;
+      lookupStarted.resolve();
+      await releaseLookup.promise;
+      return {
+        size: object.size,
+        body: { async cancel() {
+          await object.body.cancel();
+          bodyAction.resolve('discarded');
+        } },
+        async arrayBuffer() {
+          bodyAction.resolve('read');
+          return object.arrayBuffer();
+        },
+      };
+    } },
+  });
+  await lookupStarted.promise;
+
+  await response.body.cancel();
+  releaseLookup.resolve();
+
+  expect(await bodyAction.promise).toBe('discarded');
+  expect(objectsRead).toBe(2);
+});
+
+test('cancellation during a record read prevents the next app query', async () => {
+  for (const name of ['First app', 'Second app']) {
+    const created = await worker.fetch(new Request('https://example.com/apps', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-token': token },
+      body: JSON.stringify({ orgId, name, columns: [{ name: 'Title', type: 'text' }] }),
+    }), env);
+    expect(created.ok).toBe(true);
+  }
+  const abort = new AbortController();
+  const recordQuery = new URLSearchParams({ orgId, q: 'NeedleStar', skipFiles: '1' });
+  let recordReads = 0;
+  const response = await worker.fetch(new Request(`https://example.com/channels/search/progress?${recordQuery}`, {
+    headers: { 'x-session-token': token }, signal: abort.signal,
+  }), {
+    ...env,
+    DB: {
+      batch: env.DB.batch.bind(env.DB),
+      prepare(sql) {
+        const statement = env.DB.prepare(sql);
+        if (!sql.startsWith('SELECT id,data,updated_at FROM hx_rows')) return statement;
+        return { bind: (...args) => ({
+          async all() {
+            const rows = await statement.bind(...args).all();
+            if (++recordReads === 1) abort.abort();
+            return rows;
+          },
+        }) };
+      },
+    },
+  });
+  const canceledStream = await response.text();
+  expect(canceledStream).toContain('event: progress');
+  expect(canceledStream).not.toContain('event: complete');
+  expect(recordReads).toBe(1);
 });

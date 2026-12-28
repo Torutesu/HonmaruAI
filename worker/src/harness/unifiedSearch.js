@@ -56,7 +56,7 @@ function contentQuery(raw) {
   return q.text.trim().slice(0, 120);
 }
 
-async function searchFiles(env, orgId, userId, needle, cursorRaw, roomChannel = null) {
+async function searchFiles(env, orgId, userId, needle, cursorRaw, roomChannel, signal) {
   const cursor = validCursor(cursorRaw, ['updatedAt', 'id']);
   const { results = [] } = await env.DB.prepare(`SELECT f.id,f.scope,f.path,f.updated_at,f.current_version,v.content_type,v.size
     FROM hx_workspace_files f
@@ -73,13 +73,19 @@ async function searchFiles(env, orgId, userId, needle, cursorRaw, roomChannel = 
   const candidates = results.slice(0, FILE_SCAN);
   const hits = [];
   for (const file of candidates) {
+    signal?.throwIfAborted();
     // Every body read is both count- and size-bounded; downloadFileVersion
     // checks live ACL and the content hash around its R2 read.
     let response;
-    try { response = await downloadFileVersion(env, { orgId, fileId: file.id, userId, version: file.current_version }); }
-    catch { continue; }
+    try { response = await downloadFileVersion(env, { orgId, fileId: file.id, userId, version: file.current_version }, signal); }
+    catch {
+      signal?.throwIfAborted();
+      continue;
+    }
+    signal?.throwIfAborted();
     if (!response) continue;
     const bytes = await response.arrayBuffer();
+    signal?.throwIfAborted();
     if (bytes.byteLength > FILE_BYTES) continue;
     const body = decodeText(bytes);
     if (body === null || !body.toLocaleLowerCase().includes(needle.toLocaleLowerCase())) continue;
@@ -107,7 +113,7 @@ async function searchFiles(env, orgId, userId, needle, cursorRaw, roomChannel = 
     filesTruncated: hasMore, filesNextCursor: next ? JSON.stringify(next) : null };
 }
 
-async function searchRecords(db, orgId, userId, needle, cursorRaw, roomChannel = null) {
+async function searchRecords(db, orgId, userId, needle, cursorRaw, roomChannel, signal) {
   const cursor = validCursor(cursorRaw, ['updatedAt', 'appId', 'rowId']);
   // Enumerate all table-backed apps (bounded by the workspace's 200-table
   // invariant) and authorize before any row query or candidate LIMIT.
@@ -116,13 +122,17 @@ async function searchRecords(db, orgId, userId, needle, cursorRaw, roomChannel =
     WHERE a.org_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM hx_app_links l WHERE l.org_id=a.org_id AND l.app_id=a.id AND l.channel=?2))
     ORDER BY a.id ASC`).bind(orgId, roomChannel).all();
   const allowed = [];
-  for (const app of listed) if (await mayReadAppRows(db, orgId, app.app_id, app.table_id, userId)) allowed.push(app);
+  for (const app of listed) {
+    signal?.throwIfAborted();
+    if (await mayReadAppRows(db, orgId, app.app_id, app.table_id, userId)) allowed.push(app);
+  }
   const apps = allowed;
   const pattern = escapeLike(needle);
   const found = new Map();
   let rowsTruncated = false;
   let lastCandidate = null;
   for (const app of apps) {
+    signal?.throwIfAborted();
     const { results: rows = [] } = await db.prepare(`SELECT id,data,updated_at FROM hx_rows
       WHERE org_id=?1 AND table_id=?2 AND lower(data) LIKE lower(?3) ESCAPE '\\'
        AND (?4 IS NULL OR updated_at<?4 OR (updated_at=?4 AND (?5>?6 OR (?5=?6 AND id>?7))))
@@ -130,6 +140,7 @@ async function searchRecords(db, orgId, userId, needle, cursorRaw, roomChannel =
     if (rows.length > ROWS_PER_APP) rowsTruncated = true;
     const columns = (() => { try { return JSON.parse(app.columns || '[]'); } catch { return []; } })();
     for (const row of rows.slice(0, ROWS_PER_APP)) {
+      signal?.throwIfAborted();
       const candidate = { updatedAt: row.updated_at, appId: app.app_id, rowId: row.id };
       if (!lastCandidate || candidate.updatedAt < lastCandidate.updatedAt || (candidate.updatedAt === lastCandidate.updatedAt && (candidate.appId > lastCandidate.appId || (candidate.appId === lastCandidate.appId && candidate.rowId > lastCandidate.rowId)))) lastCandidate = candidate;
       let data;
@@ -190,12 +201,15 @@ async function verifyRoomRecords(db, orgId, userId, roomChannel, needle, candida
 }
 
 export async function searchHarnessResources(env, orgId, userId, raw, cursors = {}, roomChannel = null) {
+  const { signal } = cursors;
+  signal?.throwIfAborted();
   const needle = contentQuery(raw);
   if (!needle || needle.length < 2) return { files: [], records: [], filesNextCursor: null, recordsNextCursor: null };
   const [fileResult, recordResult] = await Promise.all([
-    cursors.skipFiles ? Promise.resolve({ files: [], filesTruncated: false, filesNextCursor: null }) : searchFiles(env, orgId, userId, needle, cursors.file, roomChannel),
-    cursors.skipRecords ? Promise.resolve({ records: [], recordsTruncated: false, recordsNextCursor: null }) : searchRecords(env.DB, orgId, userId, needle, cursors.record, roomChannel),
+    cursors.skipFiles ? Promise.resolve({ files: [], filesTruncated: false, filesNextCursor: null }) : searchFiles(env, orgId, userId, needle, cursors.file, roomChannel, signal),
+    cursors.skipRecords ? Promise.resolve({ records: [], recordsTruncated: false, recordsNextCursor: null }) : searchRecords(env.DB, orgId, userId, needle, cursors.record, roomChannel, signal),
   ]);
+  signal?.throwIfAborted();
   const files = roomChannel ? await verifyRoomFiles(env, orgId, userId, roomChannel, fileResult.roomCandidates) : fileResult.files;
   const records = roomChannel ? await verifyRoomRecords(env.DB, orgId, userId, roomChannel, needle, recordResult.roomCandidates) : recordResult.records;
   return {
