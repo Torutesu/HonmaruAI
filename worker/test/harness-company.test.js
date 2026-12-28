@@ -564,7 +564,7 @@ test('Agent API grants are Harness-only, owner-scoped GETs and revoke on connect
  expect(await agentAppConnectionAllowed(env,{orgId,agentId:agent.id,session:{github_id:'1'},appId:app.id,connectionName:'catalog'})).toBe(true);
  let appPermissionReads=0;
  const DB={prepare(sql){
-  if(sql.startsWith('SELECT app.created_by AS ownerId,')) appPermissionReads++;
+  if(sql.includes('LEFT JOIN hx_app_person_access')) appPermissionReads++;
   return env.DB.prepare(sql);
  }};
  const tools=await agentAppConnectionTools({...env,DB},{orgId,agentId:agent.id,session:{github_id:'1'}});
