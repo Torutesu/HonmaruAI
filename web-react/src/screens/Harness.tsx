@@ -459,7 +459,13 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   useEffect(()=>{setAnnotationActive(false);setAnnotationSelection(null);setAnnotationListOpen(false)},[section])
   useEffect(()=>{
     let active=true
-    const refreshAnnotations=()=>{void api.conversation(appId).then(result=>{if(active)setAnnotations(result.annotations||[])},()=>{if(active)setAnnotations([])})}
+    const commitAnnotations=(next:AppAnnotation[])=>{
+      // Reusing the empty state lets React skip rendering the grid on idle refreshes.
+      if(active)setAnnotations(previous=>previous.length===0&&next.length===0?previous:next)
+    }
+    const refreshAnnotations=()=>{
+      void api.conversation(appId).then(result=>commitAnnotations(result.annotations||[]),()=>commitAnnotations([]))
+    }
     const onAppActivity=(event:Event)=>{if((event as CustomEvent<{appId?:string}>).detail?.appId===appId)refreshAnnotations()}
     const activityWindow=typeof window==='undefined'?null:window
     refreshAnnotations()
