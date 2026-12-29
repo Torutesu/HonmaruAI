@@ -615,13 +615,24 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   const orderedColumns = [...(layout?.order || []),...layout.columns.map(c=>c.id)].filter((id,i,ids)=>ids.indexOf(id)===i).map(id=>layout.columns.find(c=>c.id===id)).filter((c):c is Column=>!!c)
   const displayColumns = orderedColumns.filter(c=>c.id===table.columns[0]?.id || !layout?.hidden?.includes(c.id))
   const tableSizing=fitTableColumns(displayColumns,layout.widths,tableAvailableWidth)
+  // Keep local date labels stable through export, including dates used as
+  // relation titles. The next render picks up any system time zone change.
+  const dateLabels = new Map<string, string>()
+  const formatValue = (column: Column, value: unknown) => {
+    if (column.type !== 'datetime' || typeof value !== 'string') return cellText(column, value)
+    const cached = dateLabels.get(value)
+    if (cached !== undefined) return cached
+    const label = cellText(column, value)
+    dateLabels.set(value, label)
+    return label
+  }
   const displayCellText=(column:Column,value:unknown)=>{
-    if(column.type!=='relation')return cellText(column,value)
+    if(column.type!=='relation')return formatValue(column,value)
     const target = column.targetEntity === undefined ? undefined : relationTargets.get(column.targetEntity)
     return (Array.isArray(value)?value:value==null?[]:[value]).map(linkedId => {
       const id = String(linkedId)
       const row = target?.rowsById.get(id)
-      return row && target ? relationOptionLabel(target.entity, row) : id
+      return row && target ? relationOptionLabel(target.entity, row, formatValue) : id
     }).join(', ')
   }
   // A view's server-side filters are already reflected in its rows/lanes/days.

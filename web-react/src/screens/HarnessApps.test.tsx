@@ -393,6 +393,49 @@ test.each([false,true])('Data Viewer exports the searched view rows with relatio
  download.mockRestore();downloadExcel.mockRestore()
 })
 
+test.each(['csv','xlsx'])('grouped %s preserves custom and linked date labels from the visible search', async format => {
+  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'})
+  const csv = vi.spyOn(csvExport,'downloadCsv').mockImplementation(()=>{})
+  const excel = vi.spyOn(csvExport,'downloadXlsx').mockImplementation(()=>{})
+  let timeZone = 'UTC'
+  const local = Date.prototype.toLocaleString
+  const clock = vi.spyOn(Date.prototype,'toLocaleString').mockImplementation(function(this: Date) {
+    return local.call(this,'en-US',{timeZone})
+  })
+  try {
+    const start = '2026-10-09T18:00:00Z', end = '2026-10-09T19:00:00Z'
+    const row = {id:'a',values:{start,slot:'s'},updatedAt:''}
+    const view = {id:'all',type:'table',name:'All',rows:[row],groupBy:'slot',lanes:[{key:'s',rows:[row]}]}
+    const columns = [{id:'start',name:'Start',type:'datetime'},{id:'slot',name:'Slot',type:'relation',targetEntity:'slots'}]
+    state.api = {
+      app:vi.fn().mockResolvedValue({app:{id:'tasks',name:'Tasks',version:1,definition:{views:[view]}},table:{id:'tasks',name:'Tasks',columns},rows:[row],views:[view],canCustomize:false}),
+      appDatabase:vi.fn().mockResolvedValue({entities:[{key:'slots',table:{id:'slots',name:'Slots',columns:[{id:'end',name:'End',type:'datetime'}]}}]}),
+      entityRows:vi.fn().mockResolvedValue({rows:[{id:'s',values:{end},updatedAt:''}]}),
+      personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'all',views:[],computed:[],layouts:{}}),
+      conversation:vi.fn().mockResolvedValue({annotations:[]}),
+    }
+    await act(async()=>{tree=create(<AppView httpBase="https://api.example" orgId="team:one" sessionToken="one" api={state.api} appId="tasks" onBack={()=>{}} onClose={()=>{}} initialSection="data"/>)})
+    const labels = () => [start,end].map(value=>new Date(value).toLocaleString())
+    const visible = labels()
+    const search = (value:string) => act(()=>tree!.root.findByProps({type:'search'}).props.onChange({target:{value}}))
+    search(visible[1])
+    const displayed = () => tree!.root.findAll(node=>typeof node.props.displayValue==='string').map(node=>node.props.displayValue)
+    expect(displayed()).toEqual(visible)
+    act(()=>tree!.root.findByProps({'aria-label':'その他のデータビューアー操作'}).props.onClick())
+    timeZone = 'Asia/Tokyo'
+    act(()=>tree!.root.findAllByProps({role:'menuitem'})[format==='csv'?0:1].props.onClick())
+    const text = format==='csv' ? csv.mock.calls[0][1] : new TextDecoder().decode(excel.mock.calls[0][1])
+    for (const label of visible) expect(text).toContain(label)
+    for (const label of labels()) expect(text).not.toContain(label)
+    search('')
+    expect(displayed()).toEqual(labels())
+  } finally {
+    clock.mockRestore()
+    csv.mockRestore()
+    excel.mockRestore()
+  }
+})
+
 test.each([false,true])('Data Viewer exports visible timestamps after a time zone change (grouped: %s)',async grouped=>{
  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'})
  const download=vi.spyOn(csvExport,'downloadCsv').mockImplementation(()=>{}),downloadExcel=vi.spyOn(csvExport,'downloadXlsx').mockImplementation(()=>{})

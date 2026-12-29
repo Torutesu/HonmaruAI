@@ -7,9 +7,9 @@ import {numberPreservesDecimal} from '../utils/numericPrecision'
 import {instantFromLocalDateTime,localDateTimeInZone} from '../utils/zonedDateTime'
 
 export type RelationEntity=AppEntity&{rows:Row[]}
-export function relationOptionLabel(entity:RelationEntity,row:Row) {
+export function relationOptionLabel(entity:RelationEntity,row:Row,format=cellText) {
  const title=entity.table.columns[0]
- return title?cellText(title,row.values[title.id])||row.id:row.id
+ return title?format(title,row.values[title.id])||row.id:row.id
 }
 
 function NumericCellInput({column,value,draft,setDraft,onSave}:{column:Column;value:unknown;draft:string;setDraft:React.Dispatch<React.SetStateAction<string>>;onSave:(value:unknown)=>void}) {
