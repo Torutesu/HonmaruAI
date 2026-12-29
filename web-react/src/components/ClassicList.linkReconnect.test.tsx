@@ -2,7 +2,8 @@ import React from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { expect, it, vi } from 'vitest'
 import { ClassicList } from './ClassicList'
-import { clearMessageCaches } from '../utils/channelMessageCache'
+import { ThreadReferenceDialog } from './ThreadReferenceDialog'
+import { channelMessageCache, clearMessageCaches } from '../utils/channelMessageCache'
 import type { ChannelMessage } from '../types/card'
 
 const channel = 'b:general'
@@ -24,7 +25,7 @@ const room = (sessionToken: string) => <ClassicList
 
 vi.mock('./Dialog', () => ({ Dialog: ({ children }: React.PropsWithChildren) => <>{children}</> }))
 
-it('rechecks an older linked reply after reconnect and closes it on denial', async () => {
+it.each([false, true])('rechecks an older linked reply and clears late Activity on denial (live edit %s)', async live => {
   vi.useFakeTimers()
   const parent = message('root', 1)
   const reply = message('older', 2, { parentId: parent.id })
@@ -42,10 +43,16 @@ it('rechecks an older linked reply after reconnect and closes it on denial', asy
   vi.stubGlobal('CSS', { escape: (value: string) => value })
   vi.stubGlobal('requestAnimationFrame', (cb: () => void) => setTimeout(cb, 1))
   vi.stubGlobal('cancelAnimationFrame', clearTimeout)
+  let deny!: (response: Response) => void
+  let finishActivity!: (response: Response) => void
+  const pending = new Promise<Response>(done => { deny = done })
+  const activity = new Promise<Response>(done => { finishActivity = done })
+  let activityReads = 0
   const references = vi.fn().mockResolvedValueOnce(Response.json({ reference: reply }))
     .mockResolvedValueOnce(Response.json({ reference: { ...reply, body: 'updated' } }))
-    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+    .mockReturnValueOnce(pending)
   vi.stubGlobal('fetch', async (url: string) => {
+    if (url.includes('/channels/activity?')) return ++activityReads < 3 ? Response.json({ items: [] }) : activity
     if (url.includes('/channels/messages?')) return Response.json({ messages: [parent] })
     if (url.includes('/channels/locate?')) return Response.json({ view: channel, parentId: parent.id, id: reply.id })
     if (url.includes('reference=')) return references()
@@ -68,8 +75,21 @@ it('rechecks an older linked reply after reconnect and closes it on denial', asy
     expect(JSON.stringify(tree!.toJSON())).toContain('"updated"')
     await reconnect()
     expect(references).toHaveBeenCalledTimes(3)
+    expect(activityReads).toBe(3)
+    if (live) await act(async () => {
+      window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: { ...reply, body: 'private edit', contentVersion: 2 } }))
+    })
+    await act(async () => deny(new Response(null, { status: 403 })))
+    await act(async () => finishActivity(Response.json({ items: [{ type: 'reply', unread: false, message: reply }] })))
+    const cache = channelMessageCache({ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'linked' })
+    expect(cache.threads.get(channel, parent.id)).toBeUndefined()
+    expect(cache.views.get('activity')).toEqual([])
+    expect(tree!.root.findAllByType(ThreadReferenceDialog)).toHaveLength(0)
+    expect(JSON.stringify(tree!.toJSON())).not.toContain('private edit')
     expect(JSON.stringify(tree!.toJSON())).not.toContain('"updated"')
     expect(tree!.root.findAllByProps({ id: 'msg-thread-root' })).toHaveLength(0)
+    await act(async () => { tree!.root.findByProps({ 'data-activity': '1' }).props.onClick() })
+    expect(tree!.root.findAllByProps({ 'data-kind': 'reply' })).toHaveLength(0)
   } finally {
     if (tree) act(() => tree!.unmount())
     clearMessageCaches()

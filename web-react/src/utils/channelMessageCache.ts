@@ -40,7 +40,25 @@ export class ChannelMessageCache {
   }
   invalidate() { this.threads.invalidate(); this.generation++; this.fetched.clear(); this.pending.clear() }
   clear() { this.invalidate(); this.messages = {}; this.more = {}; this.views.clear(); this.threads.clear(); this.lastRead.clear() }
-  forget(channel: string) { delete this.messages[channel]; delete this.more[channel]; this.fetched.delete(channel); this.lastRead.delete(channel) }
+  // A response can span rooms. Only drop rows whose room lost access
+  // since that request started, even if a retry has already succeeded.
+  private revision = 0
+  private deniedAt = new Map<string, number>()
+  beginRead() {
+    const revision = this.revision
+    return (channel: string) => (this.deniedAt.get(channel) ?? 0) <= revision
+  }
+  forget(channel: string) {
+    this.deniedAt.set(channel, ++this.revision)
+    this.pending.delete(channel)
+    this.threads.forgetChannel(channel)
+    this.views.delete('threads')
+    this.views.delete('activity')
+    delete this.messages[channel]
+    delete this.more[channel]
+    this.fetched.delete(channel)
+    this.lastRead.delete(channel)
+  }
   load(channel: string, fetchPage: (isCurrent: () => boolean) => Promise<boolean>, force = false): Promise<void> {
     this.touched.set(channel, ++this.sequence)
     const active = this.pending.get(channel)
@@ -54,8 +72,10 @@ export class ChannelMessageCache {
       : last && last.generation !== generation && Date.now() - last.at < FRESH_MS ? 'open.remount'
         : this.messages[channel]?.length ? 'open.revalidate' : 'open.cold'
     const started = Date.now()
-    const task = Promise.resolve().then(() => fetchPage(() => generation === this.generation)).then((ok) => {
-      if (ok && generation === this.generation) {
+    const allowed = this.beginRead()
+    const current = () => generation === this.generation && allowed(channel)
+    const task = Promise.resolve().then(() => fetchPage(current)).then((ok) => {
+      if (ok && current()) {
         this.fetched.set(channel, Date.now())
         this.lastRead.set(channel, { at: Date.now(), generation })
         if (why) perfSample(why, Date.now() - started)

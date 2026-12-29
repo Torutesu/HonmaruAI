@@ -25,6 +25,8 @@ function changed(snapshot: ThreadSnapshot, message: ChannelMessage): ThreadSnaps
 // Owned by the account/workspace message cache. Prefetch, visits and reconnects
 // share both the snapshot and the request; only visits mark a thread read.
 export class ThreadMessageCache {
+  private revoked = new Set<string>()
+  authorize(channel: string) { this.revoked.delete(channel) }
   private entries = new Map<string, { snapshot: ThreadSnapshot; at: number }>()
   private pending = new Map<string, Set<PendingRead>>()
   private generation = 0
@@ -36,6 +38,7 @@ export class ThreadMessageCache {
   }
   remember(channel: string, parent: ChannelMessage, replies: ChannelMessage[], read = false) {
     const key = keyOf(channel, parent.id)
+    if (!read && this.revoked.has(channel) && !this.entries.has(key)) return
     const at = read ? Date.now() : (this.entries.get(key)?.at ?? -Infinity)
     const previous = this.entries.get(key)?.snapshot
     this.entries.delete(key)
@@ -60,10 +63,12 @@ export class ThreadMessageCache {
   }
   clear() {
     this.invalidate()
+    this.revoked.clear()
     this.entries.clear()
     this.pending.clear()
   }
   forgetChannel(channel: string) {
+    this.revoked.add(channel)
     for (const reads of [this.entries, this.pending]) {
       for (const key of reads.keys()) if (JSON.parse(key)[0] === channel) reads.delete(key)
     }
