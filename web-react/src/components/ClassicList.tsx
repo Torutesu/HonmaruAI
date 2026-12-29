@@ -96,7 +96,7 @@ import { Sheet, SheetRow, MessageSheet, PeoplePicker, ForwardSheet, longPress } 
 import { PhoneDestinationComposer } from './PhoneDestinationComposer'
 import { copyImage, forwardMessage } from '../utils/forward'
 import { clipboardFiles, useUploads, PendingUploads, MessageFiles } from './Attachments'
-import { prepareAttachmentVideo } from '../utils/attachmentVideo'
+import { cancelAttachmentVideoJump, prepareAttachmentVideo } from '../utils/attachmentVideo'
 import { configureMediaUrls } from '../utils/mediaUrls'
 import { perfSample, serverTotal, configurePerfSamples } from '../utils/perfSamples'
 import { drainConnectionFailures } from '../utils/connectionFailures'
@@ -4476,6 +4476,7 @@ export const ClassicList: React.FC<Props> = ({
     }
     const onScroll = () => { pinned.current = isAtBottom(el) }
     const letGo = (event?: Event) => {
+      cancelAttachmentVideoJump(el)
       held.current = null
       // Record upward scroll intent before MutationObserver/ResizeObserver
       // callbacks can run ahead of the resulting scroll event.
@@ -4506,6 +4507,7 @@ export const ClassicList: React.FC<Props> = ({
   const goToPresent = (handOn: boolean) => {
     const el = logRef.current
     if (!el) return
+    cancelAttachmentVideoJump(el)
     const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
     el.scrollTo({ top: el.scrollHeight, behavior: still ? 'auto' : 'smooth' })
     if (handOn) composer.current?.focus({ preventScroll: true })

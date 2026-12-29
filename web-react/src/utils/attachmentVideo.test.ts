@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { prepareAttachmentVideo, watchAttachmentVideo, toggleVideoFullscreen } from './attachmentVideo'
+import { cancelAttachmentVideoJump, prepareAttachmentVideo, watchAttachmentVideo, toggleVideoFullscreen } from './attachmentVideo'
 
 class Video extends EventTarget {
   ownerDocument = Object.assign(new EventTarget(), { fullscreenElement: null as Video | null, exitFullscreen: vi.fn(async () => {}) })
@@ -74,6 +74,24 @@ describe('attachment video playback', () => {
       expect(start).toHaveBeenCalledTimes(abandoned ? 2 : 1)
       jump()
       expect(cancel).toHaveBeenCalledTimes(abandoned ? 1 : 0)
+    } finally { stop() }
+  })
+  it('abandons an unseen quote when its own log jumps to present, then reloads on return', () => {
+    setup()
+    const video = Object.assign(new Video(), { paused: true, readyState: 0 })
+    const start = vi.fn(), cancel = vi.fn(() => true)
+    const stop = watchAttachmentVideo(asVideo(video), start, cancel)
+    const log = { contains: (node: unknown) => node === video } as unknown as HTMLElement
+    try {
+      visibility(0, false)
+      prepareAttachmentVideo({ querySelectorAll: () => [video] } as unknown as HTMLElement)
+      cancelAttachmentVideoJump({ contains: () => false } as unknown as HTMLElement)
+      expect(cancel).not.toHaveBeenCalled()
+      cancelAttachmentVideoJump(log)
+      cancelAttachmentVideoJump(log)
+      expect(cancel).toHaveBeenCalledOnce()
+      visibility(0, true)
+      expect(start).toHaveBeenCalledTimes(2)
     } finally { stop() }
   })
   it('pauses only other registered attachments across panes, preserving their position', () => {

@@ -9,13 +9,18 @@ const attachments = new Map<HTMLVideoElement, () => void>()
 let pendingJump: { video: HTMLVideoElement; cancel: () => void } | undefined
 const fullscreen = (video: SafariVideo) => video.ownerDocument.fullscreenElement === video || !!video.webkitDisplayingFullscreen
 
+// A jump to present or manual scroll supersedes only this log's destination.
+export function cancelAttachmentVideoJump(log?: HTMLElement): void {
+  if (!pendingJump || (log && !log.contains(pendingJump.video))) return
+  const { cancel } = pendingJump
+  pendingJump = undefined
+  cancel()
+}
+
 // An explicit jump gives the destination a head start before scrolling through other clips.
 export function prepareAttachmentVideo(message: HTMLElement): void {
   const target = Array.from(message.querySelectorAll('video')).find(video => attachments.has(video))
-  if (pendingJump && pendingJump.video !== target) {
-    pendingJump.cancel()
-    pendingJump = undefined
-  }
+  if (pendingJump?.video !== target) cancelAttachmentVideoJump()
   if (target) attachments.get(target)?.()
 }
 
