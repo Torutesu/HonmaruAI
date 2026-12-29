@@ -408,6 +408,53 @@ describe('the offline shell', () => {
     expect(await (await w.navigate('/')).text()).toBe(fresh)
   })
 
+  const legacyRedirect = (path = '/') => Object.defineProperties(page(built, path), {
+    redirected: { value: true }, type: { value: 'basic' },
+  })
+
+  it.each(['session verification', 'Dashboard CSS'])('opens the complete legacy index offline when %s fails during upgrade', async failure => {
+    const js = '/assets/Dashboard-new.js'
+    const css = '/assets/Dashboard-new.css'
+    const fresh = built.replace('</head>', `<meta name="offline-workspace" content="${js} ${css}"></head>`)
+    const cached = warmed(page(fresh))
+    cached['honmaru-shell-v3']['/index.html'] = legacyRedirect()
+    if (failure === 'Dashboard CSS') cached['honmaru-shell-v3'][js] = assets[entry].clone()
+    const fetch = vi.fn(async () => page(fresh))
+    const w = worker({ cached, fetch, upgrading: true })
+    await w.fire('install', {})
+    fetch.mockRejectedValue(new Error('offline'))
+    const reopened = await w.navigate('/')
+    expect(reopened.redirected).toBe(false)
+    expect(await reopened.text()).toBe(built)
+  })
+
+  it.each(['query', 'different path', 'private', 'vary', 'wrong key', 'missing asset', 'authenticated', 'iframe'])(
+    'rejects unsafe legacy redirect recovery (%s)', async reason => {
+      const legacy = legacyRedirect(reason === 'query' ? '/?token=fixture' : reason === 'different path' ? '/login' : '/')
+      if (reason === 'private') legacy.headers.set('cache-control', 'private')
+      if (reason === 'vary') legacy.headers.set('vary', 'Cookie')
+      const cached = warmed(legacy)
+      if (reason !== 'wrong key') cached['honmaru-shell-v3']['/index.html'] = legacy
+      if (reason === 'missing asset') delete cached['honmaru-shell-v3'][entry]
+      const w = worker({ cached })
+      const headers = new Headers()
+      if (reason === 'authenticated') headers.set('authorization', 'Bearer fixture')
+      expect((await w.startNavigation('/', { headers, destination: reason === 'iframe' ? 'iframe' : 'document' }).response).status).toBe(503)
+    },
+  )
+
+  it('does not race a live redirect with a legacy index', async () => {
+    vi.useFakeTimers()
+    const cached = warmed(legacyRedirect())
+    cached['honmaru-shell-v3']['/index.html'] = legacyRedirect()
+    const origin = deferred()
+    const w = worker({ cached, fetch: () => origin.response })
+    const { response } = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(300)
+    origin.deliver(Response.redirect('https://app.example/login'))
+    expect((await response).status).toBe(302)
+  })
+
   it('updates a complete legacy fallback on worker upgrade without waiting for another visit', async () => {
     const cached = warmed(page(built, '/c/b%3Aroom'))
     cached['honmaru-shell-v3']['/index.html'] = page(built, '/index.html')
