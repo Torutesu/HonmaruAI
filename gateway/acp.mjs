@@ -8,7 +8,8 @@ const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const MAX_PROMPT_BYTES = 48 * 1024;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_TEXT_BYTES = 48 * 1024;
-const ACP_REPLY_DRAIN_MS = 200;
+const ACP_REPLY_QUIET_MS = 400;
+const ACP_REPLY_DRAIN_LIMIT_MS = 1000;
 const ACP_CANCEL_GRACE_MS = 3000;
 const ACP_CANCEL_TERM_MS = 750;
 const ACP_PERMISSION_POLICIES = new Set(['default', 'strict']);
@@ -422,17 +423,22 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     promptSent = true;
     const result = await rpc.request('session/prompt', { sessionId, prompt: promptBlocks }, remaining());
     // Some adapters write the final reply chunk after the response. Give
-    // stdout a bounded drain independent of progress transport latency.
+    // stdout a quiet period after each read, capped even for a noisy agent.
     // Pending summaries can upload concurrently, never extend this wait.
     if (result.stopReason !== 'cancelled' && !signal?.aborted && !child.stdout.readableEnded) {
       await new Promise(resolve => {
         const done = () => {
-          clearTimeout(timer);
+          clearTimeout(quiet);
+          clearTimeout(limit);
+          child.stdout.off('data', resetQuiet);
           child.stdout.off('end', done);
           signal?.removeEventListener('abort', done);
           resolve();
         };
-        const timer = setTimeout(done, Math.min(ACP_REPLY_DRAIN_MS, remaining()));
+        const limit = setTimeout(done, Math.min(ACP_REPLY_DRAIN_LIMIT_MS, remaining()));
+        const quiet = setTimeout(done, ACP_REPLY_QUIET_MS);
+        const resetQuiet = () => quiet.refresh();
+        child.stdout.on('data', resetQuiet);
         child.stdout.once('end', done);
         signal?.addEventListener('abort', done, { once: true });
       });

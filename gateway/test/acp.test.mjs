@@ -64,7 +64,7 @@ test('ACP v1 keeps host capabilities disabled, reuses agent-owned auth, and pres
   assert.ok(!JSON.stringify(progress).includes('do not forward'));
 });
 
-async function progressAgent(updates, { outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [], separateRead = false } = {}) {
+async function progressAgent(updates, { outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [], delayMs = 0 } = {}) {
   directory ||= await mkdtemp(join(tmpdir(), 'honmaru-acp-progress-'));
   const agentFile = join(directory, 'agent.cjs');
   await writeFile(agentFile, `
@@ -79,21 +79,21 @@ async function progressAgent(updates, { outcome = { result: { stopReason: 'end_t
       if (method === 'session/prompt') send(
         ...${JSON.stringify(updates)}.map(notification),
         { id, ...${JSON.stringify(outcome)} },
-        ...${JSON.stringify(separateRead ? [] : lateUpdates)}.map(notification),
+        ...${JSON.stringify(delayMs ? [] : lateUpdates)}.map(notification),
       );
-      if (method === 'session/prompt' && ${separateRead}) setTimeout(
-        () => send(...${JSON.stringify(lateUpdates)}.map(notification)), 30,
+      if (method === 'session/prompt' && ${delayMs}) setTimeout(
+        () => send(...${JSON.stringify(lateUpdates)}.map(notification)), ${delayMs},
       );
     });
   `);
   return { fixture: { command: process.execPath, args: [agentFile], cwd: directory } };
 }
 
-for (const stalled of [false, true]) {
-  test('ACP includes a separate trailing read with ' + (stalled ? 'stalled' : 'fast') + ' progress', async t => {
+for (const [delayMs, uploadMs] of [[30, 0], [30, 2000], [275, 420], [275, 0]]) {
+  test(`ACP includes a separate trailing read at ${delayMs}ms with ${uploadMs}ms progress`, async t => {
     const chunk = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
     const acpAgents = await progressAgent([chunk('first')], {
-      separateRead: true, lateUpdates: [chunk(' last')],
+      delayMs, lateUpdates: [chunk(' last')],
     });
     let uploadSignal, completed = false;
     const start = performance.now();
@@ -101,8 +101,8 @@ for (const stalled of [false, true]) {
       acpAgents, timeoutMs: 5000,
       onProgress: async (_, { signal }) => {
         uploadSignal = signal;
-        if (stalled) {
-          await sleep(2000, undefined, { signal });
+        if (uploadMs) {
+          await sleep(uploadMs, undefined, { signal });
           completed = true;
         }
       },
@@ -111,7 +111,7 @@ for (const stalled of [false, true]) {
     t.diagnostic('turn duration ' + Math.round(elapsed) + 'ms');
     assert.equal(JSON.parse(result.stdout).text, 'first last');
     assert.ok(uploadSignal.aborted);
-    assert.equal(completed, false);
+    if (uploadMs === 2000) assert.equal(completed, false);
   });
 }
 
