@@ -27,6 +27,12 @@
   user-select: none;
 }
 
+@media screen and (max-width: 719px) {
+  /* The page already has a viewport height, so it stays a snap target while
+     the browser skips offscreen layout. Cards remain mounted for focus and find. */
+  .feed-phone > .page:not(.page-empty) { content-visibility: auto; }
+}
+
 .page-inner {
   width: min(100%, 430px);
   display: flex;
@@ -539,7 +545,6 @@
 .report-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .report-actions .pill-btn { font-size: 12.5px; padding: 6px 13px; }
 .report-sources li, .proposal-evidence li { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
-.report-print-title { display: none; }
 
 /* An automation your AI is offering: violet, the AI's own colour, and small. */
 .source-chip.proposal-chip { color: #6647f0; border-color: #e2dcff; background: #f7f5ff; font-weight: 500; }

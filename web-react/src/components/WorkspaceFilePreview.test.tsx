@@ -52,3 +52,85 @@ test('Markdown preview exposes conversion of the exact inspected bytes',async()=
  expect(api.download).toHaveBeenCalledWith('file',2,expect.any(AbortSignal))
  act(()=>renderer!.unmount())
 })
+
+test('large Markdown previews show escaped complete lines before EOF and remove them on disconnect',async()=>{
+ const prefix='# First line <script>\r\n'
+ const opening=new TextEncoder().encode(prefix+'x'.repeat(16*1024-prefix.length-1)+'日')
+ let stream!:ReadableStreamDefaultController<Uint8Array>
+ const content=new Response(new ReadableStream({start(controller){stream=controller}}))
+ const api={download:vi.fn(),downloadResponse:vi.fn().mockResolvedValue(content)} as unknown as WorkspaceFileApi
+ const sourceFile={...file,path:'brief.md'}
+ const large={...version,contentType:'text/markdown',size:256*1024}
+ let renderer!:ReturnType<typeof create>
+ await act(async()=>{renderer=create(<WorkspaceFilePreview api={api} file={sourceFile} version={large} onClose={vi.fn()}/>)})
+ try{
+  await act(async()=>{stream.enqueue(opening.subarray(0,16*1024));stream.enqueue(opening.subarray(16*1024))})
+  expect(JSON.stringify(renderer.toJSON())).toContain(JSON.stringify(prefix))
+  expect(renderer.root.findAllByType('script')).toHaveLength(0)
+  expect(renderer.root.findByProps({role:'status'}).children).toContain('Loading…')
+  expect(renderer.root.findAllByProps({'aria-label':'Export file'})).toHaveLength(0)
+  expect(renderer.root.findAllByProps({type:'search'})).toHaveLength(0)
+  await act(async()=>{stream.error(new Error('Connection lost'))})
+  expect(renderer.root.findByProps({role:'alert'}).findByType('p').children).toContain('Connection lost')
+  expect(renderer.root.findAllByType('pre')).toHaveLength(0)
+  expect(api.downloadResponse).toHaveBeenCalledOnce()
+  expect(api.download).not.toHaveBeenCalled()
+ }finally{act(()=>renderer.unmount())}
+})
+
+test('a large text preview waits for EOF when the file uses UTF-16',async()=>{
+ const text='日本語\n'.repeat(32768)
+ const data=new Uint8Array((text.length+1)*2)
+ const utf16=new DataView(data.buffer)
+ utf16.setUint16(0,0xfeff,true)
+ for(let index=0;index<text.length;index++)utf16.setUint16((index+1)*2,text.charCodeAt(index),true)
+ let stream!:ReadableStreamDefaultController<Uint8Array>
+ const response=new Response(new ReadableStream({start(controller){stream=controller}}))
+ const api={downloadResponse:vi.fn().mockResolvedValue(response)} as unknown as WorkspaceFileApi
+ let renderer!:ReturnType<typeof create>
+ await act(async()=>{renderer=create(<WorkspaceFilePreview api={api} file={file} version={{...version,size:data.length}} onClose={vi.fn()}/>)})
+ try{
+  await act(async()=>{stream.enqueue(data.subarray(0,16*1024))})
+  expect(renderer.root.findAllByType('pre')).toHaveLength(0)
+  await act(async()=>{stream.enqueue(data.subarray(16*1024));stream.close()})
+  expect(renderer.root.findByType('select').props.value).toBe('utf-16le')
+  expect(JSON.stringify(renderer.toJSON())).toContain(JSON.stringify(text))
+ }finally{act(()=>renderer.unmount())}
+})
+
+test.each([
+ {name:'header exceeds the limit',length:2*1024*1024+1,headers:{'content-length':String(2*1024*1024+1)}},
+ {name:'stream exceeds the limit without a header',length:2*1024*1024+1,headers:undefined},
+ {name:'stream ends before the recorded size',length:32*1024,headers:undefined},
+])('rejects a large text preview when its $name',async({length,headers})=>{
+ const response=new Response('a\n'.repeat(Math.floor(length/2))+'a'.repeat(length%2),{headers})
+ const api={downloadResponse:vi.fn().mockResolvedValue(response)} as unknown as WorkspaceFileApi
+ let renderer!:ReturnType<typeof create>
+ await act(async()=>{renderer=create(<WorkspaceFilePreview api={api} file={file} version={{...version,size:256*1024}} onClose={vi.fn()}/>)})
+ try{
+  expect(renderer.root.findAllByProps({role:'alert'})).toHaveLength(1)
+  expect(renderer.root.findAllByType('pre')).toHaveLength(0)
+ }finally{act(()=>renderer.unmount())}
+})
+
+test('switching accounts hides the previous prefix even when the file id and version match',async()=>{
+ let stream!:ReadableStreamDefaultController<Uint8Array>
+ const response=new Response(new ReadableStream({start(controller){stream=controller}}))
+ const firstApi={downloadResponse:vi.fn().mockResolvedValue(response)} as unknown as WorkspaceFileApi
+ const secondApi={downloadResponse:vi.fn(()=>new Promise(()=>{}))} as unknown as WorkspaceFileApi
+ const large={...version,size:256*1024}
+ const close=vi.fn()
+ let renderer!:ReturnType<typeof create>
+ await act(async()=>{renderer=create(<WorkspaceFilePreview api={firstApi} file={file} version={large} onClose={close}/>)})
+ try{
+  await act(async()=>{stream.enqueue(new TextEncoder().encode('Only account one\n'.repeat(1024)))})
+  expect(JSON.stringify(renderer.toJSON())).toContain('Only account one')
+  await act(async()=>{renderer.update(<WorkspaceFilePreview api={secondApi} file={file} version={large} onClose={close}/>)})
+  const [, ,signal]=vi.mocked(firstApi.downloadResponse).mock.calls[0]
+  expect(signal?.aborted).toBe(true)
+  expect(renderer.root.findAllByType('pre')).toHaveLength(0)
+  expect(secondApi.downloadResponse).toHaveBeenCalledWith('file',2,expect.any(AbortSignal))
+  await act(async()=>{stream.error(new Error('Obsolete request'))})
+  expect(renderer.root.findAllByProps({role:'alert'})).toHaveLength(0)
+ }finally{act(()=>renderer.unmount())}
+})

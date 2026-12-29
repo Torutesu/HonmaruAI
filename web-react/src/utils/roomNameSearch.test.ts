@@ -15,3 +15,8 @@ test('normalizes compatibility characters and does not fuzzy-match short queries
  expect(roomNameMatches('xxxx','General')).toBe(false)
  expect(roomNameMatches('','General')).toBe(true)
 })
+
+test('matches a single edit at the code point midpoint', () => {
+  expect(roomNameMatches('a😀x𠮷b', 'room a😀𠮷b plan')).toBe(true)
+  expect(roomNameMatches('a😀𠮷b', 'room a𠮷😀b plan')).toBe(false)
+})
