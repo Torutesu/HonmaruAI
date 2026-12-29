@@ -1,4 +1,4 @@
-import { roomNameMatches } from './roomNameSearch'
+import { createRoomNameMatcher } from './roomNameSearch'
 
 // The quick switcher's half of ⌘K: every conversation you can open — a
 // channel, a DM, a group DM, an agent — found by a few letters of its name,
@@ -166,14 +166,15 @@ export function rankPlaces(places: Place[], query: string, recent: string[], lim
     return [...first, ...pool.filter((p) => !shown.has(p.view))].slice(0, limit)
   }
   const recency = recencyOf(recent)
+  const matchesRoom = tolerateRoomTypos && q.length >= 4 ? createRoomNameMatcher(q) : null
   return pool
     .map((p, i) => {
       const name = fold(p.name), handle = fold(p.handle || '').replace(/^@/, '')
       const regular = Math.max(matchScore(name, q), matchScore(handle, q))
       // Workspace Find additionally catches one-character Room typos. Keep
       // the looser match opt-in so Simple mode retains its existing ranking.
-      const typo = tolerateRoomTypos && p.kind === 'channel' && q.length >= 4
-        && (roomNameMatches(q, p.name) || roomNameMatches(q, p.handle || '')) ? 1.5 : 0
+      const typo = matchesRoom && regular < 1.5 && p.kind === 'channel'
+        && (matchesRoom(p.name) || matchesRoom(p.handle || '')) ? 1.5 : 0
       return { p, i, score: Math.max(regular, typo) }
     })
     .filter((x) => x.score > 0)
