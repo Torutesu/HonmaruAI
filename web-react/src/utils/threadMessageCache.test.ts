@@ -64,8 +64,8 @@ it.each([
   { linkFirst: true, newestFinishesFirst: false },
 ])('keeps the newest successful snapshot ($linkFirst, $newestFinishesFirst)', async ({ linkFirst, newestFinishesFirst }) => {
   const cache = new ThreadMessageCache()
-  const stale = deferred<ReturnType<typeof ok> & { accept: () => void }>()
-  const fresh = deferred<ReturnType<typeof ok> & { accept: () => void }>()
+  const stale = deferred<ReturnType<typeof ok> & { onCommit: () => void }>()
+  const fresh = deferred<ReturnType<typeof ok> & { onCommit: () => void }>()
   const start = (linked: boolean, read: () => Promise<ReturnType<typeof ok>>) => linked
     ? cache.loadForLink('b:a', 'root', read, new AbortController().signal)
     : cache.load('b:a', 'root', read, true)
@@ -75,8 +75,8 @@ it.each([
   await Promise.resolve()
   cache.change(message('2', 'root', 'edited live'))
   const acceptStale = vi.fn(), acceptFresh = vi.fn()
-  const respondStale = () => stale.resolve({ ...ok(snapshot('root', [message('1', 'root'), message('2', 'root')])), accept: acceptStale })
-  const respondFresh = () => fresh.resolve({ ...ok(snapshot('root', [message('2', 'root')])), accept: acceptFresh })
+  const respondStale = () => stale.resolve({ ...ok(snapshot('root', [message('1', 'root'), message('2', 'root')])), onCommit: acceptStale })
+  const respondFresh = () => fresh.resolve({ ...ok(snapshot('root', [message('2', 'root')])), onCommit: acceptFresh })
   const reopen = vi.fn(async () => ok())
   const expected = snapshot('root', [message('2', 'root', 'edited live')])
   if (newestFinishesFirst) {
@@ -239,7 +239,7 @@ const numbered = (n: number) => ({ ...message(String(n), 'root'), createdAt: new
 const page = (from: number, to: number, nextCursor: string | null = null): ThreadSnapshot => ({ parent: message('root'), replies: Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => numbered(from + i)), more: Boolean(nextCursor), nextCursor })
 it('pages and reopens before a superseded hover succeeds', async () => {
   const cache = new ThreadMessageCache()
-  const late = deferred<ReturnType<typeof ok> & { accept: () => void }>()
+  const late = deferred<ReturnType<typeof ok> & { onCommit: () => void }>()
   const hover = cache.load('b:a', 'root', () => late.promise)
   await Promise.resolve()
   await cache.loadForLink('b:a', 'root', async () => ok(page(51, 100, 'before-51')), new AbortController().signal)
@@ -260,7 +260,7 @@ it('pages and reopens before a superseded hover succeeds', async () => {
   const reopen = vi.fn(async () => ok())
   expect(await cache.load('b:a', 'root', reopen)).toEqual(expected)
   const accept = vi.fn()
-  late.resolve({ ...ok(page(75, 124, 'stale')), accept })
+  late.resolve({ ...ok(page(75, 124, 'stale')), onCommit: accept })
   expect(await hover).toEqual(expected)
   expect(await cache.load('b:a', 'root', reopen)).toEqual(expected)
   expect(accept).not.toHaveBeenCalled()
@@ -358,6 +358,88 @@ it('does not publish partial range refreshes on errors or revoked access', async
   const revoked = vi.fn().mockResolvedValueOnce(ok(page(101, 150, 'gap'))).mockResolvedValueOnce({ status: 403, data: null })
   expect(await cache.load('b:a', 'root', revoked, true)).toBe('denied')
   expect(cache.get('b:a', 'root')).toBeUndefined()
+})
+
+it('offers authenticated new replies to the open pane before finishing history, without making the cache fresh', async () => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const older = deferred<ReturnType<typeof ok>>()
+  const onLatest = vi.fn()
+  const read = vi.fn().mockResolvedValueOnce(ok(page(3, 52, 'older'))).mockReturnValueOnce(older.promise)
+  cache.invalidate()
+  const refreshed = cache.load('b:a', 'root', read, true, onLatest)
+  await Promise.resolve(); await Promise.resolve()
+  expect(onLatest.mock.calls.map(([replies]) => replies.map((row: ChannelMessage) => row.id))).toEqual([['51', '52']])
+  expect(cache.get('b:a', 'root')?.replies).toEqual(page(1, 50).replies)
+  expect(cache.fresh('b:a', 'root')).toBe(false)
+  cache.change({ ...numbered(51), deleted: true })
+  older.resolve(ok({ ...page(1, 2), replies: [{ ...numbered(2), body: 'missed edit' }] }))
+  const result = await refreshed
+  expect(result && typeof result === 'object' && result.replies.map(row => row.id)).toEqual([
+    ...page(2, 50).replies.map(row => row.id), '52',
+  ])
+  expect(cache.get('b:a', 'root')?.replies[0].body).toBe('missed edit')
+  expect(cache.fresh('b:a', 'root')).toBe(true)
+})
+
+it('waits for the offline gap to join displayed history before offering replies', async () => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const bridge = deferred<ReturnType<typeof ok>>(), older = deferred<{ status: number; data: ThreadSnapshot | null }>()
+  const onLatest = vi.fn()
+  const read = vi.fn().mockResolvedValueOnce(ok(page(96, 145, 'bridge'))).mockReturnValueOnce(bridge.promise).mockReturnValueOnce(older.promise)
+  cache.invalidate()
+  const result = cache.load('b:a', 'root', read, true, onLatest)
+  await Promise.resolve(); await Promise.resolve()
+  expect(onLatest).not.toHaveBeenCalled()
+  bridge.resolve(ok(page(46, 95, 'older')))
+  await Promise.resolve()
+  expect(onLatest.mock.calls[0]?.[0].map((row: ChannelMessage) => row.id)).toEqual(page(51, 145).replies.map(row => row.id))
+  older.resolve({ status: 403, data: null })
+  expect(await result).toBe('denied')
+  expect(onLatest.mock.calls[0]?.[1]()).toBe(false)
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+})
+
+it('discards preview callbacks and denials from an invalidated page read', async () => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const older = deferred<{ status: number; data: ThreadSnapshot | null }>()
+  const read = vi.fn().mockResolvedValueOnce(ok(page(2, 51, 'older'))).mockReturnValueOnce(older.promise).mockResolvedValueOnce(ok(page(1, 52)))
+  const show = vi.fn()
+  cache.invalidate()
+  const refresh = cache.load('b:a', 'root', read, true, show)
+  await Promise.resolve(); await Promise.resolve()
+  const isCurrent = show.mock.calls[0]?.[1]
+  expect(isCurrent?.()).toBe(true)
+  cache.invalidate()
+  const retry = cache.load('b:a', 'root', read, true, vi.fn())
+  expect(retry).toBe(refresh)
+  expect(isCurrent()).toBe(false)
+  older.resolve({ status: 403, data: null })
+  expect(await retry).toEqual(page(1, 52))
+  expect(cache.fresh('b:a', 'root')).toBe(true)
+})
+
+it('commits page side effects only after the whole authorized range succeeds', async () => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const firstPage = vi.fn(), lastPage = vi.fn()
+  const latest = { ...ok(page(2, 51, 'older')), onCommit: firstPage }
+  const denied = vi.fn().mockResolvedValueOnce(latest).mockResolvedValueOnce({ status: 403, data: null })
+  expect(await cache.load('b:a', 'root', denied, true)).toBe('denied')
+  expect(firstPage).not.toHaveBeenCalled()
+
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const history = deferred<ReturnType<typeof ok> & { onCommit: () => void }>()
+  const read = vi.fn().mockResolvedValueOnce(latest).mockReturnValueOnce(history.promise)
+  const refresh = cache.load('b:a', 'root', read, true)
+  await Promise.resolve(); await Promise.resolve()
+  expect(firstPage).not.toHaveBeenCalled()
+  history.resolve({ ...ok(page(1, 1)), onCommit: lastPage })
+  expect(await refresh).toEqual(page(1, 51))
+  expect(firstPage).toHaveBeenCalledOnce()
+  expect(lastPage).toHaveBeenCalledOnce()
 })
 it('upgrades an invalidated older-page request to a latest range refresh', async () => {
   const cache = new ThreadMessageCache()

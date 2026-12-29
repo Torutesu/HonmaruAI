@@ -5,9 +5,10 @@ import { reconcileMessage } from './messageState'
 import { refreshQuotes } from './replies'
 
 export type ThreadSnapshot = { parent: ChannelMessage; replies: ChannelMessage[]; more?: boolean; nextCursor?: string | null }
-type ReadPage = (before?: string) => Promise<{ status: number; data: ThreadSnapshot | null; accept?: () => void }>
+type ReadPage = (before?: string) => Promise<{ status: number; data: ThreadSnapshot | null; onCommit?: () => void }>
+export type ShowLatestReplies = (replies: ChannelMessage[], current: () => boolean) => void
 export type ThreadResult = ThreadSnapshot | 'denied' | 'obsolete' | null
-type PendingRead = { promise: Promise<ThreadResult>; changes: Map<string, ChannelMessage>; order: number; older: boolean; linked: boolean; superseded: boolean }
+type PendingRead = { showLatest?: ShowLatestReplies; promise: Promise<ThreadResult>; changes: Map<string, ChannelMessage>; order: number; older: boolean; linked: boolean; superseded: boolean }
 const FRESH_MS = 60_000
 const keyOf = (channel: string, parentId: string) => JSON.stringify([channel, parentId])
 
@@ -67,8 +68,8 @@ export class ThreadMessageCache {
       for (const key of reads.keys()) if (JSON.parse(key)[0] === channel) reads.delete(key)
     }
   }
-  load(channel: string, parentId: string, fetchThread: ReadPage, force = false): Promise<ThreadResult> {
-    return this.read(channel, parentId, fetchThread, force, false)
+  load(channel: string, parentId: string, fetchThread: ReadPage, force = false, showLatest?: ShowLatestReplies): Promise<ThreadResult> {
+    return this.read(channel, parentId, fetchThread, force, false, undefined, showLatest)
   }
   loadOlder(channel: string, parentId: string, fetchThread: ReadPage): Promise<ThreadResult> {
     return this.read(channel, parentId, fetchThread, true, true)
@@ -78,20 +79,23 @@ export class ThreadMessageCache {
   loadForLink(channel: string, parentId: string, fetchThread: ReadPage, signal: AbortSignal): Promise<ThreadResult> {
     return this.read(channel, parentId, fetchThread, true, false, signal)
   }
-  private read(channel: string, parentId: string, fetchThread: ReadPage, force: boolean, older: boolean, signal?: AbortSignal): Promise<ThreadResult> {
+  private read(channel: string, parentId: string, fetchThread: ReadPage, force: boolean, older: boolean, signal?: AbortSignal, showLatest?: ShowLatestReplies): Promise<ThreadResult> {
     const key = keyOf(channel, parentId)
     const pending = this.pending.get(key)
     // Superseded reads can still report denial, but visits and paging must
     // never wait for them. Only share work that can still publish a page.
     if (!signal && pending) {
-      for (const active of pending) if (!active.linked && !active.superseded) return active.promise
+      for (const active of pending) if (!active.linked && !active.superseded) {
+        if (showLatest) active.showLatest = showLatest
+        return active.promise
+      }
     }
     const kept = this.get(channel, parentId)
     if (older && !kept?.nextCursor) return Promise.resolve(kept || null)
     if (!force && this.fresh(channel, parentId)) return Promise.resolve(kept!)
     const reads = pending || new Set<PendingRead>()
     if (signal) for (const read of reads) if (read.linked) reads.delete(read)
-    const request: PendingRead = { promise: null as unknown as Promise<ThreadResult>, changes: new Map(), order: 0, older, linked: Boolean(signal), superseded: false }
+    const request: PendingRead = { showLatest, promise: null as unknown as Promise<ThreadResult>, changes: new Map(), order: 0, older, linked: Boolean(signal), superseded: false }
     const current = () => this.pending.get(key) === reads && reads.has(request) && !signal?.aborted
     const failed = () => { const entry = this.entries.get(key); if (entry) entry.at = -Infinity; return null }
     const deny = () => {
@@ -112,13 +116,13 @@ export class ThreadMessageCache {
         // gap and removing deleted rows only inside the range actually reread.
         const baseline = this.get(channel, parentId)
         const oldest = !signal && !older && baseline?.more !== undefined ? baseline.replies[0] : undefined
+        const tail = oldest && baseline?.replies.at(-1)
         let cursor = older ? baseline?.nextCursor || undefined : undefined
-        let snapshot: ThreadSnapshot | undefined
+        let lastPage: ThreadSnapshot | undefined
+        const pages: ChannelMessage[][] = []
         const visited = new Set<string>()
-        let pages = 0
         do {
           let response
-          pages += 1
           try { response = await fetchThread(cursor) } catch {
             if (!current()) return 'obsolete'
             if (request.superseded) return replacement()
@@ -126,6 +130,7 @@ export class ThreadMessageCache {
             return failed()
           }
           if (!current()) return 'obsolete'
+          if (generation !== this.generation && !signal) break
           if ([401, 403, 404, 410].includes(response.status) || (response.data?.parent?.deleted && !response.data.parent.replyCount)) return deny()
           if (request.superseded) return replacement()
           if (generation !== this.generation) break
@@ -133,10 +138,21 @@ export class ThreadMessageCache {
           if (response.status < 200 || response.status >= 300 || !data?.parent || data.parent.id !== parentId || data.parent.channel !== channel) return failed()
           if (data.replies != null && !Array.isArray(data.replies)) return failed()
           if (data.more && (typeof data.nextCursor !== 'string' || !data.nextCursor || visited.has(data.nextCursor))) return failed()
-          if (response.accept) acceptPages.push(response.accept)
           const replies = data.replies || []
-          snapshot = { ...data, replies: [...replies, ...(snapshot?.replies || [])] }
+          if (replies.some(row => !row || typeof row.id !== 'string' || typeof row.createdAt !== 'string' || row.parentId !== parentId || row.channel !== channel)) return failed()
+          lastPage = data
+          pages.push(replies)
+          if (response.onCommit) acceptPages.push(response.onCommit)
           if (older || !oldest || !data.more || replies.some(row => row.id === oldest.id) || (replies.length && replies[0].createdAt < oldest.createdAt)) break
+          // Offer the contiguous new tail to the open pane once we reach its
+          // previous last reply. Keep the cache and its paging cursor atomic.
+          if (tail && request.showLatest && !data.parent.deleted && !request.changes.get(parentId)?.deleted) {
+            const boundary = replies.findIndex(row => row.id === tail.id)
+            if (boundary !== -1) {
+              const latest = pages.slice().reverse().flat().slice(boundary + 1).filter(row => !row.deleted && !request.changes.has(row.id))
+              if (latest.length) request.showLatest(latest, () => current() && !request.superseded && generation === this.generation)
+            }
+          }
           cursor = data.nextCursor!
           visited.add(cursor)
         } while (cursor)
@@ -145,9 +161,10 @@ export class ThreadMessageCache {
           older = false
           continue
         }
-        if (!snapshot) return failed()
+        if (!lastPage) return failed()
         // A refresh through what was on screen (a reconnect): how many pages it took (#845).
-        if (oldest) perfSample('thread.pages', pages)
+        if (oldest) perfSample('thread.pages', pages.length)
+        let snapshot: ThreadSnapshot | undefined = { ...lastPage, replies: pages.reverse().flat() }
         if (older && baseline) {
           const known = new Set(baseline.replies.map(row => row.id))
           snapshot.replies = [...snapshot.replies.filter(row => !known.has(row.id)), ...baseline.replies]
