@@ -22,9 +22,16 @@ function keyOf(orgId: string, channel: string, store: Store) {
 // Keep the original array format and reserve space for a link to the
 // next page. All keys are ASCII, so encoded length is also byte length.
 const pageKey = (n: number) => n === 0 ? INDEX_KEY : `${INDEX_KEY}.${n}`
-type Page = { id: string, keys: string[], next?: string }
+// Older clients could write a chat item after the index reached its limit.
+// Only those installations may recover account-qualified items outside it.
+const STRICT = 'honmaru.drafts.indexed'
+const CLEANUP = 'honmaru.drafts.cleanup'
+type Page = { id: string, keys: string[], next?: string, strict?: boolean }
+let recovery: Promise<boolean> | undefined
+let checkedCleanup = false
+const legacyKeys = new Set<string>()
 
-async function readPages(): Promise<Page[]> {
+async function readPages(resume = true): Promise<Page[]> {
   const pages: Page[] = []
   for (let n = 0; ; n++) {
     const id = pageKey(n)
@@ -35,9 +42,41 @@ async function readPages(): Promise<Page[]> {
     const keys = items.filter((key): key is string => typeof key === 'string'
       && (key.startsWith('honmaru.draft.') || key.startsWith('honmaru.earlier.'))
       && !/[^A-Za-z0-9._-]/.test(key))
+    for (const key of keys) {
+      if (key.startsWith('honmaru.draft.') && key.includes('_7c')) legacyKeys.add(key)
+    }
     const next = items.includes(pageKey(n + 1)) ? pageKey(n + 1) : undefined
-    pages.push({ id, keys, next })
-    if (!next) return pages
+    const strict = n === 0 && (!keys.length && !next || items.includes(STRICT))
+    pages.push({ id, keys, next, strict })
+    if (!next) break
+  }
+  if (resume && !checkedCleanup && !recovery) {
+    recovery = SecureStore.getItemAsync(CLEANUP).then(async pending => {
+      if (!pending) return false
+      if (!await clearStoredDrafts([])) throw new Error('Draft cleanup pending')
+      return true
+    })
+  }
+  if (resume && recovery) {
+    const attempt = recovery
+    try {
+      const cleared = await attempt
+      checkedCleanup = true
+      if (cleared) return readPages(false)
+    } finally {
+      if (recovery === attempt) recovery = undefined
+    }
+  }
+  return pages
+}
+
+function ownedChat(box: string) {
+  try {
+    const parts: unknown = JSON.parse(box)
+    return Array.isArray(parts) && parts.length === 3 && typeof parts[0] === 'string' && !!parts[0]
+      && typeof parts[1] === 'string' && (parts[2] === null || typeof parts[2] === 'string')
+  } catch {
+    return false
   }
 }
 
@@ -45,22 +84,40 @@ async function index(): Promise<string[]> {
   return (await readPages()).flatMap(page => page.keys)
 }
 
+async function verifiedWrite(id: string, value: string) {
+  const attempt = async () => {
+    await SecureStore.setItemAsync(id, value)
+    if (await SecureStore.getItemAsync(id) !== value) throw new Error('Draft index write failed')
+  }
+  await attempt().catch(attempt)
+}
+
 function storePage(page: Page, keys: string[]) {
-  return SecureStore.setItemAsync(page.id, JSON.stringify(page.next ? [...keys, page.next] : keys))
+  const items = [...keys]
+  if (page.strict) items.push(STRICT)
+  if (page.next) items.push(page.next)
+  return verifiedWrite(page.id, JSON.stringify(items))
 }
 
 async function addKey(pages: Page[], key: string) {
-  const room = pages.find(page => JSON.stringify([...page.keys, key]).length <= 2000)
+  const room = pages.slice().reverse().find(page => JSON.stringify([...page.keys, key]).length <= 1980)
   if (room) return storePage(room, [...room.keys, key])
 
-  // Publish the link only after the new page is durable. A failed write
-  // must not reconnect a leftover page from before sign-out.
+  // Old roots can be too full even for a link. Copy the overflow first,
+  // then switch the parent in one write, leaving the original intact on failure.
   const last = pages[pages.length - 1]
   const next = pageKey(pages.length)
-  const data = JSON.stringify([key])
-  await SecureStore.setItemAsync(next, data)
-  if (await SecureStore.getItemAsync(next) !== data) throw new Error('Draft page unavailable')
-  await storePage({ ...last, next }, last.keys)
+  const kept = [...last.keys]
+  const overflow = [key]
+  while (kept.length && JSON.stringify(kept).length > 1980) overflow.push(kept.pop()!)
+  if (JSON.stringify(overflow).length > 2048) {
+    const tail = pageKey(pages.length + 1)
+    await storePage({ id: tail, keys: overflow.slice(1) }, overflow.slice(1))
+    await storePage({ id: next, keys: [key], next: tail }, [key])
+  } else {
+    await storePage({ id: next, keys: overflow }, overflow)
+  }
+  await storePage({ ...last, next }, kept)
 }
 
 type DraftCleanup = { done: Promise<boolean>, retry?: () => Promise<boolean> }
@@ -78,24 +135,29 @@ export async function loadDraft(orgId: string, channel: string, ...store: Store)
   }
   // A damaged index can leave items from an earlier account behind.
   const readItem = () => SecureStore.getItemAsync(key).catch(() => undefined)
-  const [keys, item] = await Promise.all([index().catch(() => null), readItem()])
+  const readable = async () => {
+    const pages = await readPages()
+    return pages.some(page => page.keys.includes(key))
+      || (!pages[0].strict && !store.length && ownedChat(channel))
+  }
+  const [listed, item] = await Promise.all([readable().catch(() => null), readItem()])
   const needsRestore = () => signOut === cleanup && !current.has(key)
-  const retryItem = item === undefined && (keys === null || keys.includes(key))
+  const retryItem = item === undefined && listed !== false
   const saved = retryItem && needsRestore() ? await readItem() : item
-  const verifiedKeys = keys === null && saved && needsRestore()
-    ? await index().catch(() => null)
-    : keys
+  const verified = listed === null && saved && needsRestore()
+    ? await readable().catch(() => null)
+    : listed
   if (signOut !== cleanup) return ''
   const latest = current.get(key)
   if (latest !== undefined) return latest
   if (store[0] === 'v2') {
-    if (verifiedKeys === null || (saved === undefined && retryItem)) unreadableEarlierDrafts.add(key)
+    if (verified === null || (saved === undefined && retryItem)) unreadableEarlierDrafts.add(key)
     else unreadableEarlierDrafts.delete(key)
   }
   if (!saved) return ''
   // An empty result can be saved back by the composer when it restores a draft.
-  if (verifiedKeys === null) throw new Error('Cannot read draft index')
-  return verifiedKeys.includes(key) ? saved : ''
+  if (verified === null) throw new Error('Cannot read draft index')
+  return verified ? saved : ''
 }
 
 let line: Promise<void> = Promise.resolve()
@@ -139,6 +201,11 @@ async function write(key: string, edits: string[]): Promise<void> {
   if (edits[0]) {
     const pages = await readPages().catch(() => readPages())
     const indexed = pages.some(page => page.keys.includes(key))
+    // An old item may predate index membership. Never delete its text
+    // because registering the key failed.
+    if (!indexed && !pages[0].strict) {
+      await addKey(pages, key)
+    }
     // Usually one write. If the newest text exceeds the native limit,
     // walk back to the latest accepted edit without changing the live box.
     for (let i = edits.length - 1; i >= 0; i--) {
@@ -151,7 +218,7 @@ async function write(key: string, edits: string[]): Promise<void> {
       // A silent drop also needs fallback. A failed verification read
       // must not overwrite a potentially successful write with older text.
       if ((!indexed || i > 0) && await SecureStore.getItemAsync(key) !== text) continue
-      if (!indexed) {
+      if (!indexed && pages[0].strict) {
         await addKey(pages, key)
           .catch(() => SecureStore.deleteItemAsync(key))
       }
@@ -161,6 +228,9 @@ async function write(key: string, edits: string[]): Promise<void> {
     // A sent draft should stay hidden if its item deletion stalls or fails.
     const pages = await readPages().catch(() => null)
     const page = pages?.find(p => p.keys.includes(key))
+    if (pages && !pages[0].strict) {
+      await SecureStore.setItemAsync(key, '').catch(() => {})
+    }
     if (pages && !page) {
       await deleteDraft(key, true)
       return
@@ -193,15 +263,27 @@ export function clearDrafts(): Promise<void> {
 }
 
 async function clearStoredDrafts(knownKeys: string[]): Promise<boolean> {
-  const pages = await readPages().catch(() => readPages()).catch(() => [])
-  const keys = new Set([...knownKeys, ...pages.flatMap(page => page.keys)])
-  // Revoke access before deleting items so a restart cannot restore leftovers.
-  const revoked = await revokeIndex().catch(() => false)
-  for (const key of keys) {
-    // Old versions read unowned v2 items directly, even without an index.
-    const legacy = key.startsWith('honmaru.draft.') && key.includes('_7c')
-    await deleteDraft(key, revoked && !legacy).catch(() => {})
+  const pages = await readPages(false).catch(() => readPages(false)).catch(() => null)
+  checkedCleanup = false
+  // Rollback clients ignore the index. Blank every known legacy item
+  // before waiting on any deletion, keeping its lookup until verified.
+  if (!pages || legacyKeys.size) {
+    await verifiedWrite(CLEANUP, 'pending').catch(() => {})
+    await Promise.all([...legacyKeys].map(key => SecureStore.setItemAsync(key, '').catch(() => {})))
+    for (const key of legacyKeys) {
+      await deleteDraft(key, false).catch(() => {})
+      if (!await SecureStore.getItemAsync(key).catch(() => 'unknown')) legacyKeys.delete(key)
+    }
+    if (!pages || legacyKeys.size) return false
   }
+  const keys = new Set([...knownKeys, ...pages.flatMap(page => page.keys)])
+  const revoked = await revokeIndex().catch(() => false)
+  if (revoked) {
+    await SecureStore.deleteItemAsync(CLEANUP).catch(() => {})
+    if (await SecureStore.getItemAsync(CLEANUP)) await verifiedWrite(CLEANUP, '')
+    checkedCleanup = true
+  }
+  for (const key of keys) await deleteDraft(key, revoked).catch(() => {})
   if (revoked) {
     for (const page of pages.slice(1)) await SecureStore.deleteItemAsync(page.id).catch(() => {})
   }
@@ -222,7 +304,7 @@ async function revokeIndex(): Promise<boolean> {
   if (await SecureStore.getItemAsync(INDEX_KEY).catch(() => undefined) === null) return true
 
   // SecureStore can report success even when a native deletion was dropped.
-  await SecureStore.setItemAsync(INDEX_KEY, '[]')
+  await verifiedWrite(INDEX_KEY, '[]')
   const stored = await SecureStore.getItemAsync(INDEX_KEY)
   return stored === null || stored === '[]'
 }

@@ -130,7 +130,7 @@ test('sign-out orders old saves, cleanup and new saves even for a reused room ke
   const restarted = fresh()
   assert.equal(await restarted.loadDraft('org', 'room'), 'new account')
   assert.equal(await restarted.loadDraft('org', 'elsewhere'), '')
-  assert.equal(JSON.parse(disk.get(indexKey)).length, 1)
+  assert.equal(JSON.parse(disk.get(indexKey)).filter(k => k.startsWith('honmaru.draft.')).length, 1)
 })
 
 test('queued edits after a failed sign-out can recover without reopening old drafts', async () => {
@@ -384,7 +384,7 @@ test('storage errors keep the index available for a later sign-out cleanup', asy
   await draft.saveDraft('org', 'elsewhere', 'in memory')
   assert.equal(await draft.loadDraft('org', 'elsewhere'), 'in memory')
   assert.equal(await fresh().loadDraft('org', 'elsewhere'), '')
-  assert.deepEqual(JSON.parse(disk.get(indexKey)), [key])
+  assert.deepEqual(JSON.parse(disk.get(indexKey)).filter(k => k.startsWith('honmaru.draft.')), [key])
 
   intercept((operation, id) => {
     if (operation === 'set' && id === indexKey) throw new Error('index write unavailable')
@@ -399,7 +399,7 @@ test('storage errors keep the index available for a later sign-out cleanup', asy
   })
   await draft.clearDrafts()
   assert.equal(await draft.loadDraft('org', 'room'), '')
-  assert.deepEqual(JSON.parse(disk.get(indexKey)), [key])
+  assert.deepEqual(JSON.parse(disk.get(indexKey)).filter(k => k.startsWith('honmaru.draft.')), [key])
 
   intercept(undefined)
   await draft.clearDrafts()
@@ -520,4 +520,118 @@ test('logout blanks unowned rollback data when deletion silently fails', async (
   intercept((op, key) => { if (op === 'delete' && key === old) return 'drop' })
   await draft.clearDrafts()
   assert.equal(disk.get(old), '')
+})
+
+const chatKey = (org, box) => 'honmaru.draft.' + JSON.stringify([org, box])
+  .replace(/[^A-Za-z0-9.-]/g, c => '_' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+
+for (const boundary of ['root', 'new page', 'link', 'existing page']) {
+  test(`burst survives one rejected or silently dropped index write at ${boundary}`, async () => {
+    for (const fault of ['reject', 'drop']) {
+      const { draft, fresh, disk, intercept } = setup()
+      const prefix = 'honmaru.draft.'
+      if (boundary !== 'root') {
+        const old = prefix + 'x'.repeat(1012 - prefix.length)
+        disk.set(indexKey, JSON.stringify([old, old.replaceAll('x', 'y')]))
+        disk.set(old, 'kept')
+      }
+      if (boundary === 'existing page') {
+        disk.set(indexKey, JSON.stringify([prefix + 'x'.repeat(1940), indexKey + '.1']))
+        disk.set(indexKey + '.1', JSON.stringify([chatKey('org', 'first')]))
+        disk.set(chatKey('org', 'first'), 'first')
+      }
+      let failed = false
+      intercept((op, key, value) => {
+        if (op !== 'set') return
+        if (Buffer.byteLength(value) > 2048) throw Error('too large')
+        const target = ['root', 'link'].includes(boundary) ? indexKey : indexKey + '.1'
+        if (failed || key !== target) return
+        failed = true
+        if (fault === 'drop') return 'drop'
+        throw Error('transient failure')
+      })
+      await Promise.all(Array.from({length: 30}, (_, i) => draft.saveDraft('org', 'room', String(i))))
+      assert.equal(failed, true)
+      assert.equal(await fresh().loadDraft('org', 'room'), '29')
+      if (boundary === 'existing page') assert.equal(await fresh().loadDraft('org', 'first'), 'first')
+    }
+  })
+}
+
+test('upgrade recovers chat items omitted by a full old index and preserves them through a split', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  const boxes = Array.from({length: 22}, (_, i) => JSON.stringify(['alice', 'room-' + 'r'.repeat(30) + i, null]))
+  const keys = boxes.map(box => chatKey('org', box))
+  const kept = []
+  for (const key of keys) {
+    disk.set(key, 'old')
+    if (JSON.stringify([...kept, key]).length <= 2048) kept.push(key)
+  }
+  assert.ok(kept.length < 22)
+  disk.set(indexKey, JSON.stringify(kept))
+  intercept((op, key, value) => {
+    if (op === 'set' && Buffer.byteLength(value) > 2048) throw Error('too large')
+  })
+  for (const box of boxes) assert.equal(await draft.loadDraft('org', box), 'old')
+  for (let i = 0; i < 3; i++) await draft.saveDraft('org', 'new-' + i, 'new')
+  for (const box of boxes) assert.equal(await fresh().loadDraft('org', box), 'old')
+  for (let i = 0; i < 3; i++) assert.equal(await fresh().loadDraft('org', 'new-' + i), 'new')
+})
+
+test('logout removes legacy text before revoking its only lookup and retries unreadable cleanup', async () => {
+  for (const unreadable of [false, true]) {
+    const { draft, fresh, disk, intercept } = setup()
+    const old = 'honmaru.draft.org_7croom'
+    disk.set(old, 'private')
+    disk.set(indexKey, JSON.stringify([old]))
+    let exposed = false
+    intercept((op, key) => {
+      if (key !== indexKey) return
+      if (op === 'get' && unreadable) throw Error('locked')
+      if (op !== 'get' && disk.get(old)) exposed = true
+    })
+    await draft.clearDrafts()
+    intercept(undefined)
+    await fresh().loadDraft('org', 'room', 'v2', 'bob')
+    assert.equal(exposed, false)
+    assert.ok(!disk.get(old))
+  }
+})
+
+test('interrupting logout at first item deletion cannot expose another legacy box on rollback', async () => {
+  const { draft, disk, intercept } = setup()
+  const keys = ['honmaru.draft.org_7cone', 'honmaru.draft.org_7ctwo']
+  disk.set(indexKey, JSON.stringify(keys))
+  for (const key of keys) disk.set(key, 'private')
+  const paused = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  intercept(async (op, key) => {
+    if (op === 'delete' && keys.includes(key)) {
+      paused.resolve()
+      await resume.promise
+    }
+  })
+  const logout = draft.clearDrafts()
+  await paused.promise
+  const visible = keys.filter(key => disk.get(key))
+  resume.resolve()
+  await logout
+  assert.deepEqual(visible, [])
+})
+
+test('send and logout retry failed index updates when deletion is dropped', async () => {
+  for (const action of ['send', 'logout']) {
+    const { draft, fresh, disk, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'old')
+    let attempts = 0
+    intercept((op, key) => {
+      if (op === 'delete') return 'drop'
+      if (op === 'set' && key === indexKey && ++attempts === 1) return 'drop'
+    })
+    if (action === 'send') await draft.saveDraft('org', 'room', '')
+    else await draft.clearDrafts()
+    assert.equal(attempts, 2)
+    assert.equal(await fresh().loadDraft('org', 'room'), '')
+    assert.ok(!disk.get(indexKey).includes('honmaru.draft.'))
+  }
 })
