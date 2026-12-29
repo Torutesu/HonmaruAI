@@ -39,7 +39,8 @@ async function setup(orgs=[{id:'org'}], readMe?: (init?: RequestInit) => Promise
   const location={hash:'#/feed',protocol:'http:',pathname:'/',search:''}
   vi.stubGlobal('location',location)
   vi.stubGlobal('history',{replaceState:vi.fn()})
-  vi.stubGlobal('navigator',{onLine:true})
+  const postMessage = vi.fn()
+  vi.stubGlobal('navigator',{onLine:true,serviceWorker:{controller:{postMessage}}})
   vi.stubGlobal('window',{addEventListener:add,removeEventListener:remove,dispatchEvent:(event:Event)=>{for(const fn of listeners.get(event.type)||[])fn(event);return !event.defaultPrevented},confirm,location:{href:''}})
   vi.stubGlobal('document',{addEventListener:add,removeEventListener:remove,visibilityState:'visible'})
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
@@ -48,9 +49,27 @@ async function setup(orgs=[{id:'org'}], readMe?: (init?: RequestInit) => Promise
   }))
   let tree!:ReturnType<typeof create>
   await act(async()=>{tree=create(<App/>);await Promise.resolve();await Promise.resolve();await Promise.resolve()})
-  return {tree,values,confirm,location,fire:(type:string,event:any)=>{for(const fn of listeners.get(type)||[])fn(event)}}
+  return {tree,values,confirm,location,postMessage,fire:(type:string,event:any)=>{for(const fn of listeners.get(type)||[])fn(event)}}
 }
 afterEach(()=>{clearSidebarSessionQueues();vi.unstubAllGlobals()})
+
+test('reports only the validation result after a live restore', async () => {
+  const ui = await setup()
+  expect(ui.postMessage.mock.calls).toEqual([[{ type: 'session-validated' }]])
+  act(() => ui.tree.unmount())
+})
+
+test.each(['offline', 'server', 'invalid'])('does not confirm a failed %s restore', async failure => {
+  const ui = await setup(undefined, async () => {
+    if (failure === 'offline') {
+      Object.defineProperty(navigator, 'onLine', { value: false })
+      throw new TypeError('offline')
+    }
+    return new Response('{}', { status: failure === 'server' ? 503 : 200 })
+  })
+  expect(ui.postMessage).not.toHaveBeenCalled()
+  act(() => ui.tree.unmount())
+})
 
 test('sign-out ends a pending session restore before the old response arrives', async () => {
   let finish!: (response: Response) => void
@@ -64,6 +83,7 @@ test('sign-out ends a pending session restore before the old response arrives', 
   await act(async () => { finish(new Response(JSON.stringify({ login: 'reader', orgs: [{ id: 'org' }] }))) })
   expect(ui.tree.root.findAllByProps({ 'data-logout': true })).toHaveLength(0)
   expect(ui.values.has('userId')).toBe(false)
+  expect(ui.postMessage).not.toHaveBeenCalled()
   act(() => ui.tree.unmount())
 })
 

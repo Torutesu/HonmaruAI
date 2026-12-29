@@ -59,6 +59,13 @@ function wsBase(host: string) {
 type Stage = 'welcome' | 'auth' | 'otp' | 'onboarding' | 'repo' | 'app'
 type AccountScope = { server: string; token: string; user: string | null; org: string }
 
+// Only report a live, validated session. The worker identifies this page
+// from the browser's message source and never receives account details.
+function reportValidatedSession() {
+  try { navigator.serviceWorker?.controller?.postMessage({ type: 'session-validated' }) }
+  catch { /* Offline recovery stays blocked until a later validation. */ }
+}
+
 function App() {
   const [hash,setHash]=useState(()=>location.hash)
   const [sidebarSessionWarning,setSidebarSessionWarning]=useState(false)
@@ -201,7 +208,9 @@ function AccountApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  const validateSignIn = useRef(false)
   useEffect(() => {
+    validateSignIn.current = false
     const controller = new AbortController()
     const snapshot = authStorageSnapshot()
     const savedToken = localStorage.getItem('sessionToken')
@@ -234,7 +243,7 @@ function AccountApp() {
       revalidate()
       return false
     }
-    fetch(`${httpBase(savedHost)}/me`, { headers: { 'x-session-token': savedToken }, signal: controller.signal })
+    fetch(`${httpBase(savedHost)}/me`, { cache: 'no-store', headers: { 'x-session-token': savedToken }, signal: controller.signal })
       .then(async (response) => {
         if (!requestIsCurrent()) return
         answered = true
@@ -265,6 +274,7 @@ function AccountApp() {
         adoptAccountData(accountOwner(httpBase(savedHost), me.login))
         localStorage.setItem('userId', me.login); localStorage.setItem('orgId', workspace)
         setStage(needsOnboarding(localStorage, httpBase(savedHost), me.login) ? 'onboarding' : 'app')
+        if (me.login && !response.redirected) reportValidatedSession()
         setRestoring(false)
       })
       .catch(() => {
@@ -502,6 +512,7 @@ function AccountApp() {
     setSessionToken(token)
     setUserId(uid)
     setOrgId(workspace)
+    validateSignIn.current = true
     claimAccountData(accountOwner(httpBase(host), uid))
     localStorage.setItem('sessionToken', token)
     localStorage.setItem('userId', uid)
@@ -621,15 +632,27 @@ function AccountApp() {
   useEffect(() => {
     if (stage !== 'app' || !sessionToken) return
     const controller = new AbortController()
-    const check = () => {
-      fetch(`${httpBase(host)}/me`, { headers: { 'x-session-token': sessionToken }, signal: controller.signal })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((me) => { if (me) adoptAccountLocale(me.locale) })
+    const check = (initial = false) => {
+      // Reuse the first account read after interactive sign-in. A locale
+      // refresh in a tab restored offline cannot authorize cached access.
+      const signIn = initial && validateSignIn.current ? sessionFence(httpBase(host), sessionToken) : null
+      fetch(`${httpBase(host)}/me`, { cache: 'no-store', headers: { 'x-session-token': sessionToken }, signal: controller.signal })
+        .then(async res => {
+          if (!res.ok) return
+          const me = await res.json()
+          if (signIn?.current() && !controller.signal.aborted && !res.redirected &&
+              me.login && me.login === localStorage.getItem('userId') && Array.isArray(me.orgs)) {
+            validateSignIn.current = false
+            reportValidatedSession()
+          }
+          adoptAccountLocale(me.locale)
+        })
         .catch(() => { /* offline: the language this browser last had */ })
+        .finally(() => signIn?.release())
     }
     // On open, whatever the tab's state — a tab opened behind another is
     // "hidden" and would otherwise never ask.
-    check()
+    check(true)
     const onVisible = () => { if (document.visibilityState === 'visible') check() }
     document.addEventListener('visibilitychange', onVisible)
     return () => { controller.abort(); document.removeEventListener('visibilitychange', onVisible) }

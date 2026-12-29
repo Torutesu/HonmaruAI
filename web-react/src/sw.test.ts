@@ -93,11 +93,12 @@ function worker(opts: {
   }
   const push = (data: Record<string, unknown>) => fire('push', { data: { json: () => data, text: () => JSON.stringify(data) } })
   const click = (data: Record<string, unknown>) => fire('notificationclick', { notification: { data, close: () => {} } })
-  type FetchOptions = { mode?: string; destination?: string; cache?: string; signal?: AbortSignal; headers?: Headers }
+  type FetchOptions = { resultingClientId?: string; mode?: string; destination?: string; cache?: string; signal?: AbortSignal; headers?: Headers }
   const dispatchFetch = (path: string, options: FetchOptions = {}) => {
     let answered: Promise<Response> | undefined
     let work: Promise<unknown> = Promise.resolve()
     handlers.fetch({
+      resultingClientId: options.resultingClientId,
       request: { url: `https://app.example${path}`, method: 'GET', mode: 'navigate', destination: 'document', cache: 'default', headers: new Headers(), ...options },
       respondWith: (p: Promise<Response>) => { answered = p },
       waitUntil: (p: Promise<unknown>) => { work = p },
@@ -681,7 +682,7 @@ describe('the offline shell', () => {
   })
 
   it.each(['private', 'public', 'redirect', '401', '403'])(
-    'blocks replay after %s until a new app navigation succeeds, including across restarts', async kind => {
+    'blocks replay after %s until a new client validates its session, including across restarts', async kind => {
       const challenge = kind === 'redirect' ? Response.redirect('https://app.example/login')
         : kind === '401' || kind === '403' ? new Response('Denied', { status: Number(kind) }) : page('Sign in')
       if (kind === 'private') challenge.headers.set('cache-control', 'private, no-store')
@@ -689,10 +690,12 @@ describe('the offline shell', () => {
       const fetch = vi.fn().mockReturnValueOnce(old.response).mockResolvedValueOnce(challenge)
         .mockRejectedValue(new TypeError('connection lost'))
       const w = worker({ online: true, cached: warmed(), fetch })
-      const stale = w.startNavigation('/')
+      const confirmed = (id: string) => ({ source: { id, type: 'window' }, data: { type: 'session-validated' } })
+      const stale = w.startNavigation('/', { resultingClientId: 'old' })
       expect(await w.navigate('/')).toBe(challenge)
       old.deliver(page(built))
       await stale.work
+      await w.fire('message', confirmed('old'))
       fetch.mockResolvedValueOnce(page(built))
       await w.fire('message', { data: { type: 'workspace-loaded' } })
       expect((await w.navigate('/')).status).toBe(503)
@@ -704,10 +707,29 @@ describe('the offline shell', () => {
       const restarted = worker({ cached, fetch })
       expect((await restarted.navigate('/c/room')).status).toBe(503)
       fetch.mockResolvedValueOnce(page(built))
-      await restarted.navigate('/')
+      const path = kind === '401' ? '/c/room?org=fixture' : '/'
+      await restarted.startNavigation(path, { resultingClientId: 'new' }).work
+      await restarted.fire('message', confirmed('old'))
+      expect((await restarted.navigate('/')).status).toBe(503)
+      await restarted.fire('message', confirmed('new'))
       expect(await (await restarted.navigate('/')).text()).toBe(built)
     },
   )
+
+  it('ignores validation queued before a second challenge or a worker restart', async () => {
+    const cached = warmed()
+    const key = '/__honmaru_reauth_required__'
+    cached['honmaru-shell-v3'][key] = new Response(null)
+    const fetch = vi.fn().mockResolvedValueOnce(page(built)).mockResolvedValueOnce(new Response('Denied', { status: 403 }))
+      .mockRejectedValue(new TypeError('connection lost'))
+    const w = worker({ cached, fetch })
+    await w.startNavigation('/', { resultingClientId: 'previous' }).work
+    await w.navigate('/')
+    for (const client of [w, worker({ cached, fetch })]) {
+      await client.fire('message', { source: { id: 'previous', type: 'window' }, data: { type: 'session-validated' } })
+      expect((await client.navigate('/')).status).toBe(503)
+    }
+  })
 
   it('rechecks access when a different tab is denied during an offline cache read', async () => {
     let release!: () => void

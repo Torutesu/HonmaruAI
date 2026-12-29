@@ -212,6 +212,7 @@ async function seedFreshInstallation(cache) {
 // After successful import, keep the workspace ready for offline use. The
 // document, never a client message, supplies the versioned asset paths.
 self.addEventListener('message', event => {
+  if (event.data?.type === 'session-validated') return confirmAccess(event)
   if (event.data?.type !== 'workspace-loaded') return
   const version = ++nextNavigation
   event.waitUntil(caches.open(SHELL).then(cache =>
@@ -259,12 +260,16 @@ function requestDeadline(req, ms) {
 // in flight when the challenge arrived cannot clear it. Neither can an
 // anonymous install, a room-link refresh or a workspace-loaded message.
 const REAUTH_REQUIRED = '/__honmaru_reauth_required__'
+// Only the browser-assigned client of a subsequent network navigation
+// can confirm its session. A worker restart forgets eligibility, never the block.
+const pendingClients = new Set()
 let challengeEpoch = 0
 let blocked = false
 let accessWrite = Promise.resolve()
 
 function requireSignIn(cache) {
   challengeEpoch++
+  pendingClients.clear()
   blocked = true
   accessWrite = accessWrite.then(async () => {
     const store = await cache
@@ -273,13 +278,20 @@ function requireSignIn(cache) {
   return accessWrite
 }
 
-function confirmAccess(store, epoch) {
+function confirmAccess(event) {
+  if (event.source?.type !== 'window') return
+  if (!pendingClients.delete(event.source.id)) return
+  const epoch = challengeEpoch
   accessWrite = accessWrite.then(async () => {
+    const store = await caches.open(SHELL)
     if (epoch !== challengeEpoch) return
     await store.delete(REAUTH_REQUIRED)
-    if (epoch === challengeEpoch) blocked = false
+    if (epoch === challengeEpoch) {
+      blocked = false
+      pendingClients.clear()
+    }
   }).catch(() => {})
-  return accessWrite
+  event.waitUntil(accessWrite)
 }
 
 async function mayReplay(store) {
@@ -376,6 +388,11 @@ function serveNavigation(event, url) {
       // Reloads and room links can stream while the prefix is checked.
       const marker = hasShellPrefix(document).then(async marked => {
         if (!marked) await requireSignIn(cache)
+        else if (event.resultingClientId && epoch === challengeEpoch) {
+          // Bound abandoned launches. Dropping eligibility only requires a reload.
+          if (pendingClients.size >= 64) pendingClients.delete(pendingClients.values().next().value)
+          pendingClients.add(event.resultingClientId)
+        }
         return marked
       }, () => null)
       return { document, marker }
@@ -423,7 +440,6 @@ function serveNavigation(event, url) {
     const store = await cache
     if (!store) return
     if (app) {
-      if (assets && !signal.aborted) await confirmAccess(store, epoch)
       await refreshShell(store, copy, assets, version, signal)
     } else await store.put(req, copy)
   }).catch(() => {}).finally(stop))
