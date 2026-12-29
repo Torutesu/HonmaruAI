@@ -59,7 +59,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  const readFailed=useCallback((error:unknown)=>{
   // Fetch rejects on transport failure. HTTP denials and unknown failures
   // must invalidate both directions of pagination before another read lands.
-  const status=error instanceof Error && 'status' in error ? error.status : undefined
+  const status=typeof error==='object' && error!==null && 'status' in error ? error.status : undefined
   const transient=status===undefined
    ? error instanceof TypeError || (error instanceof Error && ['AbortError','TimeoutError','NetworkError'].includes(error.name))
    : typeof status==='number' && [408,429,502,503,504].includes(status)
