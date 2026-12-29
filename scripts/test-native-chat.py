@@ -21,25 +21,22 @@ def between(source, start, end):
 models = between(service, 'struct ChatReaction:', 'struct ChatMemberStatus:')
 models += between(service, 'struct ChatThreadItem:', '/// A user group:')
 models += between(service, 'struct ChatThread:', 'struct ChatScheduled:')
+models += 'import os\n' + between(service, 'enum ChatDates {', 'enum ChatService {')
 models += between(store, 'struct ChatOutbox {', '/// Everything the chat tab knows')
 
 methods = between(store, '    private struct ThreadRange', '    /// The open thread\'s replies') + between(store, '    private struct ThreadRead', '    var unreadThreads:')
-methods += between(store, '    func open(_ view:', '    /// Messages in another language')
+methods += between(store, '    private func currentHistory(', '    /// Messages in another language')
 methods += between(store, '    func markRead(_ view:', '    /// A conversation\'s latest messages')
 methods += between(store, '    private func heldMessage(', '    /// The server has it: its copy')
 methods += between(store, '    /// Bound before picker', '    /// A conversation with several')
 methods += between(store, '    private struct ReactionChange', '    /// Take the link cards')
 methods += between(store, '    /// One navigation owns', '    func pins(')
-methods += between(store, '    /// A changed or new message', '    private func receiveMessage(')
+methods += between(store, '    /// A changed or new message', '    private var inboxRefresh:')
 # No production declaration is edited except access control for test fixtures.
 methods = methods.replace('private ', '')
 
 stubs = r'''
 struct ChatAgentFace: Codable, Hashable {}
-struct ChatDates {
-    static func parse(_ value: String) -> Date? { ISO8601DateFormatter().date(from: value) }
-    static func string(_ value: Date) -> String { ISO8601DateFormatter().string(from: value) }
-}
 struct User { var id = "alice"; var teamID = "A" }
 struct AppState { var currentUser: User? = User() }
 struct Member { let ref: String; let mine: Bool; let name: String }
@@ -134,6 +131,15 @@ checks = r'''
     static func check(_ value: Bool, _ message: String = "") { precondition(value, message) }
     @MainActor static func drain() async { for _ in 0..<30 { await Task.yield() } }
     @MainActor static func main() async throws {
+        var dated = message("dated")
+        dated.createdAt = "2026-09-24T09:00:00.125+05:30"
+        let instant = dated.date
+        check(instant == ChatDates.parse("2026-09-24T03:30:00.125Z"))
+        check(dated.date == instant)
+        dated.createdAt = "invalid"
+        check(dated.date == .distantPast)
+        dated.createdAt = "2026-09-24T03:30:00Z"
+        check(dated.date == instant.addingTimeInterval(-0.125))
         // One missing-root read; neither channel acknowledgment nor translation blocks it.
         let store = ChatStore(), gate = Gate<ChatThread>(), translation = Gate<Void>(), read = Gate<Void>()
         store.translationWait = { try? await translation.wait() }

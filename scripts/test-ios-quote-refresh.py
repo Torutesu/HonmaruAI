@@ -26,6 +26,7 @@ def between(source, start, end):
 service = source('TikTokForWork/Services/ChatService.swift')
 store = source('TikTokForWork/Features/Chat/ChatStore.swift')
 models = between(service, 'struct ChatReaction:', 'struct ChatMemberStatus:')
+models += 'import os\n' + between(service, 'enum ChatDates {', 'enum ChatService {')
 models += between(service, 'struct ChatThreadItem:', '/// A user group:')
 models += between(service, 'struct ChatThread:', '/// New servers return one reference')
 state = between(store, '    @Published var thread: ChatThread?', '    @Published var error:')
@@ -40,7 +41,6 @@ import Combine
 import Darwin
 import Foundation
 
-struct ChatDates { static func parse(_ value: String) -> Date? { nil } }
 struct ChatAgentFace: Codable, Hashable {}
 struct ChatActivity { let channel: String; let lastAt: String; let preview: String; let lastBy: String? }
 
