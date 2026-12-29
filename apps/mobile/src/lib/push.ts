@@ -94,8 +94,22 @@ export function watchPushToken(api: Api): () => void {
 /// Forget this phone on the Worker, before the session that owns it ends, so
 /// the next person to sign in here is not sent the last one's messages.
 export async function unregisterPush(api: Api): Promise<void> {
-  const token = await SecureStore.getItemAsync(PUSH_TOKEN_KEY).catch(() => null)
-  if (token) await api.unregisterDevice(token).catch(() => {})
+  // Bound the best-effort request even when native fetch ignores abort.
+  // Only this caller clears the local token, never a late response.
+  const controller = new AbortController()
+  const remove = async () => {
+    const token = await SecureStore.getItemAsync(PUSH_TOKEN_KEY)
+    if (token && !controller.signal.aborted) await api.unregisterDevice(token, controller.signal)
+  }
+  const timeout = setTimeout(() => controller.abort(), 5000)
+  try {
+    await Promise.race([
+      new Promise<void>(resolve => controller.signal.addEventListener('abort', () => resolve(), { once: true })),
+      remove().catch(() => {}),
+    ])
+  } finally {
+    clearTimeout(timeout)
+  }
   await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY).catch(() => {})
 }
 

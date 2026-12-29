@@ -243,7 +243,7 @@ test('sign-out fences /me while push removal still has the departing session', a
   const leaving = app.value.signOut()
   const signingIn = app.value.signIn('A', 'A')
   await flush()
-  t.mock.timers.tick(30_000)
+  t.mock.timers.tick(4999)
   finishOld(denied(401))
   app.emit('background', 'active')
   await flush()
@@ -483,4 +483,26 @@ test('Channels can retry a stalled restore without exposing the saved workspace'
   app.value.retryConfirmation()
   await flush()
   assert.equal(app.calls.length, 2)
+})
+
+test('stalled push removal cannot freeze sign-out or erase the next account registration', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let finish
+  const app = mount(t, {
+    fetchPlan: n => n === 1 ? new Promise(() => {}) : ok('B'),
+    unregisterDevice: () => new Promise(resolve => { finish = resolve }),
+  })
+  await flush()
+  const leaving = app.value.signOut()
+  await flush()
+  t.mock.timers.tick(5000)
+  await flush()
+  assert.equal(app.value.token, null)
+  assert.equal(app.removals[0].signal.aborted, true)
+  await leaving
+  await app.value.signIn('B')
+  finish(Response.json({ ok: true }))
+  await flush()
+  assert.equal(app.store.get(pushKey), 'device-B')
+  assert.equal(app.value.me.userId, 'B')
 })
