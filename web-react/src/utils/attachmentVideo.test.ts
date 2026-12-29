@@ -51,6 +51,31 @@ describe('attachment video playback', () => {
       stop.forEach(unwatch => unwatch())
     }
   })
+  it.each(['pending', 'batched', 'playing', 'focused', 'metadata', 'fullscreen'])('supersedes a never-visible jump safely (%s)', mode => {
+    setup()
+    const video = Object.assign(new Video(), {
+      paused: mode !== 'playing', readyState: mode === 'metadata' ? 1 : 0,
+      parentElement: { matches: () => mode === 'focused' },
+      webkitDisplayingFullscreen: mode === 'fullscreen',
+    })
+    if (mode === 'batched') video.hasAttribute.mockReturnValue(false)
+    const start = vi.fn(), cancel = vi.fn(() => true)
+    const stop = watchAttachmentVideo(asVideo(video), start, cancel)
+    const jump = (...targets: Video[]) => prepareAttachmentVideo({ querySelectorAll: () => targets } as unknown as HTMLElement)
+    try {
+      if (!['batched', 'playing'].includes(mode)) visibility(0, false)
+      jump(video)
+      jump(video)
+      expect(cancel).not.toHaveBeenCalled()
+      jump()
+      const abandoned = mode === 'pending' || mode === 'batched'
+      expect(cancel).toHaveBeenCalledTimes(abandoned ? 1 : 0)
+      visibility(0, true)
+      expect(start).toHaveBeenCalledTimes(abandoned ? 2 : 1)
+      jump()
+      expect(cancel).toHaveBeenCalledTimes(abandoned ? 1 : 0)
+    } finally { stop() }
+  })
   it('pauses only other registered attachments across panes, preserving their position', () => {
     setup()
     const main = new Video(), thread = new Video(), jam = new Video()

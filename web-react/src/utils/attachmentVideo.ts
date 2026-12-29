@@ -6,17 +6,17 @@ type SafariVideo = HTMLVideoElement & {
 
 // Only message attachment videos register here; Jam/call video stays independent.
 const attachments = new Map<HTMLVideoElement, () => void>()
+let pendingJump: { video: HTMLVideoElement; cancel: () => void } | undefined
 const fullscreen = (video: SafariVideo) => video.ownerDocument.fullscreenElement === video || !!video.webkitDisplayingFullscreen
 
 // An explicit jump gives the destination a head start before scrolling through other clips.
 export function prepareAttachmentVideo(message: HTMLElement): void {
-  for (const video of message.querySelectorAll('video')) {
-    const prepare = attachments.get(video)
-    if (prepare) {
-      prepare()
-      return
-    }
+  const target = Array.from(message.querySelectorAll('video')).find(video => attachments.has(video))
+  if (pendingJump && pendingJump.video !== target) {
+    pendingJump.cancel()
+    pendingJump = undefined
   }
+  if (target) attachments.get(target)?.()
 }
 
 export function watchAttachmentVideo(
@@ -30,7 +30,20 @@ export function watchAttachmentVideo(
     load?.()
     load = undefined
   }
-  attachments.set(video, prepare)
+  const clearJump = () => {
+    if (pendingJump?.video === video) pendingJump = undefined
+  }
+  const cancel = () => {
+    if (video.paused && video.readyState === 0 && !fullscreen(video)
+      && !video.parentElement?.matches(':focus-within') && cancelPendingLoad?.()) {
+      load = startLoading
+    }
+  }
+  attachments.set(video, () => {
+    // A second jump can arrive before React commits src or the observer fires.
+    if (visible !== true && load && cancelPendingLoad) pendingJump = { video, cancel }
+    prepare()
+  })
   const pauseIfHidden = () => { if (visible === false && !fullscreen(video) && !video.paused) video.pause() }
   const play = () => {
     for (const other of attachments.keys()) if (other !== video && !other.paused) other.pause()
@@ -45,12 +58,10 @@ export function watchAttachmentVideo(
     const entry = entries[entries.length - 1]
     const wasVisible = visible === true
     visible = entry.isIntersecting && entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0
-    if (visible) prepare()
-    else if (wasVisible && video.paused && video.readyState === 0 && video.hasAttribute('src')
-      && !fullscreen(video) && !video.parentElement?.matches(':focus-within') && cancelPendingLoad?.()) {
-      // A clip crossed during a fast scroll can try again on return.
-      load = startLoading
-    }
+    if (visible) {
+      clearJump()
+      prepare()
+    } else if (wasVisible && video.hasAttribute('src')) cancel()
     pauseIfHidden()
   }, { threshold: [0, 0.0001] })
   observer?.observe(video)
@@ -59,6 +70,7 @@ export function watchAttachmentVideo(
     video.removeEventListener('play', play)
     video.removeEventListener('webkitendfullscreen', pauseIfHidden)
     video.ownerDocument.removeEventListener('fullscreenchange', pauseIfHidden)
+    clearJump()
     attachments.delete(video)
     if (!video.paused) video.pause()
     // Detaching a video does not necessarily stop its network requests.
