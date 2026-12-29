@@ -26,7 +26,31 @@ export const UserGroupsManager: React.FC<{ httpBase: string; orgId: string; sess
     fetch(`${httpBase}/channels?${q}`, { headers }).then((r) => r.json()).then((d) => setMembers(d.members || [])).catch(() => {})
   }, [httpBase, orgId, headers])
 
-  const nameOf = (ref: string) => members.find((m) => m.ref === ref)?.name || t('a teammate')
+  const memberNames = useMemo(() => {
+    const names = new Map<string, string>()
+    for (const member of members) {
+      if (!names.has(member.ref)) names.set(member.ref, member.name)
+    }
+    return names
+  }, [members])
+  const teammateLabel = t('a teammate')
+  const nobodyLabel = t('Nobody yet')
+  const groupRows = useMemo(() => groups?.map((group) => ({
+    group,
+    memberLabel: group.refs.length
+      ? group.refs.map((ref) => memberNames.get(ref) || teammateLabel).join(', ')
+      : nobodyLabel,
+  })), [groups, memberNames, teammateLabel, nobodyLabel])
+
+  const selectedRefs = editing?.refs
+  const selected = useMemo(() => new Set(selectedRefs), [selectedRefs])
+  const isEditing = editing !== null
+  const needle = query.trim().toLowerCase()
+  const shown = useMemo(() => {
+    if (!isEditing || !needle) return members
+    return members.filter((m) => m.name.toLowerCase().includes(needle) || (m.title || '').toLowerCase().includes(needle))
+  }, [members, isEditing, needle])
+
   const save = async () => {
     if (!editing) return
     setBusy(true); setError(null)
@@ -49,9 +73,6 @@ export const UserGroupsManager: React.FC<{ httpBase: string; orgId: string; sess
     if (!res.ok) { setError(res.status === 403 ? t('Only whoever made it, or an admin, can delete it.') : (data.message || t('That did not save.'))); return }
     setGroups(data.groups || [])
   }
-  const needle = query.trim().toLowerCase()
-  const shown = members.filter((m) => !needle || m.name.toLowerCase().includes(needle) || (m.title || '').toLowerCase().includes(needle))
-
   return (
     <section className="studio-page" data-studio-page="groups">
       <h1 className="studio-title">{t('User groups')}</h1>
@@ -82,7 +103,7 @@ export const UserGroupsManager: React.FC<{ httpBase: string; orgId: string; sess
           </label>
           <div className="ug-people" role="listbox" aria-multiselectable="true" aria-label={t('People')}>
             {shown.map((m) => {
-              const on = editing.refs.includes(m.ref)
+              const on = selected.has(m.ref)
               return (
                 <button key={m.ref} type="button" role="option" aria-selected={on} className={`ug-person${on ? ' on' : ''}`} data-group-person={m.name}
                   onClick={() => setEditing({ ...editing, refs: on ? editing.refs.filter((r) => r !== m.ref) : [...editing.refs, m.ref] })}>
@@ -102,14 +123,14 @@ export const UserGroupsManager: React.FC<{ httpBase: string; orgId: string; sess
           </div>
         </div>
       )}
-      {groups && groups.length > 0 && (
+      {groupRows && groupRows.length > 0 && (
         <div className="ug-list">
-          {groups.map((g) => (
+          {groupRows.map(({ group: g, memberLabel }) => (
             <div key={g.handle} className="ug-row" data-group={g.handle}>
               <span className="ug-mark" aria-hidden="true"><Icon name="users" size={16} /></span>
               <span className="ug-text">
                 <b>@{g.handle}</b> <span className="ug-name">{g.name}</span>
-                <small>{g.refs.length ? g.refs.map(nameOf).join(', ') : t('Nobody yet')}</small>
+                <small>{memberLabel}</small>
               </span>
               <button type="button" className="studio-btn" onClick={() => { setEditing({ creating: false, handle: g.handle, name: g.name, refs: g.refs }); setQuery('') }}>{t('Edit')}</button>
               <button type="button" className="studio-icon-btn" onClick={() => void remove(g)} aria-label={t('Delete @{handle}', { handle: g.handle })}><Icon name="trash" size={14} /></button>

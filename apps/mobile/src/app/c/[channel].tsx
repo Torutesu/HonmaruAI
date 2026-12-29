@@ -25,7 +25,7 @@ const t = (text: 'Load more' | 'Load all replies', locale?: string | null) =>
   (text === 'Load more' ? loadMore : loadAllReplies).get(locale?.split('-')[0] ?? '') ?? text
 
 type ThreadSelection = { id: string; fromReply: boolean }
-type HistoryRequest = { before: ChatMessage | string } | { all: true }
+type HistoryRequest = { before: ChatMessage | string } | { all: true } | { sent: true }
 
 export default function Channel() {
   const { channel, name, org, earlier } = useLocalSearchParams<{ channel: string; name?: string; org?: string; earlier?: string }>()
@@ -72,40 +72,50 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
   const [keepHistoryPosition, setKeepHistoryPosition] = useState(false)
   const generation = useRef(0)
   const focused = useRef(false)
+  const pendingRead = useRef<AbortController | null>(null)
   const scrolled = useRef<ThreadSelection | null>(null)
   const pending = useRef<'page' | 'complete' | null>(null)
-  const history = useRef<{ cursor: string | null; expanded: boolean; oldest?: ChatMessage; finishOnOlder?: boolean }>({ cursor: null, expanded: false })
+  const history = useRef<{ cursor: string | null; expanded: boolean; oldest?: ChatMessage; newestAt?: string; count?: number; finishOnOlder?: boolean }>({ cursor: null, expanded: false })
   const listRows = useMemo(() => threadId ? messages.slice(1) : messages, [threadId, messages])
   const bottom = useSafeAreaInsets().bottom
   const title = name ? (channel.startsWith('b:') ? '# ' : '') + name : channel
   // Invalidate when React commits a scope change, before passive focus cleanup.
-  useLayoutEffect(() => () => { focused.current = false; generation.current++; pending.current = null }, [])
+  const cancelRead = useCallback(() => {
+    generation.current++
+    pendingRead.current?.abort()
+    pendingRead.current = null
+    pending.current = null
+  }, [])
+  useLayoutEffect(() => () => { focused.current = false; cancelRead() }, [cancelRead])
 
   const change = (id: string | null, fromReply = false) => {
     const next = id ? { id, fromReply } : null
     if (next === selected.current) return
-    generation.current++
+    cancelRead()
     selected.current = next
-    pending.current = null
     history.current = { cursor: null, expanded: false }
     setKeepHistoryPosition(false)
     setMessages([]); setLoading(true); setMore(false); setCursor(null); setError(null); setAction(undefined); setThread(next)
   }
 
   const load = useCallback(async (intent?: HistoryRequest) => {
-    if (!focused.current || thread !== selected.current || !isCurrentToken(token) || (intent && pending.current)) return
+    const sent = Boolean(intent && 'sent' in intent)
+    if (!focused.current || thread !== selected.current || !isCurrentToken(token) || (intent && !sent && pending.current)) return
     const before = intent && 'before' in intent ? intent.before : undefined
     const all = Boolean(intent && 'all' in intent)
     const olderCursor = typeof before === 'string' ? before : undefined
     const previous = history.current
     if ((all && !previous.cursor) || (olderCursor && olderCursor !== previous.cursor)) return
     const complete = all || pending.current === 'complete'
-    const request = ++generation.current
+    cancelRead()
+    const controller = new AbortController()
+    pendingRead.current = controller
+    const request = generation.current
     const isCurrent = () => request === generation.current && isCurrentToken(token)
     pending.current = complete ? 'complete' : 'page'
     // Start before the reply arrives so scrolling during the request cannot
     // queue a near-bottom snap. Keep it through the FlashList data update.
-    setKeepHistoryPosition(Boolean(thread && intent))
+    setKeepHistoryPosition(Boolean(thread && intent && !sent))
     setLoading(true); setError(null)
     const scope = { orgId: here, channel }
     try {
@@ -114,18 +124,24 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
         const query = { ...scope, messageId: thread.id }
         const finish = Boolean(olderCursor && previous.finishOnOlder)
         const pageCursor = finish ? undefined : olderCursor
-        const full = complete || finish || thread.fromReply || previous.expanded
-        const limit = pageCursor ? olderReplyLimit : full ? undefined : firstReplyLimit
-        let page = await api.request<ThreadPage>('/channels/thread', { query: { ...query, limit, before: pageCursor } })
+        // Leave room for the new reply without dropping the oldest visible one.
+        const count = previous.count ?? 0
+        const full = complete || finish || thread.fromReply || previous.expanded || (sent && count >= olderReplyLimit)
+        const limit = pageCursor ? olderReplyLimit : full ? undefined : Math.max(firstReplyLimit, count + (sent ? 1 : 0))
+        let page = await api.request<ThreadPage>('/channels/thread', { signal: controller.signal, query: { ...query, limit, before: pageCursor } })
         if (!isCurrent()) return
         const needFull = !olderCursor && !coversOldest(page, previous.oldest)
         if (needFull) {
-          page = await api.request<ThreadPage>('/channels/thread', { query })
+          page = await api.request<ThreadPage>('/channels/thread', { signal: controller.signal, query })
           if (!isCurrent()) return
         }
         const nextCursor = threadCursor(page, pageCursor)
         const remaining = page.parent.replyCount - page.replies.length
+        const newestAt = pageCursor && page.more !== undefined
+          ? previous.newestAt
+          : (page.replies.at(-1) ?? page.parent).createdAt
         history.current = {
+          count: page.replies.length, newestAt,
           cursor: nextCursor,
           expanded: full || needFull || Boolean(olderCursor) || page.more === undefined,
           oldest: page.replies[0],
@@ -134,10 +150,13 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
         }
         setMessages(current => threadRows(page, current, pageCursor))
         setCursor(nextCursor)
-        at = (page.replies.at(-1) ?? page.parent).createdAt
+        // A receipt advances every device. The server exposes no thread read
+        // boundary here, so only acknowledge a contiguous, complete history.
+        if (!nextCursor) at = newestAt
       } else {
         const row = typeof before === 'string' ? undefined : before
         const result = await api.request<{ messages: ChatMessage[]; more: boolean }>('/channels/messages', {
+          signal: controller.signal,
           query: { ...scope, before: row?.createdAt, beforeId: row?.id },
         })
         if (!isCurrent()) return
@@ -145,7 +164,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
         setMore(result.more)
         at = result.messages.at(-1)?.createdAt
       }
-      if (!intent && at) void api.request('/channels/read', { method: 'POST', body: { ...scope, thread: threadId, at } }).catch(() => {})
+      if (at && (thread || !intent || sent)) void api.request('/channels/read', { method: 'POST', body: { ...scope, thread: threadId, at } }).catch(() => {})
     } catch (e) {
       if (!isCurrent()) return
       const denied = e instanceof ApiError && [401, 403, 404, 409, 410].includes(e.status)
@@ -160,18 +179,19 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
       })
     } finally {
       if (isCurrent()) {
+        pendingRead.current = null
         pending.current = null
         setLoading(false)
       }
     }
-  }, [api, here, channel, thread, threadId, isCurrentToken, token])
+  }, [api, here, channel, thread, threadId, isCurrentToken, token, cancelRead])
 
   useFocusEffect(useCallback(() => {
     focused.current = true
     void load()
     const sub = AppState.addEventListener('change', s => { if (s === 'active') void load() })
-    return () => { focused.current = false; generation.current++; pending.current = null; sub.remove() }
-  }, [load]))
+    return () => { focused.current = false; cancelRead(); sub.remove() }
+  }, [load, cancelRead]))
 
   const renderMessage = (m: ChatMessage) => (
     <Pressable style={styles.row} onLongPress={m.deleted ? undefined : () => setAction({ message: m, profile: false })}>
@@ -247,7 +267,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
       />
       {error && !error.before && <Text style={styles.error} onPress={() => void load(error.all ? { all: true } : undefined)}>{error.message} · Retry</Text>}
       {thread && (!messages.length || messages[0].deleted) ? <View style={{ height: bottom }} /> :
-        <ChatComposer key={JSON.stringify(threadId)} org={here} channel={channel} thread={threadId} sent={() => void load()} />}
+        <ChatComposer key={JSON.stringify(threadId)} org={here} channel={channel} thread={threadId} sent={() => void load({ sent: true })} />}
       {action && <MessageActions org={here} {...action} close={() => setAction(undefined)} refresh={() => void load()}
         reply={thread ? undefined : () => change(action.message.parentId || action.message.id, Boolean(action.message.parentId))} />}
     </KeyboardAvoidingView>
