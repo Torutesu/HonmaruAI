@@ -333,18 +333,21 @@ async function processExecutionJob(call, { signal, run = runIsolated, runWorkflo
 const CLAIM_INTERVAL_MS = 5000;
 
 export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, runAcpAgent = runAcp, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
-  // All three clients share the 600-request edge window. Reserve 40
-  // requests for live leases and delivery. Suppress optional summaries
-  // sooner so a burst of tool updates cannot starve either polling loop.
+  // An idle peer behind the same IP also polls both queues. At 2.5s,
+  // two Remote MCP loops cost 240 of 600 requests per five minutes,
+  // leaving room for 120 execution polls, 60 finishes and 120 summaries.
+  // Reserve our own polls separately so tools cannot stall Remote MCP.
+  const remoteInterval = 2500;
+  const claimLimit = 560 - (enableRemoteMcpEgress ? Math.ceil(300000 / remoteInterval) : 0);
   const requests = [], summaries = [];
   const metered = send => async (path, ...args) => {
+    if (path === 'remote-mcp/claim') return send(path, ...args);
     const now = performance.now();
     while (requests.length && requests[0] <= now - 300000) requests.shift();
-    if (requests.length >= 560 && (path === 'claim' || path === 'remote-mcp/claim')) return {};
+    if (requests.length >= claimLimit && path === 'claim') return {};
     if (path.endsWith('/progress')) {
-      // Leave space for 300 Remote MCP polls and 60 claim/finish pairs.
       while (summaries.length && summaries[0] <= now - 300000) summaries.shift();
-      if (summaries.length >= 120 || requests.length >= 560) return {};
+      if (summaries.length >= 120 || requests.length >= claimLimit) return {};
       summaries.push(now);
     }
     requests.push(now);
@@ -357,7 +360,7 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
   const egressStop = new AbortController();
   const abortEgress = () => egressStop.abort();
   signal?.addEventListener('abort', abortEgress, { once: true });
-  const egressPump = enableRemoteMcpEgress && !once ? serveRemoteMcpEgress(call, { signal: egressStop.signal, onError }).catch(error => {
+  const egressPump = enableRemoteMcpEgress && !once ? serveRemoteMcpEgress(call, { signal: egressStop.signal, intervalMs: remoteInterval, onError }).catch(error => {
     if (![401, 403].includes(error.status)) onError(error.status || 'remote-mcp-egress');
   }) : Promise.resolve();
   try {

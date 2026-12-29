@@ -175,7 +175,7 @@ test('four-second ACP jobs share the edge window with default Remote MCP polls',
   await serving;
   t.diagnostic(JSON.stringify({ polls, claims, runs, delivered: delivered.length, errors: errors.length }));
   assert.deepEqual(errors, []);
-  assert.ok(polls >= 380 && claims >= 80);
+  assert.ok(polls >= 200 && claims >= 80);
   assert.equal(runs, claims);
   assert.deepEqual(delivered, Array.from({ length: runs }, (_, i) => String(i + 1)));
 });
@@ -197,3 +197,50 @@ test('a 429 beyond the usual retry minute resends the same result before lease e
   assert.equal(runs, 1);
   assert.equal(attempts, 10);
 });
+
+for (const shared of [true, false]) {
+  test(shared ? 'two nodes sharing an IP deliver all 50 results' : 'tool traffic leaves room for Remote MCP claims throughout the window', async t => {
+    const { advance, now } = clock(t);
+    const stop = new AbortController();
+    t.after(() => stop.abort());
+    const windows = new Map(), runs = [], delivered = [], polls = [];
+    let claimed = 0;
+    const start = active => serve(async (path, body) => {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const window = Math.floor(now() / 300000);
+      windows.set(window, (windows.get(window) || 0) + 1);
+      if (windows.get(window) > 600) throw Object.assign(Error('shared quota'), { status: 429 });
+      if (!active) return {};
+      if (path === 'remote-mcp/claim') polls.push(now());
+      if (path === 'claim' && (!shared || claimed < 50)) {
+        const id = ++claimed;
+        return { job: { id, lease: 'lease', payload: { id, acp: true, workspaceTools: true } } };
+      }
+      if (path.endsWith('/finish')) delivered.push(body.stdout);
+      return {};
+    }, {
+      signal: stop.signal,
+      runAcpAgent: async ({ id }, { onProgress, mcpCall }) => {
+        runs.push(String(id));
+        for (let i = 0; i < 2; i++) await onProgress({ title: String(i) }).catch(() => {});
+        if (!shared) for (let i = 0; i < 2; i++) await mcpCall('tools/list', {}).catch(() => {});
+        await new Promise(resolve => setTimeout(resolve, shared ? 3900 : 3800));
+        return { status: 'succeeded', stdout: String(id) };
+      },
+    });
+    const serving = [start(true)];
+    await advance(0);
+    while (now() < (shared ? 540000 : 315000)) {
+      await advance(50);
+      if (shared && now() === 5000) serving.push(start(false));
+    }
+    stop.abort();
+    for (let i = 0; i < 120; i++) await advance(50);
+    await Promise.all(serving);
+    if (shared) assert.equal(runs.length, 50);
+    else assert.ok(polls.some(at => at >= 260000 && at < 290000));
+    assert.deepEqual(delivered, runs);
+    assert.equal(new Set(runs).size, runs.length);
+    assert.ok(Math.max(...windows.values()) <= 600);
+  });
+}
