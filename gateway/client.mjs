@@ -79,15 +79,23 @@ export async function processRemoteMcpEgressOne(call, { signal, request = reques
   }
 }
 
-export async function serveRemoteMcpEgress(call, { signal, onError = () => {}, once = false, intervalMs = 1000, ...options } = {}) {
+export async function serveRemoteMcpEgress(call, { signal, onError = () => {}, once = false, intervalMs = 1000, idleIntervalMs = intervalMs, activeIntervalMs = intervalMs, ...options } = {}) {
+  let idle = false;
   while (!signal?.aborted) {
-    try { await processRemoteMcpEgressOne(call, { signal, ...options }); }
+    let delay = idleIntervalMs;
+    try {
+      const worked = await processRemoteMcpEgressOne(call, { signal, ...options });
+      // A tool call spans several exchanges. Only back off after two
+      // consecutive empty claims, never between queued exchanges.
+      delay = worked ? activeIntervalMs : idle ? idleIntervalMs : intervalMs;
+      idle = !worked;
+    }
     catch (error) {
       if ([401, 403].includes(error.status)) throw error;
       onError(error.status || 'remote-mcp-egress');
     }
     if (once) return;
-    try { await timers.setTimeout(intervalMs, undefined, { signal }); } catch { return; }
+    try { await timers.setTimeout(delay, undefined, { signal }); } catch { return; }
   }
 }
 
@@ -332,10 +340,10 @@ async function processExecutionJob(call, { signal, run = runIsolated, runWorkflo
 
 const CLAIM_INTERVAL_MS = 5000;
 
-export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, runAcpAgent = runAcp, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
-  // An idle peer behind the same IP also polls both queues. At 2.5s,
-  // two Remote MCP loops cost 240 of 600 requests per five minutes,
-  // leaving room for 120 execution polls, 60 finishes and 120 summaries.
+export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, requestRemote = requestRemoteMcp, runAcpAgent = runAcp, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
+  // Two busy nodes behind one IP need ~240 idle Remote MCP claims
+  // and ~240 execution claims/finishes per five minutes. Spread optional
+  // progress across the window, leaving space for active exchanges.
   // Reserve our own polls separately so tools cannot stall Remote MCP.
   const remoteInterval = 2500;
   const claimLimit = 560 - (enableRemoteMcpEgress ? Math.ceil(300000 / remoteInterval) : 0);
@@ -346,8 +354,8 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
     while (requests.length && requests[0] <= now - 300000) requests.shift();
     if (requests.length >= claimLimit && path === 'claim') return {};
     if (path.endsWith('/progress')) {
-      while (summaries.length && summaries[0] <= now - 300000) summaries.shift();
-      if (summaries.length >= 120 || requests.length >= claimLimit) return {};
+      while (summaries.length && summaries[0] <= now - 30000) summaries.shift();
+      if (summaries.length >= 4 || requests.length >= claimLimit) return {};
       summaries.push(now);
     }
     requests.push(now);
@@ -360,7 +368,7 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
   const egressStop = new AbortController();
   const abortEgress = () => egressStop.abort();
   signal?.addEventListener('abort', abortEgress, { once: true });
-  const egressPump = enableRemoteMcpEgress && !once ? serveRemoteMcpEgress(call, { signal: egressStop.signal, intervalMs: remoteInterval, onError }).catch(error => {
+  const egressPump = enableRemoteMcpEgress && !once ? serveRemoteMcpEgress(call, { signal: egressStop.signal, request: requestRemote, idleIntervalMs: remoteInterval, activeIntervalMs: 250, onError }).catch(error => {
     if (![401, 403].includes(error.status)) onError(error.status || 'remote-mcp-egress');
   }) : Promise.resolve();
   try {

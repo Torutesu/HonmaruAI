@@ -198,8 +198,8 @@ test('a 429 beyond the usual retry minute resends the same result before lease e
   assert.equal(attempts, 10);
 });
 
-for (const shared of [true, false]) {
-  test(shared ? 'two nodes sharing an IP deliver all 50 results' : 'tool traffic leaves room for Remote MCP claims throughout the window', async t => {
+for (const shared of [true, false, 'busy']) {
+  test(shared === 'busy' ? 'two busy nodes preserve Remote MCP capacity' : shared ? 'two nodes sharing an IP deliver all 50 results' : 'tool traffic leaves room for Remote MCP claims throughout the window', async t => {
     const { advance, now } = clock(t);
     const stop = new AbortController();
     t.after(() => stop.abort());
@@ -212,7 +212,7 @@ for (const shared of [true, false]) {
       if (windows.get(window) > 600) throw Object.assign(Error('shared quota'), { status: 429 });
       if (!active) return {};
       if (path === 'remote-mcp/claim') polls.push(now());
-      if (path === 'claim' && (!shared || claimed < 50)) {
+      if (path === 'claim' && (!shared || claimed < (shared === 'busy' ? 100 : 50))) {
         const id = ++claimed;
         return { job: { id, lease: 'lease', payload: { id, acp: true, workspaceTools: true } } };
       }
@@ -232,15 +232,35 @@ for (const shared of [true, false]) {
     await advance(0);
     while (now() < (shared ? 540000 : 315000)) {
       await advance(50);
-      if (shared && now() === 5000) serving.push(start(false));
+      if (shared && now() === 5000) serving.push(start(shared === 'busy'));
     }
     stop.abort();
     for (let i = 0; i < 120; i++) await advance(50);
     await Promise.all(serving);
-    if (shared) assert.equal(runs.length, 50);
+    if (shared) assert.equal(runs.length, shared === 'busy' ? 100 : 50);
     else assert.ok(polls.some(at => at >= 260000 && at < 290000));
-    assert.deepEqual(delivered, runs);
+    assert.deepEqual(delivered.sort(), runs.sort());
     assert.equal(new Set(runs).size, runs.length);
     assert.ok(Math.max(...windows.values()) <= 600);
   });
 }
+
+test('active Remote MCP exchanges stay fast after an idle poll', async t => {
+  const { advance, now } = clock(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const finished = [];
+  const serving = serve(async path => {
+    if (path === 'remote-mcp/claim' && now() > 0 && finished.length < 12) {
+      return { job: { id: finished.length, lease: 'lease', request: {} } };
+    }
+    if (path.endsWith('/finish')) finished.push(now());
+    return {};
+  }, { signal: stop.signal, requestRemote: async () => ({ status: 200, body: '{}' }) });
+  await advance(0);
+  for (let i = 0; i < 100; i++) await advance(250);
+  stop.abort();
+  await serving;
+  assert.equal(finished.length, 12);
+  assert.ok(finished[2] <= 3750);
+});
