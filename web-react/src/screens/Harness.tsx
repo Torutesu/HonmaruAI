@@ -642,22 +642,21 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   const filterRows = (rows: Row[]) => query ? rows.filter(matchesSearch) : rows
   const shownRows = view.type === 'table' ? filterRows(view.rows || []) : []
   const groupedRowIds = view.type === 'table' && view.groupBy ? new Set(shownRows.map(row => row.id)) : undefined
+  const shownGroups = groupedRowIds ? (view.lanes || []).map(lane => ({...lane, rows: lane.rows.filter(row => groupedRowIds.has(row.id))})) : [{key:null,rows:shownRows}]
   const exportCurrentView = (format:'csv'|'xlsx') => {
     const safeName=`${app.name}-${view.name}`.replace(/[\\/:*?"<>|\u0000-\u001f]/g,'-').slice(0,120)||'records'
-    const exportRows = view.groupBy ? (view.lanes || []).flatMap(lane => filterRows(lane.rows)) : shownRows
+    const exportRows = groupedRowIds ? shownGroups.flatMap(group => group.rows) : shownRows
     const formatCell=(column: {id:string;name:string},_value:unknown,row: Row)=>{
       const source=table.columns.find(item=>item.id===column.id)
       return source?displayCellText(source,row.values[source.id]):''
     }
     // The serializers read timestamps from the Row object before calling
     // formatCell. Give visible timestamps the same display values as the table.
-    let exportDateFormatter: Intl.DateTimeFormat | undefined
     const rowsWithDisplayedSystemColumns=exportRows.map(row=>{
       const displayed={...row}
       for(const column of displayColumns){
         if(!isSystemColumn(column.id)||column.id==='$row.id')continue
-        exportDateFormatter??=systemDateFormatter()
-        const value=systemCellText(row,column.id,exportDateFormatter)
+        const value=systemCellText(row,column.id,gridDateFormatter)
         if(column.id==='$row.createdAt')displayed.createdAt=value
         else if(column.id==='$row.updatedAt')displayed.updatedAt=value
       }
@@ -804,7 +803,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
               <tr>{displayColumns.map((c) => <th key={c.id} aria-sort={view.sort===c.id?'ascending':view.sort===`-${c.id}`?'descending':'none'}><button className="hx-column-sort" disabled={!canEditView||busy!==null} aria-label={`${c.name}で${view.sort===c.id?'降順に並べ替え':view.sort===`-${c.id}`?'並べ替えを解除':'昇順に並べ替え'}`} onClick={()=>void act('sort',()=>saveView({sort:nextColumnSort(view.sort,c.id)}))}>{c.name}<Icon name={view.sort===c.id?'arrow-up':view.sort===`-${c.id}`?'arrow-down':'sort'} size={12}/></button><ColumnResize name={c.name} width={tableSizing.widths[c.id]} save={width=>act('layout',()=>savePersonal({...personal,layouts:{...personal.layouts,[view.id]:{...personal.layouts[view.id],hidden:layout.hidden,order:orderedColumns.map(c=>c.id),widths:{...layout?.widths,[c.id]:width}}}}))}/></th>)}</tr>
             </thead>
             <tbody>
-              {(groupedRowIds ? (view.lanes || []).map(lane => ({...lane, rows: lane.rows.filter(row => groupedRowIds.has(row.id))})) : [{key:null,rows:shownRows}]).map((group,groupIndex)=><React.Fragment key={group.key ?? groupIndex}>
+              {shownGroups.map((group,groupIndex)=><React.Fragment key={group.key ?? groupIndex}>
               {view.groupBy && <tr className="hx-table-group"><th colSpan={displayColumns.length}>{group.key ?? '未設定'} <span className="hx-count">{group.rows.length}</span></th></tr>}
               {group.rows.map((row) => (
                 <tr key={row.id} data-row={row.id}>

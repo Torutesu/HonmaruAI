@@ -393,11 +393,16 @@ test.each([false,true])('Data Viewer exports the searched view rows with relatio
  download.mockRestore();downloadExcel.mockRestore()
 })
 
-test('Data Viewer exports enabled system columns using their displayed values in CSV and Excel',async()=>{
+test.each([false,true])('Data Viewer exports visible timestamps after a time zone change (grouped: %s)',async grouped=>{
  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'})
  const download=vi.spyOn(csvExport,'downloadCsv').mockImplementation(()=>{}),downloadExcel=vi.spyOn(csvExport,'downloadXlsx').mockImplementation(()=>{})
  const row={id:'ID-ABC-123',values:{title:'Alpha'},createdAt:'2026-10-09T08:07:06Z',updatedAt:'2026-10-12T11:10:09Z'}
- const view={id:'all',type:'table',name:'All records',rows:[row]}
+ const view={id:'all',type:'table',name:'All records',rows:[row],...(grouped?{groupBy:'title',lanes:[{key:'Alpha',rows:[row]}]}:{})}
+ const DateTimeFormat=Intl.DateTimeFormat
+ let timeZone='UTC'
+ const formatter=vi.spyOn(Intl,'DateTimeFormat').mockImplementation(function(locale,options){
+  return new DateTimeFormat(locale,{...options,timeZone})
+ })
  state.api={
   app:vi.fn().mockResolvedValue({app:{id:'tasks',name:'Tasks',description:'',icon:'grid',tableId:'tasks',version:1,channels:[],definition:{views:[view]}},table:{id:'tasks',name:'Tasks',columns:[{id:'title',name:'Title',type:'text'}]},rows:[row],views:[view],canCustomize:false}),
   personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'all',views:[],computed:[],layouts:{}}),
@@ -411,18 +416,18 @@ test('Data Viewer exports enabled system columns using their displayed values in
  expect(state.api.savePersonalViews).toHaveBeenCalledWith('tasks',expect.objectContaining({layouts:expect.objectContaining({all:expect.objectContaining({hidden:[]})})}))
  const openMenu=()=>act(()=>tree!.root.findAllByType('button').find(node=>node.props['aria-label']==='More data viewer actions'||node.props['aria-label']==='その他のデータビューアー操作')!.props.onClick())
  const menuItem=(index:number)=>tree!.root.findAllByProps({role:'menuitem'})[index]
+ const created=systemCellText(row,'$row.createdAt'),updated=systemCellText(row,'$row.updatedAt')
+ act(()=>tree!.root.findAllByType('input').find(node=>node.props.type==='search')!.props.onChange({target:{value:created}}))
  const exportFromMenu=(index:number)=>{
   openMenu()
-  const formatter=vi.spyOn(Intl,'DateTimeFormat')
-  try {
-   act(()=>menuItem(index).props.onClick())
-   expect(formatter).toHaveBeenCalledOnce()
-  } finally {
-   formatter.mockRestore()
-  }
+  expect(tree!.root.findAllByType('tr').flatMap(tr=>tr.props['data-row']||[])).toEqual([row.id])
+  timeZone='Asia/Tokyo'
+  formatter.mockClear()
+  act(()=>menuItem(index).props.onClick())
+  timeZone='UTC'
+  expect(formatter).not.toHaveBeenCalled()
  }
  exportFromMenu(0)
- const created=systemCellText(row,'$row.createdAt'),updated=systemCellText(row,'$row.updatedAt')
  expect(download).toHaveBeenCalledOnce()
  expect(download.mock.calls[0][1]).toBe(`"Title","ID","作成日時","更新日時"\r\n"Alpha","ID-ABC-123","${created}","${updated}"`)
  expect(download.mock.calls[0][1]).not.toContain(row.createdAt)
@@ -430,6 +435,7 @@ test('Data Viewer exports enabled system columns using their displayed values in
  const workbook=new TextDecoder().decode(downloadExcel.mock.calls[0][1])
  expect(workbook).toContain('ID-ABC-123');expect(workbook).toContain(created);expect(workbook).toContain(updated)
  expect(workbook).not.toContain(row.createdAt)
+ formatter.mockRestore()
  download.mockRestore();downloadExcel.mockRestore()
 })
 
