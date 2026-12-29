@@ -206,21 +206,45 @@ export function splitMentions(text: string): Array<{ text: string; mention: bool
 /// rather than dressed up as a mention that reaches no one. "@hayaoに" is
 /// "@hayao": the particle goes with the name.
 export type MentionKind = 'ai' | 'person' | 'group' | 'agent'
-export function mentionKind(token: string, list: Mentionable[]): MentionKind | null {
+type ResolvedMention = { kind: MentionKind; target?: Mentionable }
+
+function resolveMention(token: string, find: (name: string) => Mentionable | undefined): ResolvedMention | null {
   const raw = token.replace(/^[@＠]/, '')
   // Everyone in the conversation: drawn like a group.
-  if (broadcastOf(raw)) return 'group'
+  if (broadcastOf(raw)) return { kind: 'group' }
   for (const want of wantsOf(raw)) {
-    if (want === 'ai') return 'ai'
-    const hit = list.find((mem) => namesOf(mem).includes(want))
-    if (hit) {
-      if (hit.ref === '__ai') return 'ai'
-      if (hit.ref.startsWith('group:')) return 'group'
-      if (hit.ref.startsWith('agent:')) return 'agent'
-      return 'person'
-    }
+    if (want === 'ai') return { kind: 'ai' }
+    const target = find(want)
+    if (!target) continue
+    if (target.ref === '__ai') return { kind: 'ai', target }
+    if (target.ref.startsWith('group:')) return { kind: 'group', target }
+    if (target.ref.startsWith('agent:')) return { kind: 'agent', target }
+    return { kind: 'person', target }
   }
   return null
+}
+
+export function mentionKind(token: string, list: Mentionable[]): MentionKind | null {
+  return resolveMention(token, (name) => list.find((mem) => namesOf(mem).includes(name)))?.kind ?? null
+}
+
+/// Resolve many tokens against the same roster. Replace the resolver when the roster changes.
+export function createMentionResolver(list: readonly Mentionable[]): (token: string) => ResolvedMention | null {
+  let byName: Map<string, Mentionable> | undefined
+  const find = (name: string) => {
+    // Link-only messages and broadcasts never need the index.
+    if (!byName) {
+      byName = new Map()
+      for (const member of list) {
+        for (const key of namesOf(member)) {
+          // A duplicate name still reaches the first matching roster entry.
+          if (!byName.has(key)) byName.set(key, member)
+        }
+      }
+    }
+    return byName.get(name)
+  }
+  return (token) => resolveMention(token, find)
 }
 
 /// Whom an `@token` names, as the entry in the list — for a client that

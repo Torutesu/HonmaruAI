@@ -53,24 +53,44 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const generation = useRef(0)
+  const focused = useRef(false)
+  const selectedThread = useRef<string | null>(null)
+  const pendingRead = useRef<AbortController | null>(null)
   const bottom = useSafeAreaInsets().bottom
   const title = name ? (channel.startsWith('b:') ? '# ' : '') + name : channel
-  const change = (id: string | null) => {
+
+  // Keep the generation check for transports that still finish after abort.
+  const cancelRead = useCallback(() => {
     generation.current++
+    pendingRead.current?.abort()
+    pendingRead.current = null
+  }, [])
+
+  const change = (id: string | null) => {
+    selectedThread.current = id
+    cancelRead()
     setMessages([]); setLoading(true); setMore(false); setAction(undefined); setThread(id)
   }
 
   const load = useCallback(async (before?: ChatMessage) => {
-    const request = ++generation.current
+    if (!focused.current || thread !== selectedThread.current) return
+    cancelRead()
+    const request = generation.current
+    const controller = new AbortController()
+    pendingRead.current = controller
     setLoading(true); setError('')
     const scope = { orgId: here, channel }
     try {
       let page: ChatMessage[], older = false
       if (thread) {
-        const result = await api.request<{ parent: ChatMessage; replies: ChatMessage[] }>('/channels/thread', { query: { ...scope, messageId: thread } })
+        const result = await api.request<{ parent: ChatMessage; replies: ChatMessage[] }>('/channels/thread', {
+          signal: controller.signal,
+          query: { ...scope, messageId: thread },
+        })
         page = [result.parent, ...result.replies]
       } else {
         const result = await api.request<{ messages: ChatMessage[]; more: boolean }>('/channels/messages', {
+          signal: controller.signal,
           query: { ...scope, before: before?.createdAt, beforeId: before?.id },
         })
         page = result.messages
@@ -83,14 +103,24 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
       if (!before && at) void api.request('/channels/read', { method: 'POST', body: { ...scope, thread, at } }).catch(() => {})
     } catch (e) {
       if (request === generation.current) setError(e instanceof Error ? e.message : 'Cannot open conversation.')
-    } finally { if (request === generation.current) setLoading(false) }
-  }, [api, here, channel, thread])
+    } finally {
+      if (request === generation.current) {
+        pendingRead.current = null
+        setLoading(false)
+      }
+    }
+  }, [api, here, channel, thread, cancelRead])
 
   useFocusEffect(useCallback(() => {
+    focused.current = true
     void load()
     const sub = AppState.addEventListener('change', s => { if (s === 'active') void load() })
-    return () => { generation.current++; sub.remove() }
-  }, [load]))
+    return () => {
+      focused.current = false
+      cancelRead()
+      sub.remove()
+    }
+  }, [load, cancelRead]))
 
   return (
     <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined} keyboardVerticalOffset={90}>
