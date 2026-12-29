@@ -333,6 +333,33 @@ describe('the offline shell', () => {
     expect(requested.sort()).toEqual(['/', ...Object.keys(assets).map(path => path === entry ? module : path)].sort())
   })
 
+  it.each(['ready', 'interrupted', 'private', 'rollback'])('refreshes only the public root after a room link (%s)', async state => {
+    const room = '/c/b%3Akitchen?org=fixture'
+    const fresh = built.replace(entry, '/assets/index-new.js')
+    const fetch = vi.fn(async (req: { url: string }) => {
+      const url = new URL(req.url)
+      if (url.pathname !== '/' && !url.pathname.startsWith('/assets/')) return page(fresh + 'private query', room)
+      if (url.pathname === '/') {
+        const root = page(state === 'rollback' ? built : fresh)
+        if (state === 'private') root.headers.set('cache-control', 'private')
+        return root
+      }
+      if (state === 'interrupted') throw new Error('offline')
+      return assets[entry].clone()
+    })
+    const cached = warmed()
+    if (state === 'rollback') {
+      cached['honmaru-shell-v3']['/__honmaru_cached_document__'] = page(fresh)
+      cached['honmaru-shell-v3']['/assets/index-new.js'] = assets[entry].clone()
+    }
+    const w = worker({ cached, fetch })
+    expect(await (await w.navigate(room)).text()).toBe(fresh + 'private query')
+    expect(await w.cachedResponse(room)).toBeUndefined()
+    expect(fetch.mock.calls[1]?.[0]).toMatchObject({ url: 'https://app.example/', credentials: 'omit', referrer: '' })
+    fetch.mockRejectedValue(new Error('offline'))
+    expect(await (await w.navigate('/')).text()).toBe(state === 'ready' ? fresh : built)
+  })
+
   it('requires an executable module entry instead of a preload alone', async () => {
     const html = built.replace(`<script type="module" src="${entry}"></script>`, `<link rel="modulepreload" href="${entry}">`)
     const w = worker({ fetch: async req => {

@@ -153,15 +153,22 @@ async function seedFreshInstallation(cache) {
   // The first page was loaded without a worker. Use the public root even
   // when that page was opened with a query or at a different path.
   if (self.registration.active || await cachedAppDocument(cache)) return
+  return refreshPublicRoot(cache, 0)
+}
+
+async function refreshPublicRoot(cache, version, navigation) {
   const request = new Request(new URL('/', self.location.origin), {
+    referrer: '', signal: navigation,
     credentials: 'omit', cache: 'no-store', redirect: 'error', headers: { accept: 'text/html' },
   })
   const { signal, stop } = requestDeadline(request, 2500)
   try {
     const document = await fetch(request, { signal })
     const assets = await shellAssets(document)
+    if (!assets || signal.aborted || version < latestOriginResponse) return
+    latestOriginResponse = version
     // The first page may already have downloaded the versioned assets.
-    await refreshShell(cache, document, assets, 0, signal, { cache: 'force-cache', credentials: 'omit' })
+    await refreshShell(cache, document, assets, version, signal, { cache: 'force-cache', credentials: 'omit', referrer: '' })
   } finally {
     stop()
   }
@@ -213,7 +220,11 @@ function serveNavigation(event, url) {
   // Reloads must reach the origin, including the reload after a lazy chunk
   // disappears from a previous deploy.
   const fastShell = app && req.cache === 'default' && !req.headers.has('cache-control') && !req.headers.has('pragma')
-  const version = app ? ++nextNavigation : 0
+  // Shared links stay network-first. Never persist their HTML or forward
+  // their query, cookies or referrer to the public shell request.
+  const shared = publicRequest && topLevel && !app &&
+    (url.pathname.startsWith('/c/') || url.pathname === '/' || url.pathname === '/index.html')
+  const version = app || shared ? ++nextNavigation : 0
   const cache = caches.open(SHELL).catch(() => null)
   // Keep the deadline through the background refresh, including response
   // bodies and any missing assets fetched for the new shell.
@@ -250,6 +261,12 @@ function serveNavigation(event, url) {
     return document
   }).finally(() => clearTimeout(grace)))
   event.waitUntil(network.then(async document => {
+    if (shared && document.status === 200 && !document.redirected &&
+        /^text\/html(?:;|$)/i.test(document.headers.get('content-type') || '')) {
+      const store = await cache
+      if (store && !signal.aborted) await refreshPublicRoot(store, version, signal)
+      return
+    }
     const cacheable = publicRequest && canSaveDocument(document)
     const copy = cacheable && (app || isInfoAddress(url)) ? document.clone() : null
     // Wait for the full app document before letting it supersede a pending publication.
