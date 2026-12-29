@@ -1,3 +1,4 @@
+import { sqlBatches } from "./sqlBatches.js";
 import { reset, env } from "cloudflare:test";
 import { beforeEach } from "vitest";
 import workflowRuntimeSql from "../workflow-runtime.sql?raw";
@@ -13,20 +14,7 @@ import workflowRevisionSql from "../workflow-revisions.sql?raw";
 // test file's own beforeEach, so seeds still apply on top.
 beforeEach(async () => {
   await reset();
-  // The cumulative schema is too large for D1's single-statement limit. Keep
-  // each exec below that limit while avoiding hundreds of round trips.
-  let schemaBatch = [];
-  let schemaBatchSize = 0;
-  for (const sql of sqlStatements(schemaSql)) {
-    if (schemaBatch.length && schemaBatchSize + sql.length > 48_000) {
-      await env.DB.exec(`${schemaBatch.join("; ")};`.replace(/\n/g, " "));
-      schemaBatch = [];
-      schemaBatchSize = 0;
-    }
-    schemaBatch.push(sql);
-    schemaBatchSize += sql.length + 2;
-  }
-  if (schemaBatch.length) await env.DB.exec(`${schemaBatch.join("; ")};`.replace(/\n/g, " "));
+  for (const batch of schemaBatches) await env.DB.exec(batch);
   for (const sql of workflowWebhookColumns) {
     if (sql.startsWith('ALTER TABLE ')) await applyTestColumn(sql);
     else await env.DB.exec(sql);
@@ -41,11 +29,7 @@ beforeEach(async () => {
   await env.DB.exec(workspaceFilesSql.replace(/\n/g, " "));
   await env.DB.exec(workflowRuntimeSql.replace(/\n/g, " "));
   await env.DB.exec(workflowRevisionSql.replace(/\n/g, " "));
-  // Create migration-owned tables before post-schema indexes and backfills.
-  for (const sql of externalCollaboratorTables) await env.DB.exec(sql);
-  // Apply idempotent post-schema indexes, data backfills, and triggers just
-  // as deploy does, after columns already exist on the fresh test schema.
-  for (const sql of migrationStatements) await env.DB.exec(sql);
+  for (const batch of migrationBatches) await env.DB.exec(batch);
 });
 
 async function applyTestColumn(sql) {
@@ -144,19 +128,8 @@ env.DB.exec = async (source) => {
   if (typeof source !== "string" || source.length <= 48_000) return rawDbExec(source);
   const statements = sqlStatements(source);
   if (statements.length <= 1) return rawDbExec(source);
-  let batch = [];
-  let batchSize = 0;
   let result;
-  for (const sql of statements) {
-    if (batch.length && batchSize + sql.length > 48_000) {
-      result = await rawDbExec(`${batch.join("; ")};`.replace(/\n/g, " "));
-      batch = [];
-      batchSize = 0;
-    }
-    batch.push(sql);
-    batchSize += sql.length + 2;
-  }
-  if (batch.length) result = await rawDbExec(`${batch.join("; ")};`.replace(/\n/g, " "));
+  for (const batch of sqlBatches(statements)) result = await rawDbExec(batch);
   return result;
 };
 
@@ -165,3 +138,8 @@ env.DB.exec = async (source) => {
 // migration indexes/backfills in the test bootstrap.
 const externalCollaboratorTables = migrationsSql.split("\n").filter((line) =>
   /^CREATE TABLE IF NOT EXISTS hx_external_(?:resource_grants|thread_send_requests|thread_invites|app_invites|app_send_requests|thread_link_shares|thread_link_redemptions|file_link_shares|file_link_redemptions|app_link_shares|app_link_redemptions) /.test(line));
+
+// Reuse only SQL text within a file. Every test still resets storage and
+// rebuilds the database, with grant tables before their indexes and backfills.
+const schemaBatches = sqlBatches(sqlStatements(schemaSql));
+const migrationBatches = sqlBatches([...externalCollaboratorTables, ...migrationStatements]);

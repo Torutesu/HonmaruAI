@@ -49,7 +49,13 @@ export const ReportDoc: React.FC<{ report: Report; title: string }> = ({ report,
     if (!node) return
     const root = document.createElement('div')
     root.className = 'print-root'
-    root.appendChild(node.cloneNode(true))
+    const reportCopy = node.cloneNode(true) as HTMLDivElement
+    // A CSS-hidden duplicate can still be announced on a skipped feed page.
+    const heading = document.createElement('h1')
+    heading.className = 'report-print-title'
+    heading.textContent = title
+    reportCopy.prepend(heading)
+    root.appendChild(reportCopy)
     document.body.appendChild(root)
     document.body.classList.add('printing-report')
     const before = document.title
@@ -72,7 +78,6 @@ export const ReportDoc: React.FC<{ report: Report; title: string }> = ({ report,
   return (
     <section className="report" aria-label={t('Report')}>
       <div className="report-doc" ref={doc}>
-        <h1 className="report-print-title">{title}</h1>
         <div className="report-meta">
           {report.schedule}
           {when && <> · {when}</>}

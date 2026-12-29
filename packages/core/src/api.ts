@@ -46,14 +46,24 @@ export class Api {
     this.doFetch = options.fetch || ((...args) => fetch(...args))
   }
 
-  async request<T>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string | number | undefined | null> } = {}): Promise<T> {
+  async request<T>(path: string, init: {
+    method?: string
+    body?: unknown
+    query?: Record<string, string | number | undefined | null>
+    signal?: AbortSignal
+  } = {}): Promise<T> {
     const q = Object.entries(init.query || {}).filter(([, v]) => v !== undefined && v !== null)
     const url = `${this.base}${path}${q.length ? `?${new URLSearchParams(q.map(([k, v]) => [k, String(v)])).toString()}` : ''}`
     const headers: Record<string, string> = {}
     if (init.body !== undefined) headers['content-type'] = 'application/json'
     const token = this.token()
     if (token) headers['x-session-token'] = token
-    const res = await this.doFetch(url, { method: init.method || 'GET', headers, body: init.body === undefined ? undefined : JSON.stringify(init.body) })
+    const res = await this.doFetch(url, {
+      method: init.method || 'GET',
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      ...(init.signal ? { signal: init.signal } : {}),
+    })
     const text = await res.text()
     let data: unknown = null
     try { data = text ? JSON.parse(text) : null } catch { data = null }

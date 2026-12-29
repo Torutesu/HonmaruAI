@@ -146,6 +146,26 @@ describe('viewer reply excerpts (#522)', () => {
 
 
 describe('authoritative reference refresh ordering', () => {
+  it('keeps pending reads independent of the accumulated event map', () => {
+    const reads = new ReferenceReads()
+    for (const id of ['first', 'second']) reads.receive(msg({ id }))
+    expect(Object.values(reads.begin())).toEqual([expect.any(Number), expect.any(Number)])
+  })
+  it('protects edits only from reads already pending when the event arrives', () => {
+    const reads = new ReferenceReads()
+    const source = msg({ body: 'original' })
+    const reply = (quoted: ChannelMessage) => msg({ id: 'reply', replyTo: quoteOf(quoted) })
+    reads.begin() // A dropped read never applies.
+    const older = reads.begin()
+    reads.receive({ ...source, body: 'live edit' })
+    const newer = reads.begin()
+
+    reads.apply(older, [reply(source)])
+    const key = `${source.channel}:${source.id}`
+    expect(reads.sources.get(key)?.body).toBe('live edit')
+    reads.apply(newer, [reply({ ...source, body: 'server edit' })])
+    expect(reads.sources.get(key)?.body).toBe('server edit')
+  })
   it('replaces event A with current server B after a reconnect, including unloaded wire sources', () => {
     const a = msg({ body: 'A' })
     const b = msg({ body: 'B' })
