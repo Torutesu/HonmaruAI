@@ -85,7 +85,8 @@ export function mergeLatestMessages(current: ChannelMessage[], page: ChannelMess
     if (m.createdAt < page[0].createdAt) merged.set(m.id, m)
   }
   for (const m of page) merged.set(m.id, reconcileMessage(now.get(m.id), m))
-  for (const m of current) if (isTemp(m) || baseline.get(m.id) !== m) merged.set(m.id, m)
+  // A live change can carry older content than the page we just fetched.
+  for (const m of current) if (isTemp(m) || baseline.get(m.id) !== m) merged.set(m.id, reconcileMessage(merged.get(m.id), m))
   for (const m of before) if (!now.has(m.id)) merged.delete(m.id)
   return [...merged.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 }
