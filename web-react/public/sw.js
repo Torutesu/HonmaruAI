@@ -259,8 +259,7 @@ async function offlineDocument(req, url, cache) {
   req.signal?.throwIfAborted()
   const document = await cache.then(async store => {
     if (!store || hasSessionHeaders(req)) return null
-    const own = isInfoAddress(url) ? await store.match(req) : null
-    if (own) return own
+    if (isInfoAddress(url)) return store.match(req)
     // HTML and assets can fail independently. After the document deadline,
     // give the browser a usable shell if an evicted file can still be fetched.
     const repair = requestDeadline(req, 1500)
@@ -314,7 +313,7 @@ function serveNavigation(event, url) {
   const cache = caches.open(SHELL).catch(() => null)
   // Keep the deadline through the background refresh, including response
   // bodies and any missing assets fetched for the new shell.
-  const { signal, stop } = requestDeadline(req, navigator.onLine === false ? 8000 : 30000)
+  const { signal, stop } = requestDeadline(req, navigator.onLine === false ? 8000 : 10000)
   const cancelled = new Promise((_, reject) => {
     if (signal.aborted) reject(signal.reason)
     else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
@@ -323,15 +322,24 @@ function serveNavigation(event, url) {
   // a login challenge, and identical pending cache reads serialize tabs.
   const options = fastShell ? { signal, cache: 'no-store' } : { signal }
   const network = Promise.race([fetch(req, options), cancelled])
-  // A timeout or broken connection can hide a login or denial. Until
-  // the public shell identifies itself, only an offline browser may replay it.
-  const unavailable = () => navigator.onLine === false ? offlineDocument(req, url, cache) : retryDocument()
+  // A rejected fetch can signal a lost connection while the browser still
+  // reports online. Our own deadline is different: a login or denial may
+  // still be pending. Never treat an aborted request as a network failure.
+  const unavailable = error => {
+    const disconnected = error instanceof TypeError && !signal.aborted
+    const recoverable = app || url.pathname.startsWith('/c/') || isInfoAddress(url)
+    if (publicRequest && topLevel && (navigator.onLine === false || (disconnected && recoverable))) {
+      return offlineDocument(req, url, cache)
+    }
+    return retryDocument()
+  }
   const response = network.then(async document => {
     if (!fastShell || !canSaveDocument(document)) return document
     try {
       if (!await hasShellPrefix(document)) return document
     } catch {
-      return unavailable()
+      // An interrupted prefix may belong to a login page.
+      return retryDocument()
     }
     const full = document.clone().arrayBuffer().then(() => document, () => offlineDocument(req, url, cache))
     let grace

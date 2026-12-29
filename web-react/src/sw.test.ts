@@ -639,20 +639,44 @@ describe('the offline shell', () => {
     expect(await response).toBe(login)
   })
 
-  it.each(['timeout', 'disconnect', 'truncated prefix'])('offers retry before a confirmed shell while online (%s)', async reason => {
+  it.each(['/', '/c/room?org=fixture', '/privacy.html'])(
+    'recovers %s on a rejected fetch even when the browser reports online', async path => {
+      const cached = warmed()
+      cached['honmaru-shell-v3']['/privacy.html'] = page(privacyHtml, '/privacy.html')
+      const w = worker({ online: true, cached, fetch: async () => { throw new TypeError('connection reset') } })
+      expect(await (await w.navigate(path)).text()).toBe(path === '/privacy.html' ? privacyHtml : built)
+    },
+  )
+
+  it.each([
+    { path: '/auth/callback' }, { path: '/support' }, { path: '/', destination: 'iframe' },
+    { path: '/', headers: new Headers({ authorization: 'Bearer fixture' }) },
+    { path: '/', headers: new Headers({ 'x-session-token': 'fixture' }) },
+  ])('does not recover the workspace after a failed protected or unrelated request %o', async ({ path, ...options }) => {
+    const w = worker({ online: true, cached: warmed(), fetch: async () => { throw new TypeError('connection reset') } })
+    expect((await w.startNavigation(path, options).response).status).toBe(503)
+  })
+
+  it('offers retry at the online deadline without exposing the cached workspace', async () => {
     vi.useFakeTimers()
-    const w = worker({ online: true, cached: warmed(), fetch: async () => {
-      if (reason === 'timeout') return new Promise<Response>(() => {})
-      if (reason === 'disconnect') throw new Error('connection reset')
-      return page(new ReadableStream({ start(controller) {
+    const w = worker({ online: true, cached: warmed(), fetch: (_req, options) => new Promise((_resolve, reject) => {
+      options?.signal.addEventListener('abort', () => reject(options.signal.reason))
+    }) })
+    const { response } = w.startNavigation('/')
+    const answered = vi.fn()
+    void response.then(answered)
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(answered).toHaveBeenCalledTimes(1)
+    expect((await response).status).toBe(503)
+  })
+
+  it('offers retry if an online response breaks before the app marker', async () => {
+    const w = worker({ online: true, cached: warmed(), fetch: async () =>
+      page(new ReadableStream({ start(controller) {
         controller.enqueue(new TextEncoder().encode(indexHtml.slice(0, 18)))
         controller.error(new Error('truncated response'))
-      } }))
-    } })
-    const { response } = w.startNavigation('/')
-    const result = expect(response.then(res => res.status)).resolves.toBe(503)
-    await vi.advanceTimersByTimeAsync(30001)
-    await result
+      } })) })
+    expect((await w.startNavigation('/').response).status).toBe(503)
   })
 
   it('keeps offline launch and waits for the document deadline without headers', async () => {
