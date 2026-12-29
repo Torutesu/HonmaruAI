@@ -1880,6 +1880,70 @@ test("file export polls a local temporary artifact, checks origin/size/hash, and
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test("file export looks up the exact source version with one history request", async (t) => {
+  const fileId = "source-1";
+  const highestVersion = Number.MAX_SAFE_INTEGER;
+  const content = { kind: "content", purged: false, contentType: "text/markdown", size: 20 };
+  const versions = Array.from({ length: 240 }, (_, index) => ({ ...content, version: 240 - index }))
+    .filter(({ version }) => version !== 20);
+  versions.find(({ version }) => version === 18).kind = "deleted";
+  versions.find(({ version }) => version === 19).purged = true;
+  const unavailable = /The requested source version is unavailable or purged/;
+  for (const [label, options] of Object.entries({
+    historical: { version: 17, before: 18 },
+    oldest: { version: 1, before: 2 },
+    "gap with an older version": { version: 20, before: 21, error: unavailable },
+    deleted: { version: 18, before: 19, error: unavailable },
+    purged: { version: 19, before: 20, error: unavailable },
+    "last safe cursor": { version: highestVersion - 1, before: highestVersion },
+    "largest safe version": { version: highestVersion },
+    "latest with intervening uploads": { sourceVersion: 118, before: 119 },
+    "access revoked on history read": { version: 17, before: 18, status: 403, error: /workspace policy denied/ },
+    "malformed history response": { version: 17, before: 18, malformed: true, error: /invalid file history/ },
+  })) {
+    await t.test(label, async () => {
+      const { version, before, sourceVersion = version, status, malformed, error } = options;
+      const historyCalls = [], exportCalls = [];
+      const history = sourceVersion >= highestVersion - 1 ? [
+        { ...content, version: highestVersion }, { ...content, version: highestVersion - 1 }, ...versions,
+      ] : versions;
+      const fetcher = async (_url, init) => {
+        assert.equal(init.headers.authorization, `Bearer ${token}`);
+        const { id, params: { name, arguments: args } } = JSON.parse(init.body);
+        let structuredContent;
+        if (name === "get_workspace_file") {
+          structuredContent = { file: { id: fileId, scope: "workspace", path: "source.md", version: version === undefined ? sourceVersion : history[0].version, size: 20 } };
+        } else if (name === "list_file_versions") {
+          historyCalls.push(args);
+          if (status) return new Response(null, { status });
+          structuredContent = malformed ? {} : {
+            versions: history.filter(item => args.before === undefined || item.version < args.before).slice(0, args.limit),
+          };
+        } else if (name === "create_document_export") {
+          exportCalls.push(args.version);
+          structuredContent = { job: { id: "job-1", status: "queued" } };
+        } else {
+          assert.equal(name, "get_document_export");
+          structuredContent = { job: { id: "job-1", status: "succeeded", fileId: "result", version: 1, path: "result.pdf" } };
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { structuredContent } }));
+      };
+      const stdout = output(), stderr = output();
+      const argv = ["workspace", "file", "export", fileId, "--format", "pdf", "--gateway-id", "node-1", "--dest", "/workspace/shared/result.pdf"];
+      if (version !== undefined) argv.push("--version", String(version));
+      const code = await runCli(argv, {
+        env: { HONMARU_API_URL: "https://api.example.com", HONMARU_API_TOKEN: token },
+        fetcher, stdout: stdout.stream, stderr: stderr.stream,
+      });
+      assert.equal(code, error ? 1 : 0, stderr.read());
+      assert.deepEqual(exportCalls, error ? [] : [sourceVersion]);
+      if (error) assert.match(stderr.read(), error);
+      else assert.equal(JSON.parse(stdout.read()).sourceVersion, sourceVersion);
+      assert.deepEqual(historyCalls, [before === undefined ? { fileId, limit: 100 } : { fileId, before, limit: 1 }]);
+    });
+  }
+});
+
 test("file export publishes to the requested Workspace destination and default output prints a temporary URL", async () => {
   const requests = [];
   let localUrlCalls = 0;
