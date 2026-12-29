@@ -6228,6 +6228,7 @@ export const ClassicList: React.FC<Props> = ({
     }
     return byView
   }, [showPhoneDms, members])
+  const phoneDmOrigin = useRef<HTMLButtonElement | null>(null)
   const phoneDmActions = useRef({ choose, prefetchConversation })
   useLayoutEffect(() => {
     phoneDmActions.current = { choose, prefetchConversation }
@@ -6247,7 +6248,10 @@ export const ClassicList: React.FC<Props> = ({
     const said = a ? `${a.lastBy === 'me' ? `${dmYou}: ` : ''}${a.last ? shownBody(a.last).text.replace(/\s+/g, ' ').slice(0, 120) : translateOff ? (a.originalPreview ?? '') : a.preview}` : th.latest ? titleOf(th.latest) : (th.app === 'ai' ? dmAiPrompt : th.kind === 'agent' ? `@${th.agent?.handle || ''}` : dmGreeting)
     return (
       <li key={th.key}>
-        <button type="button" className={`cl-dm${th.unread || th.fresh ? ' unread' : ''}`} onClick={() => phoneDmActions.current.choose(th.key)} onPointerEnter={() => phoneDmActions.current.prefetchConversation(th.view)} onFocus={() => phoneDmActions.current.prefetchConversation(th.view)}>
+        <button type="button" className={`cl-dm${th.unread || th.fresh ? ' unread' : ''}`} onClick={event => {
+          phoneDmOrigin.current = event.detail === 0 ? event.currentTarget : null
+          phoneDmActions.current.choose(th.key)
+        }} onPointerEnter={() => phoneDmActions.current.prefetchConversation(th.view)} onFocus={() => phoneDmActions.current.prefetchConversation(th.view)}>
           {th.app === 'ai'
             ? <span className="cl-dm-face app" aria-hidden="true"><img src="/icon.svg" alt="" width={40} height={40} /></span>
             : th.kind === 'agent'
@@ -6281,6 +6285,13 @@ export const ClassicList: React.FC<Props> = ({
   )
   const dmUnread = [...people, ...agentConvos].filter((th) => th.unread > 0 || th.fresh).length
   const phoneRoot = !wide && !current && !detail && !thread && !profile
+  useLayoutEffect(() => {
+    if (!showPhoneDms) phoneDmOrigin.current = null
+    if (!phoneRoot) return
+    const origin = phoneDmOrigin.current
+    phoneDmOrigin.current = null
+    if (origin?.isConnected) origin.focus()
+  }, [showPhoneDms, phoneRoot])
   const tabOn = (which: 'home' | 'dms' | 'activity' | 'later') => (activityOpen ? 'activity' : laterOpen ? 'later' : phoneTab) === which
   const openLater = () => { forgetWanted(); setOpenKey(null); setActivityOpen(false); setThreadsOpen(false); setSentOpen(false); setLaterOpen(true); void loadLater() }
   const openThreads = () => { forgetWanted(); setOpenKey(null); setActivityOpen(false); setLaterOpen(false); setSentOpen(false); setThreadsOpen(true); void loadThreads() }

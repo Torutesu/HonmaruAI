@@ -1487,6 +1487,8 @@ body.slk-resizing iframe { pointer-events: none; }
     contain-intrinsic-block-size: auto 64px;
   }
 }
+/* Keep the keyboard ring inside the row's paint containment. */
+.classic.slk.slk .cl-dm:focus-visible { outline: 2px solid var(--signal-blue); outline-offset: -2px; }
 .classic.slk.slk .cl-dm {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 64px; padding: 8px 16px;
   border: none; background: none; cursor: pointer; text-align: left; font: inherit; color: var(--slk-ink);

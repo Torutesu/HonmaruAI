@@ -61,9 +61,12 @@ test('phone DMs reuse row formatting when opening a conversation and refresh whe
     expect(rows().map(row => row.findByType('b').children.join(''))).toEqual(['Your AI', 'Ada', 'Grace'])
     expect(format.mock.calls.some(([value]) => Number(value) === Date.parse(lastAt))).toBe(true)
 
-    await act(async () => rows()[1].props.onClick())
+    const focus = vi.fn()
+    await act(async () => rows()[1].props.onClick({ detail: 0, currentTarget: { isConnected: true, focus } }))
+    expect(focus).not.toHaveBeenCalled()
     format.mockClear()
     await act(async () => root.findAllByProps({ className: 'slk-back' })[0].props.onClick())
+    expect(focus).toHaveBeenCalledOnce()
     expect(format.mock.calls.filter(([value]) => Number(value) === Date.parse(lastAt))).toHaveLength(0)
 
     activity = activity.map(item => item.channel === 'dm:Grace'
