@@ -458,3 +458,29 @@ test('simulated stalled restore with production timers', { skip: !process.env.HO
     })
   }
 })
+
+test('expired credential deletion failure still clears drafts and invalidates the saved token', async t => {
+  const app = mount(t, {
+    fetchPlan: n => n === 1 ? denied(401) : ok('B'),
+    beforeStoreDelete: key => { if (key === tokenKey) throw Error('locked') },
+  })
+  await flush()
+  assert.equal(app.draftClears, 1)
+  assert.equal(app.value.token, null)
+  assert.ok(!app.store.get(tokenKey))
+  await app.value.signIn('B')
+  assert.equal(app.value.me.userId, 'B')
+})
+
+test('Channels can retry a stalled restore without exposing the saved workspace', async t => {
+  const app = mount(t, { fetchPlan: n => n === 1 ? new Promise(() => {}) : ok('B') })
+  await flush()
+  assert.equal(app.value.orgId, null)
+  app.value.retryConfirmation()
+  await flush()
+  assert.equal(app.calls[0].signal.aborted, true)
+  assert.equal(app.value.orgId, 'B')
+  app.value.retryConfirmation()
+  await flush()
+  assert.equal(app.calls.length, 2)
+})

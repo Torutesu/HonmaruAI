@@ -47,6 +47,8 @@ interface SessionValue {
   ready: boolean
   api: Api
   token: string | null
+  isCurrentToken: (token: string | null) => boolean
+  retryConfirmation: () => void
   me: Me | null
   orgId: string | null
   /// `orgId`: where to land — the workspace an invitation just let them into.
@@ -63,6 +65,7 @@ function createSessionClient() {
   return {
     api: new Api({ base: API_BASE, token: () => currentToken }),
     getToken: () => currentToken,
+    isCurrentToken: (token: string | null) => token !== null && token === currentToken,
     setToken: (next: string | null) => { currentToken = next },
   }
 }
@@ -127,8 +130,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         sessionVersion.current += 1
         replaceSession(null)
         await persist(async () => {
-          await SecureStore.deleteItemAsync(TOKEN_KEY)
-          await clearDrafts()
+          // A locked credential must never skip draft cleanup or reject a
+          // background confirmation. Keep later sign-ins behind both writes.
+          await Promise.allSettled([
+            clearDrafts(),
+            SecureStore.deleteItemAsync(TOKEN_KEY)
+              .catch(() => SecureStore.setItemAsync(TOKEN_KEY, '')),
+            SecureStore.deleteItemAsync(ORG_KEY),
+          ])
         })
         return
       }
@@ -188,7 +197,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }
 
   const value: SessionValue = {
-    ready, api, token, me, orgId,
+    ready, api, token, me, orgId, isCurrentToken: client.isCurrentToken,
+    retryConfirmation: () => {
+      if (token && client.getToken() === token && (attempt.current || retryTimer.current !== null)) {
+        resumeConfirmation(sessionVersion.current)
+      }
+    },
     signIn: async (next, landIn) => {
       const version = ++sessionVersion.current
       stopConfirming()

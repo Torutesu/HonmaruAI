@@ -8,6 +8,22 @@ import { useSession } from '../lib/session'
 import { WorkspaceMenu } from '../components/WorkspaceMenu'
 
 export default function Channels() {
+  const { me, orgId, retryConfirmation, signOut } = useSession()
+  const [error, setError] = useState(false)
+  if (!me) return (
+    <View style={styles.footer}>
+      <Text>Connecting to your workspace…</Text>
+      <Pressable accessibilityRole="button" onPress={retryConfirmation}><Text style={styles.link}>Try again</Text></Pressable>
+      <Pressable accessibilityRole="button" onPress={() => { void signOut().catch(() => setError(true)) }}>
+        <Text style={styles.link}>Sign out</Text>
+      </Pressable>
+      {error && <Text style={styles.error}>Could not sign out. Please try again.</Text>}
+    </View>
+  )
+  return <ConfirmedChannels key={JSON.stringify([me.userId, orgId])} />
+}
+
+function ConfirmedChannels() {
   const { api, orgId, signOut } = useSession()
   const requestId = useRef(0)
   const [channels, setChannels] = useState<Business[]>([])
