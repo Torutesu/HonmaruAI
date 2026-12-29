@@ -42,11 +42,11 @@ type Size = { width: number; height: number }
 
 /// A picture's or a video's size, so the message keeps its shape before it
 /// loads.
-async function dimensions(file: File): Promise<Size | null> {
+async function dimensions(file: File, signal: AbortSignal): Promise<Size | null> {
   const kind = mediaKind(file.type, file.name)
   // The upload waits on this, so a video that cannot be measured goes up
   // without a size rather than never going up at all.
-  if (kind === 'video') return videoDimensions(file).catch(() => null)
+  if (kind === 'video') return videoDimensions(file, signal).catch(() => null)
   if (kind !== 'image') return null
   try {
     if (typeof createImageBitmap === 'function') {
@@ -82,18 +82,24 @@ export function shrinkPlan(type: string, bytes: number, size: Size): Size | null
 /// What goes up for a picked file: a large photo redrawn at its plan as a
 /// JPEG, anything else — or anything the browser cannot redraw, or that
 /// would come out no smaller — as it is.
-async function readyToSend(file: File): Promise<{ body: Blob; type: string; name: string; size: Size | null }> {
-  const size = await dimensions(file)
+async function readyToSend(file: File, signal: AbortSignal): Promise<{ body: Blob; type: string; name: string; size: Size | null }> {
+  const size = await dimensions(file, signal)
   const original = { body: file as Blob, type: file.type || 'application/octet-stream', name: file.name || 'file', size }
+  if (signal.aborted) return original
   const plan = size ? shrinkPlan(file.type, file.size, size) : null
   if (!plan || typeof document === 'undefined' || typeof createImageBitmap !== 'function') return original
   try {
     const bmp = await createImageBitmap(file, { imageOrientation: 'from-image', resizeWidth: plan.width, resizeHeight: plan.height, resizeQuality: 'high' })
-    const canvas = document.createElement('canvas')
-    canvas.width = plan.width
-    canvas.height = plan.height
-    canvas.getContext('2d')?.drawImage(bmp, 0, 0, plan.width, plan.height)
-    bmp.close?.()
+    let canvas: HTMLCanvasElement
+    try {
+      if (signal.aborted) return original
+      canvas = document.createElement('canvas')
+      canvas.width = plan.width
+      canvas.height = plan.height
+      canvas.getContext('2d')?.drawImage(bmp, 0, 0, plan.width, plan.height)
+    } finally {
+      bmp.close?.()
+    }
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85))
     if (!blob || blob.size >= file.size) return original
     return { body: blob, type: 'image/jpeg', name: `${(file.name || 'photo').replace(/\.[^.]+$/, '')}.jpg`, size: plan }
@@ -104,13 +110,14 @@ async function readyToSend(file: File): Promise<{ body: Blob; type: string; name
 
 /// A video's size, from its header: the browser reads only as far as that,
 /// and the upload does not wait more than a few seconds for it.
-function videoDimensions(file: File): Promise<Size | null> {
+function videoDimensions(file: File, signal: AbortSignal): Promise<Size | null> {
   if (typeof document === 'undefined') return Promise.resolve(null)
   return new Promise((resolve) => {
     const v = document.createElement('video')
     const src = URL.createObjectURL(file)
     const done = (size: Size | null) => {
       clearTimeout(timer)
+      signal.removeEventListener('abort', cancel)
       v.onloadedmetadata = null
       v.onerror = null
       v.removeAttribute('src')
@@ -118,7 +125,9 @@ function videoDimensions(file: File): Promise<Size | null> {
       URL.revokeObjectURL(src)
       resolve(size)
     }
-    const timer = setTimeout(() => done(null), 3000)
+    const cancel = () => done(null)
+    const timer = setTimeout(cancel, 3000)
+    signal.addEventListener('abort', cancel, { once: true })
     v.muted = true
     v.preload = 'metadata'
     v.onloadedmetadata = () => done(v.videoWidth && v.videoHeight ? { width: v.videoWidth, height: v.videoHeight } : null)
@@ -177,6 +186,7 @@ function recalledUploads(base: string, scope: string): Upload[] {
 export function useUploads(api: { httpBase: string; orgId: string; sessionToken: string }, onProblem: (text: string) => void, scope: string) {
   const t = useT()
   const drafts = useRef(new Map<string, Upload[]>())
+  const transfers = useRef(new Map<string, AbortController>())
   const [, refresh] = React.useReducer(n => n + 1, 0)
   const { httpBase: base, sessionToken: token } = api
   React.useLayoutEffect(() => {
@@ -203,10 +213,16 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
     else drafts.current.delete(scope)
     refresh()
   }, [base, token, scope])
-  useEffect(() => () => {
-    for (const list of drafts.current.values()) for (const i of list) if (i.preview) URL.revokeObjectURL(i.preview)
-    drafts.current.clear()
+  const discard = useCallback((item: Upload) => {
+    const transfer = transfers.current.get(item.key)
+    transfers.current.delete(item.key)
+    transfer?.abort()
+    if (item.preview) URL.revokeObjectURL(item.preview)
   }, [])
+  React.useLayoutEffect(() => () => {
+    for (const list of drafts.current.values()) for (const item of list) discard(item)
+    drafts.current.clear()
+  }, [discard])
   const deadline = Math.min(...items.map(i => i.deadline ?? Infinity))
   useEffect(() => {
     if (!Number.isFinite(deadline)) return
@@ -227,22 +243,31 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
       const key = `${Date.now()}-${Math.random().toString(36).slice(2)}`
       const type = f.type || 'application/octet-stream'
       const up: Upload = { key, name: f.name || 'file', type, size: f.size, preview: mediaKind(type, f.name) === 'image' ? URL.createObjectURL(f) : null, state: 'up' }
+      const transfer = new AbortController()
+      const { signal } = transfer
+      transfers.current.set(key, transfer)
       setItems((prev) => [...prev, up])
       void (async () => {
         try {
-          const ready = await readyToSend(f)
+          const ready = await readyToSend(f, signal)
+          if (signal.aborted) return
           if (ready.body.size > MAX_BYTES) throw new Error(t('{name} is larger than 25 MB.', { name: up.name }))
           const dim = ready.size
           const qs = new URLSearchParams({ orgId: api.orgId, channel, name: ready.name, ...(dim ? { width: String(dim.width), height: String(dim.height) } : {}) })
           const res = await fetch(`${api.httpBase}/channels/files?${qs}`, {
-            method: 'POST', headers: { 'x-session-token': api.sessionToken, 'content-type': ready.type }, body: ready.body,
+            method: 'POST', headers: { 'x-session-token': api.sessionToken, 'content-type': ready.type }, body: ready.body, signal,
           })
+          if (signal.aborted) return
           const data = await res.json().catch(() => ({}))
+          if (signal.aborted) return
           if (!res.ok || !data.file?.id) throw new Error(data.message || '')
           setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'done', file: data.file, deadline: Date.now() + UPLOAD_LIFETIME } : x)))
         } catch (e) {
+          if (signal.aborted) return
           setItems((prev) => prev.map((x) => (x.key === key ? { ...x, state: 'failed' } : x)))
           onProblem((e as Error).message || t('{name} did not upload. Try again.', { name: up.name }))
+        } finally {
+          transfers.current.delete(key)
         }
       })()
     }
@@ -264,16 +289,16 @@ export function useUploads(api: { httpBase: string; orgId: string; sessionToken:
   const remove = useCallback((key: string) => {
     setItems((prev) => {
       const gone = prev.find((x) => x.key === key)
-      if (gone?.preview) URL.revokeObjectURL(gone.preview)
+      if (gone) discard(gone)
       return prev.filter((x) => x.key !== key)
     })
-  }, [setItems])
+  }, [discard, setItems])
   const clear = useCallback((key = scope) => {
-    for (const i of drafts.current.get(key) || []) if (i.preview) URL.revokeObjectURL(i.preview)
+    for (const item of drafts.current.get(key) || []) discard(item)
     drafts.current.delete(key)
     rememberUploads(base, token, key, [])
     refresh()
-  }, [base, token, scope])
+  }, [base, discard, token, scope])
   const ids = items.filter((i) => i.state === 'done' && i.file).map((i) => i.file!.id)
   const busy = items.some((i) => i.state === 'up')
   const invalid = () => items.some(i => i.state === 'failed' || (i.deadline != null && i.deadline <= Date.now()))
