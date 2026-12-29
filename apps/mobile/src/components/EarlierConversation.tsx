@@ -22,27 +22,28 @@ export function EarlierConversation({ here, channel, name }: { here: string; cha
   const [alsoChannel, setAlsoChannel] = useState(false)
   const insets = useSafeAreaInsets()
   // The box's draft: the conversation's, or the open thread's.
-  const box = threadId ? `${channel}#thread:${threadId}` : channel
+  const box = JSON.stringify([channel, threadId])
+  const owner = me?.userId
   // What was half-written here is back in the box, and kept as it changes.
   // Nothing is written until what was kept has been read.
   const draftFor = useRef<string | null>(null)
   useEffect(() => {
     draftFor.current = null
-    if (!here) return
+    if (!here || !owner) return
     const at = `${here}|${box}`
     let live = true
-    void loadDraft(here, box, 'v2').then((kept) => {
+    void loadDraft(here, box, 'v2', owner).then((kept) => {
       if (!live) return
       draftFor.current = at
       setDraft(kept)
       setAlsoChannel(false)
     }).catch(() => { if (live) setDraft('') })
     return () => { live = false }
-  }, [here, box])
+  }, [here, box, owner])
   useEffect(() => {
-    if (!here || draftFor.current !== `${here}|${box}`) return
-    void saveDraft(here, box, draft, 'v2')
-  }, [draft, here, box])
+    if (!here || !owner || draftFor.current !== `${here}|${box}`) return
+    void saveDraft(here, box, draft, 'v2', owner)
+  }, [draft, here, box, owner])
   const shown = useMemo(() => inConversation(state.messages), [state.messages])
   const replies = useMemo(() => replyStats(state.messages), [state.messages])
   const thread = threadId ? threadOf(state.messages, threadId) : null

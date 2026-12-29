@@ -41,7 +41,7 @@ test('starts idle saves on the next microtask and coalesces only waiting snapsho
   const middle = draft.saveDraft('org', 'room', 'superseded')
   const room = draft.saveDraft('org', 'elsewhere', 'other room')
   const org = draft.saveDraft('another-org', 'room', 'other workspace')
-  const legacy = draft.saveDraft('org', 'room', 'other store', 'v2')
+  const legacy = draft.saveDraft('org', 'room', 'other store', 'v2', 'alice')
   const last = draft.saveDraft('org', 'room', 'latest')
   assert.equal(await draft.loadDraft('org', 'room'), 'latest')
   indexRead.resolve()
@@ -53,7 +53,7 @@ test('starts idle saves on the next microtask and coalesces only waiting snapsho
   assert.equal(await restarted.loadDraft('org', 'room'), 'latest')
   assert.equal(await restarted.loadDraft('org', 'elsewhere'), 'other room')
   assert.equal(await restarted.loadDraft('another-org', 'room'), 'other workspace')
-  assert.equal(await restarted.loadDraft('org', 'room', 'v2'), 'other store')
+  assert.equal(await restarted.loadDraft('org', 'room', 'v2', 'alice'), 'other store')
 })
 
 test('keeps clear after send ahead of a later edit that fails to persist', async () => {
@@ -135,28 +135,28 @@ test('sign-out orders old saves, cleanup and new saves even for a reused room ke
 
 test('queued edits after a failed sign-out can recover without reopening old drafts', async () => {
   const { draft, fresh, intercept } = setup()
-  await draft.saveDraft('old-org', 'other room', 'old account text', 'v2')
-  await draft.saveDraft('shared-org', 'room', 'old text in the reused room', 'v2')
+  await draft.saveDraft('old-org', 'other room', 'old account text', 'v2', 'alice')
+  await draft.saveDraft('shared-org', 'room', 'old text in the reused room', 'v2', 'alice')
   intercept((operation) => {
     if (operation !== 'get') throw new Error('storage is temporarily read only')
   })
 
   const clear = draft.clearDrafts()
   const recovered = clear.then(() => intercept(undefined))
-  const first = draft.saveDraft('shared-org', 'room', 'first edit', 'v2')
-  const latest = draft.saveDraft('shared-org', 'room', 'latest edit', 'v2')
-  const newWorkspace = draft.saveDraft('new-org', 'room', 'new workspace edit', 'v2')
+  const first = draft.saveDraft('shared-org', 'room', 'first edit', 'v2', 'alice')
+  const latest = draft.saveDraft('shared-org', 'room', 'latest edit', 'v2', 'alice')
+  const newWorkspace = draft.saveDraft('new-org', 'room', 'new workspace edit', 'v2', 'alice')
   await Promise.all([recovered, first, latest, newWorkspace])
 
   const reopened = fresh()
-  assert.equal(await reopened.loadDraft('old-org', 'other room', 'v2'), '')
-  assert.equal(await reopened.loadDraft('shared-org', 'room', 'v2'), 'latest edit')
-  assert.equal(await reopened.loadDraft('new-org', 'room', 'v2'), 'new workspace edit')
+  assert.equal(await reopened.loadDraft('old-org', 'other room', 'v2', 'alice'), '')
+  assert.equal(await reopened.loadDraft('shared-org', 'room', 'v2', 'alice'), 'latest edit')
+  assert.equal(await reopened.loadDraft('new-org', 'room', 'v2', 'alice'), 'new workspace edit')
 })
 
 test('later edits preserve new drafts when the sign-out retry fails too', async () => {
   const { draft, fresh, intercept } = setup()
-  await draft.saveDraft('old-org', 'room', 'old text', 'v2')
+  await draft.saveDraft('old-org', 'room', 'old text', 'v2', 'alice')
   intercept((operation, key, value) => {
     if (operation === 'delete' || (operation === 'set' && (value === '' || (key === indexKey && value === '[]')))) {
       throw new Error('cleanup unavailable')
@@ -164,14 +164,14 @@ test('later edits preserve new drafts when the sign-out retry fails too', async 
   })
 
   await draft.clearDrafts()
-  await draft.saveDraft('new-org', 'room', 'first new draft', 'v2')
-  assert.equal(await fresh().loadDraft('new-org', 'room', 'v2'), 'first new draft')
+  await draft.saveDraft('new-org', 'room', 'first new draft', 'v2', 'alice')
+  assert.equal(await fresh().loadDraft('new-org', 'room', 'v2', 'alice'), 'first new draft')
 
   intercept(undefined)
-  await draft.saveDraft('other-org', 'room', 'second new draft', 'v2')
+  await draft.saveDraft('other-org', 'room', 'second new draft', 'v2', 'alice')
   const reopened = fresh()
-  assert.equal(await reopened.loadDraft('new-org', 'room', 'v2'), 'first new draft')
-  assert.equal(await reopened.loadDraft('other-org', 'room', 'v2'), 'second new draft')
+  assert.equal(await reopened.loadDraft('new-org', 'room', 'v2', 'alice'), 'first new draft')
+  assert.equal(await reopened.loadDraft('other-org', 'room', 'v2', 'alice'), 'second new draft')
 })
 
 test('a disk read started before sign-out cannot return the previous account’s draft', async () => {
@@ -251,7 +251,7 @@ test('a mixed index preserves its valid draft keys and sign-out touches only dra
 
 test('a cold read distinguishes a temporarily unavailable index from an empty draft', async () => {
   const { draft, fresh, intercept } = setup()
-  await draft.saveDraft('org', 'room', 'kept draft', 'v2')
+  await draft.saveDraft('org', 'room', 'kept draft', 'v2', 'alice')
   let failures = 1
   intercept((operation, key) => {
     if (operation === 'get' && key === indexKey && failures > 0) {
@@ -260,10 +260,10 @@ test('a cold read distinguishes a temporarily unavailable index from an empty dr
     }
   })
 
-  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'kept draft')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'alice'), 'kept draft')
   failures = 2
-  await assert.rejects(fresh().loadDraft('org', 'room', 'v2'), /draft index/)
-  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'kept draft')
+  await assert.rejects(fresh().loadDraft('org', 'room', 'v2', 'alice'), /draft index/)
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'alice'), 'kept draft')
 })
 
 test('a cold read retries an item error and accepts a missing item immediately', async () => {
@@ -284,22 +284,22 @@ test('a cold read retries an item error and accepts a missing item immediately',
 
 test('an earlier draft stays on disk after failed restore and accepts the next edit', async () => {
   const { draft, fresh, disk, intercept } = setup()
-  await draft.saveDraft('org', 'room', 'kept draft', 'v2')
+  await draft.saveDraft('org', 'room', 'kept draft', 'v2', 'alice')
   const [key] = JSON.parse(disk.get(indexKey))
   const reopened = fresh()
   intercept((operation, id) => {
     if (operation === 'get' && id === key) throw new Error('item unavailable')
   })
 
-  assert.equal(await reopened.loadDraft('org', 'room', 'v2'), '')
+  assert.equal(await reopened.loadDraft('org', 'room', 'v2', 'alice'), '')
   intercept(undefined)
-  await reopened.saveDraft('org', 'room', '', 'v2')
-  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'kept draft')
+  await reopened.saveDraft('org', 'room', '', 'v2', 'alice')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'alice'), 'kept draft')
 
-  await reopened.saveDraft('org', 'room', 'new edit', 'v2')
-  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), 'new edit')
-  await reopened.saveDraft('org', 'room', '', 'v2')
-  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), '')
+  await reopened.saveDraft('org', 'room', 'new edit', 'v2', 'alice')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'alice'), 'new edit')
+  await reopened.saveDraft('org', 'room', '', 'v2', 'alice')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'alice'), '')
 })
 
 test('sign-out hides the previous draft on restart while its deletion is still pending', async () => {
@@ -405,4 +405,46 @@ test('storage errors keep the index available for a later sign-out cleanup', asy
   await draft.clearDrafts()
   assert.equal(await fresh().loadDraft('org', 'room'), '')
   assert.equal(disk.size, 0)
+})
+
+test('restart recovers the newest saveable edit from a burst', async () => {
+  for (const failure of ['reject', 'drop']) {
+    const { draft, fresh, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'old')
+    intercept((op, key, value) => {
+      if (op !== 'set' || key === indexKey || value.length <= 8) return
+      if (failure === 'drop') return 'drop'
+      throw Error('too large')
+    })
+    await Promise.all(['small', 'newest', 'too large', 'even larger'].map(text =>
+      draft.saveDraft('org', 'room', text)))
+    assert.equal(await draft.loadDraft('org', 'room'), 'even larger')
+    assert.equal(await fresh().loadDraft('org', 'room'), 'newest')
+  }
+})
+
+test('failed logout and restart cannot leak earlier conversations to another account', async () => {
+  const { draft, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'private', 'v2', 'alice')
+  intercept(op => { if (op !== 'get') throw Error('locked') })
+  await draft.clearDrafts()
+  intercept(undefined)
+  const next = fresh()
+  assert.equal(await next.loadDraft('org', 'room', 'v2', 'bob'), '')
+  await next.saveDraft('org', 'room', 'new', 'v2', 'bob')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'alice'), 'private')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'bob'), 'new')
+})
+
+test('unowned earlier drafts stay untouched and never populate a new box', async () => {
+  const { draft, disk, fresh } = setup()
+  const old = 'honmaru.draft.org_7croom'
+  disk.set(old, 'unowned')
+  disk.set(indexKey, JSON.stringify([old]))
+  assert.equal(await draft.loadDraft('org', 'room', 'v2', 'alice'), '')
+  await draft.saveDraft('org', 'room', 'mine', 'v2', 'alice')
+  assert.equal(disk.get(old), 'unowned')
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'alice'), 'mine')
+  await draft.clearDrafts()
+  assert.equal(disk.get(old), 'unowned')
 })

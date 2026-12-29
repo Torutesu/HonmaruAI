@@ -8,10 +8,16 @@ import * as SecureStore from 'expo-secure-store'
 const current = new Map<string, string>()
 const unreadableEarlierDrafts = new Set<string>()
 const INDEX_KEY = 'honmaru.drafts'
-// The keychain takes letters, digits and . - _ in a key.
-const previousKey = (orgId: string, channel: string) => `honmaru.draft.${`${orgId}|${channel}`.replace(/[^A-Za-z0-9._-]/g, (c) => `_${c.charCodeAt(0).toString(16)}`)}`
-type Store = 'chat' | 'v2'
-const keyOf = (orgId: string, channel: string, store: Store) => store === 'v2' ? previousKey(orgId, channel) : `honmaru.draft.${JSON.stringify([orgId, channel]).replace(/[^A-Za-z0-9.-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}`
+// Chat boxes already include the user ID. Old v2 keys have no owner,
+// so leave them in storage and never adopt them into an account.
+type Store = [] | ['v2', userId: string]
+function keyOf(orgId: string, channel: string, store: Store) {
+  const earlier = store[0] === 'v2'
+  if (earlier && !store[1]) throw new Error('Missing draft owner')
+  const parts = earlier ? [store[1], orgId, channel] : [orgId, channel]
+  const prefix = earlier ? 'honmaru.earlier.' : 'honmaru.draft.'
+  return prefix + JSON.stringify(parts).replace(/[^A-Za-z0-9.-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
 
 async function index(): Promise<string[]> {
   // A failed read may be temporary. Keep the existing index in that case.
@@ -20,7 +26,7 @@ async function index(): Promise<string[]> {
     const keys: unknown = JSON.parse(stored ?? '[]')
     return Array.isArray(keys)
       ? keys.filter((key): key is string => typeof key === 'string'
-        && key.startsWith('honmaru.draft.') && !/[^A-Za-z0-9._-]/.test(key))
+        && (key.startsWith('honmaru.draft._005b_0022') || key.startsWith('honmaru.earlier.')) && !/[^A-Za-z0-9._-]/.test(key))
       : []
   } catch {
     return []
@@ -29,7 +35,7 @@ async function index(): Promise<string[]> {
 
 type DraftCleanup = { done: Promise<boolean>, retry?: () => Promise<boolean> }
 let cleanup: DraftCleanup | undefined
-export async function loadDraft(orgId: string, channel: string, store: Store = 'chat'): Promise<string> {
+export async function loadDraft(orgId: string, channel: string, ...store: Store): Promise<string> {
   const key = keyOf(orgId, channel, store)
   if (current.has(key)) return current.get(key)!
   const signOut = cleanup
@@ -52,7 +58,7 @@ export async function loadDraft(orgId: string, channel: string, store: Store = '
   if (signOut !== cleanup) return ''
   const latest = current.get(key)
   if (latest !== undefined) return latest
-  if (store === 'v2') {
+  if (store[0] === 'v2') {
     if (saved === undefined && retryItem) unreadableEarlierDrafts.add(key)
     else unreadableEarlierDrafts.delete(key)
   }
@@ -63,9 +69,9 @@ export async function loadDraft(orgId: string, channel: string, store: Store = '
 }
 
 let line: Promise<void> = Promise.resolve()
-type Snapshot = { text: string, done: Promise<void> }
+type Snapshot = { edits: string[], done: Promise<void> }
 const pending = new Map<string, Snapshot>()
-export function saveDraft(orgId: string, channel: string, text: string, store: Store = 'chat'): Promise<void> {
+export function saveDraft(orgId: string, channel: string, text: string, ...store: Store): Promise<void> {
   const key = keyOf(orgId, channel, store)
   // The earlier composer can autosave its empty box after a failed restore.
   if (!text && unreadableEarlierDrafts.has(key)) return Promise.resolve()
@@ -73,24 +79,25 @@ export function saveDraft(orgId: string, channel: string, text: string, store: S
   current.set(key, text)
   const waiting = pending.get(key)
   if (waiting) {
-    waiting.text = text
+    if (!text) waiting.edits.length = 0
+    waiting.edits.push(text)
     // A later edit must not undo a queued clear if that edit fails to save.
     if (!text) pending.delete(key)
     return waiting.done
   }
   const signOut = cleanup
   const entry: Snapshot = {
-    text,
-    done: line.then(() => {
+    edits: [text],
+    done: line.then(async () => {
       if (pending.get(key) === entry) pending.delete(key)
       // Retry before persisting new text. A later retry could erase that text.
-      if (entry.text && signOut?.retry) {
+      if (entry.edits[0] && signOut?.retry) {
         const retry = signOut.retry
         signOut.retry = undefined
         signOut.done = retry()
-        return signOut.done.then(() => write(key, entry.text))
+        await signOut.done
       }
-      return write(key, entry.text)
+      return write(key, entry.edits)
     }).catch(() => {}),
   }
   if (text) pending.set(key, entry)
@@ -98,15 +105,27 @@ export function saveDraft(orgId: string, channel: string, text: string, store: S
   return line
 }
 
-async function write(key: string, text: string): Promise<void> {
-  if (text) {
+async function write(key: string, edits: string[]): Promise<void> {
+  if (edits[0]) {
     const kept = await index()
-    await SecureStore.setItemAsync(key, text)
-    if (!kept.includes(key)) {
-      // A dropped write must not make an older unindexed value readable.
-      if (await SecureStore.getItemAsync(key) !== text) return
-      await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...kept, key]))
-        .catch(() => SecureStore.deleteItemAsync(key))
+    const indexed = kept.includes(key)
+    // Usually one write. If the newest text exceeds the native limit,
+    // walk back to the latest accepted edit without changing the live box.
+    for (let i = edits.length - 1; i >= 0; i--) {
+      const text = edits[i]
+      try {
+        await SecureStore.setItemAsync(key, text)
+      } catch {
+        continue
+      }
+      // A silent drop also needs fallback. A failed verification read
+      // must not overwrite a potentially successful write with older text.
+      if ((!indexed || i > 0) && await SecureStore.getItemAsync(key) !== text) continue
+      if (!indexed) {
+        await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...kept, key]))
+          .catch(() => SecureStore.deleteItemAsync(key))
+      }
+      return
     }
   } else {
     // A sent draft should stay hidden if its item deletion stalls or fails.
