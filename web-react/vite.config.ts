@@ -1,7 +1,9 @@
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { fileURLToPath } from 'node:url'
-import {readFileSync,readdirSync} from 'node:fs'
+import {readFileSync,readdirSync,writeFileSync} from 'node:fs'
 import type {Plugin} from 'vite'
 
 // What every client shares (docs/architecture/discord-model-platform-plan.md §11).
@@ -36,12 +38,32 @@ function pdfAssets():Plugin {
   }
 }
 
-// Describe the entire static import graph without a preload. The worker
-// only needs these files after a session actually opens the workspace.
+// Keep deferred files off the initial network path. Older workers that lost
+// their last complete shell can fetch one verified copy during migration.
 function offlineWorkspace(): Plugin {
   return {
     name: 'offline-workspace',
     apply: 'build',
+    enforce: 'post',
+    // Vite finalizes dynamic import URLs after generateBundle. Archive
+    // the actual emitted bytes so an offline chunk resolves identically.
+    writeBundle(options) {
+      if (!options.dir) throw new Error('Missing app output directory')
+      const index = join(options.dir, 'index.html')
+      const html = readFileSync(index, 'utf8')
+      const paths = html.match(/<meta name="offline-workspace" content="([^"]+)"/)?.[1].split(' ')
+      if (!paths) throw new Error('Missing workspace dependencies')
+      const files: Record<string, string> = {}
+      for (const path of paths) {
+        if (html.includes('src="' + path + '"') || html.includes('href="' + path + '"')) continue
+        if (!/^\/assets\/[\w.-]+-[\w-]+\.(?:js|css)$/.test(path)) throw new Error('Unexpected workspace path')
+        files[path] = readFileSync(join(options.dir, path.slice(1)), 'utf8')
+      }
+      const source = JSON.stringify(files)
+      const hash = createHash('sha256').update(source).digest('hex')
+      writeFileSync(join(options.dir, `assets/offline-${hash}.json`), source)
+      writeFileSync(index, html.replace('</head>', `<meta name="offline-recovery" content="${hash}"></head>`))
+    },
     transformIndexHtml: {
       order: 'post',
       handler(_, { bundle, path }) {

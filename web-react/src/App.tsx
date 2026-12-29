@@ -253,22 +253,40 @@ function AccountApp() {
 
   useEffect(() => {
     const controller = new AbortController()
+    const snapshot = authStorageSnapshot()
     const savedToken = localStorage.getItem('sessionToken')
     const savedUser = localStorage.getItem('userId')
     const savedOrg = localStorage.getItem('orgId')
     const savedHost = localStorage.getItem('host') || DEFAULT_HOST
     setHost(savedHost)
     setRestoreError(false)
-    if (!savedToken || !savedUser) { warnDiscardedSidebar(clearSidebarSessionQueues()); setRestoring(false); return () => controller.abort() }
+    if (!savedToken || !savedUser) {
+      snapshot.release()
+      warnDiscardedSidebar(clearSidebarSessionQueues())
+      if (stage === 'app' || stage === 'onboarding') {
+        setUserId(null); setSessionToken(''); setOrgId(''); setStage('welcome')
+      }
+      setRestoring(false)
+      return () => controller.abort()
+    }
     setRestoring(true)
     let answered = false
     // Nothing in fifteen seconds is an outage of its own kind (recorded,
     // not acted on: the request keeps waiting).
     const asked = Date.now()
     const slow = setTimeout(() => { if (!answered) void connectionFailed('http', httpBase(savedHost), 'timeout', asked) }, 15_000)
+    const revalidate = () => setRestoreAttempt((value) => value + 1)
+    const requestIsCurrent = () => {
+      if (controller.signal.aborted) return false
+      // Storage changes can precede their event in this tab.
+      if (snapshot.current()) return true
+      controller.abort()
+      revalidate()
+      return false
+    }
     fetch(`${httpBase(savedHost)}/me`, { headers: { 'x-session-token': savedToken }, signal: controller.signal })
       .then(async (response) => {
-        if (controller.signal.aborted) return
+        if (!requestIsCurrent()) return
         answered = true
         clearTimeout(slow)
         if (response.status < 500) connectionRecovered('http')
@@ -289,7 +307,7 @@ function AccountApp() {
         }
         if (!response.ok) throw new Error('Session unavailable')
         const me = await response.json()
-        if (controller.signal.aborted) return
+        if (!requestIsCurrent()) return
         if (typeof me.login !== 'string' || !Array.isArray(me.orgs)) throw new Error('Invalid session response')
         const workspace = me.orgs.some((org: { id: string }) => org.id === savedOrg) ? savedOrg! : me.orgs[0]?.id || ''
         warnDiscardedSidebar(bindSidebarSession(httpBase(savedHost), savedToken, me.login))
@@ -300,7 +318,7 @@ function AccountApp() {
         setRestoring(false)
       })
       .catch(() => {
-        if (controller.signal.aborted) return
+        if (!requestIsCurrent()) return
         if (navigator.onLine === false) {
           // Preserve this browser's existing offline workspace. Server calls
           // remain authenticated; reconnect revalidates before fetching data.
@@ -318,9 +336,9 @@ function AccountApp() {
           setRestoreError(answered ? 'server' : 'unreachable')
         }
       })
-    const revalidate = () => setRestoreAttempt((value) => value + 1)
+      .finally(() => snapshot.release())
     window.addEventListener('online', revalidate)
-    return () => { controller.abort(); clearTimeout(slow); window.removeEventListener('online', revalidate) }
+    return () => { controller.abort(); snapshot.release(); clearTimeout(slow); window.removeEventListener('online', revalidate) }
   }, [restoreAttempt])
 
   // A guest invitation opened while signed in, waiting for Accept or Cancel.
@@ -733,17 +751,18 @@ function AccountApp() {
   // with the Worker, as on opening), and a sign-out ends this tab's view of
   // the account too — the tab that signed out has already cleared what the
   // account kept.
-  const sessionRef = useRef({ token: sessionToken, stage })
-  sessionRef.current = { token: sessionToken, stage }
+  const sessionRef = useRef({ token: sessionToken, stage, restoring })
+  sessionRef.current = { token: sessionToken, stage, restoring }
   useEffect(() => {
     const on = (e: StorageEvent) => {
       if (e.key !== 'sessionToken' && e.key !== null) return
       let saved = ''
       try { saved = localStorage.getItem('sessionToken') || '' } catch { return }
       const mine = sessionRef.current
-      if (saved === mine.token) return
+      if (saved === mine.token && !mine.restoring) return
       warnDiscardedSidebar(clearSidebarSessionQueues())
-      if (saved) { setRestoreAttempt((value) => value + 1); return }
+      if (saved) { setRestoring(true); setRestoreAttempt((value) => value + 1); return }
+      if (mine.restoring) setRestoreAttempt((value) => value + 1)
       if (mine.stage === 'app' || mine.stage === 'onboarding') {
         setUserId(null); setSessionToken(''); setStage('welcome')
       }

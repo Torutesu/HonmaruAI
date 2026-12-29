@@ -100,7 +100,8 @@ async function shellAssets(document, legacyIndex = false) {
   // Inert build metadata keeps the signed-out page from preloading the workspace.
   const deferred = html.match(/<meta name="offline-workspace" content="([^"]+)"/)?.[1].split(' ') || []
   if (deferred.some(path => !/^\/assets\/[\w.-]+-[\w-]+\.(?:js|mjs|css)$/.test(path))) return null
-  return hasEntry ? { startup: [...assets], deferred } : null
+  const recovery = html.match(/<meta name="offline-recovery" content="([a-f0-9]{64})"/)?.[1]
+  return hasEntry ? { startup: [...assets], deferred, recovery } : null
 }
 
 function isShellAsset(path, response) {
@@ -121,41 +122,33 @@ async function fillShellAssets(cache, missing, signal, requestOptions = { cache:
   return fetched.every(asset => asset.status === 'fulfilled')
 }
 
-// The pre-split worker overwrote / on every release, but left /index.html
-// at the first install. If only its entry is gone, a later complete build
-// can still be on disk. Only reuse a single same-origin production entry
-// with the exact static imports of that legacy document. Never publish it.
-async function legacyWorkspace(cache, document, assets, missing) {
-  if (assets.deferred.length || missing.length !== 1 || !/^\/assets\/index-[\w-]+\.js$/.test(missing[0])) return null
-  const pending = await shellAssets(await cache.match(SIGN_IN_DOCUMENT))
-  if (!pending?.deferred.length) return null
-  const candidates = (await cache.keys()).filter(request => !hasSessionHeaders(request))
-    .map(request => new URL(request.url)).filter(url =>
-      url.origin === self.location.origin && /^\/assets\/index-[\w-]{8}\.js$/.test(url.pathname)
-      && url.href === self.location.origin + url.pathname && !pending.startup.includes(url.pathname))
-  if (candidates.length !== 1) return null
-  const [url] = candidates
-  const entry = await cache.match(url.pathname)
-  if (!isShellAsset(url.pathname, entry) || entry.type !== 'basic' || entry.url !== url.href ||
-      !publicCachePolicy(entry.headers)) return null
-  const imports = new Set(assets.startup.filter(path => path.startsWith('/assets/') && path.endsWith('.js') && path !== missing[0]))
-  if (!imports.size) return null
-  const source = await entry.clone().text()
-  if (source.includes('Dashboard-') || /\bimport\s*['"]/.test(source)) return null
-  for (const [, name] of source.matchAll(/\bfrom"([^"]+)"/g)) {
-    if (!name.startsWith('./') || !imports.delete('/assets/' + name.slice(2))) return null
-  }
-  if (imports.size) return null
-  const html = await document.clone().text()
-  const src = 'src="' + missing[0] + '"'
-  if (!html.includes(src) || html.includes(' integrity=')) return null
-  return new Response(html.replace(src, 'src="' + url.pathname + '"'), { headers: document.headers })
+// A legacy worker could overwrite / before the new worker installed.
+// Recover only files named by this release, from its build-pinned archive.
+async function recoverWorkspace(cache, assets, signal) {
+  const missing = await missingShellAssets(cache, assets.deferred)
+  if (!missing.length) return
+  const url = new URL('/assets/offline-' + assets.recovery + '.json', self.location.origin)
+  const response = await fetch(new Request(url, {
+    credentials: 'omit', redirect: 'error', referrer: '', signal,
+  }))
+  if (response.status !== 200 || response.redirected || !publicCachePolicy(response.headers)) return
+  const bytes = await response.arrayBuffer()
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  if (hash !== assets.recovery || signal.aborted) return
+  const files = JSON.parse(new TextDecoder().decode(bytes))
+  await Promise.all(missing.map(async path => {
+    if (typeof files[path] !== 'string') return
+    const type = path.endsWith('.css') ? 'text/css' : 'text/javascript'
+    await cache.put(path, new Response(files[path], { headers: { 'content-type': type } }))
+  }))
 }
 
-async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false) {
+async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false, workspaceOnly = false) {
   // Older workers kept the document at its public address. Check those
   // entries too, so an upgrade can use a shell already on disk.
   for (const key of [APP_DOCUMENT, '/', '/index.html', SIGN_IN_DOCUMENT]) {
+    if (workspaceOnly && key === SIGN_IN_DOCUMENT) continue
     const document = await cache.match(key)
     // The original addAll followed /index.html to the public root. During
     // upgrade that copy can be the only remaining complete workspace. Only
@@ -170,8 +163,6 @@ async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false) 
     if (legacyIndex) {
       // A navigation cannot replay a response with a redirect chain.
       if (!missing.length) return new Response(document.body, { headers: document.headers })
-      const recovered = await legacyWorkspace(cache, document, assets, missing).catch(() => null)
-      if (recovered) return recovered
       if (document.redirected) continue
     }
     if (!missing.length || (repairSignal && await fillShellAssets(cache, missing, repairSignal))) return document
@@ -189,6 +180,12 @@ async function refreshShell(cache, document, assets, version, signal, assetOptio
   const required = workspaceLoaded ? [...assets.startup, ...assets.deferred] : assets.startup
   const missing = await missingShellAssets(cache, required)
   if (missing.length && !await fillShellAssets(cache, missing, signal, assetOptions)) return
+  // Only migrate when no working workspace remains. Fresh signed-out
+  // browsers must never download the deferred graph on installation.
+  if (version === 0 && self.registration.active && assets.recovery && assets.deferred.length
+      && !await cachedAppDocument(cache, undefined, true, true)) {
+    await recoverWorkspace(cache, assets, signal).catch(() => {})
+  }
   // Publish only after every startup file is present. A slow request in
   // another tab must not overwrite a document we fetched more recently.
   const write = shellWrite.then(async () => {
@@ -212,7 +209,7 @@ async function seedFreshInstallation(cache) {
   return refreshPublicRoot(cache, 0)
 }
 
-// Only a completed dynamic import opts into caching deferred files. The
+// After successful import, keep the workspace ready for offline use. The
 // document, never a client message, supplies the versioned asset paths.
 self.addEventListener('message', event => {
   if (event.data?.type !== 'workspace-loaded') return
@@ -276,6 +273,26 @@ async function offlineDocument(req, url, cache) {
   )
 }
 
+// HTTP 200 can also be a login page. Require the app's explicit marker
+// before a stalled document can be replaced with a verified cached shell.
+async function hasShellPrefix(document) {
+  const prefix = '<!doctype html>\n<html lang="en" data-honmaru-shell>'
+  const reader = document.clone().body?.getReader()
+  if (!reader) return false
+  let text = ''
+  try {
+    while (text.length < prefix.length) {
+      const { done, value } = await reader.read()
+      if (done) return false
+      text += new TextDecoder().decode(value.subarray(0, prefix.length - text.length))
+      if (!prefix.startsWith(text)) return false
+    }
+    return true
+  } finally {
+    reader.cancel().catch(() => {})
+  }
+}
+
 function serveNavigation(event, url) {
   const req = event.request
   const publicRequest = !hasSessionHeaders(req)
@@ -300,33 +317,22 @@ function serveNavigation(event, url) {
   })
   const network = Promise.race([fetch(req, { signal }), cancelled])
   const response = network.then(async document => {
-    // The origin may send headers and then stall. Only give the origin the
-    // app launch once its small HTML body can actually be read.
-    if (fastShell && canSaveDocument(document)) await document.clone().arrayBuffer()
-    return document
-  }).catch(() => offlineDocument(req, url, cache))
-  let grace
-  let selected = response
-  if (fastShell) {
-    // Time alone cannot distinguish a stalled page from a slow login
-    // redirect or denial. Race only the body of a public HTML success.
-    const warm = network.then(document => {
-      if (!canSaveDocument(document)) return response
-      return new Promise(resolve => { grace = setTimeout(resolve, DOCUMENT_GRACE_MS) })
-        .then(() => cache.then(async store => {
-          const version = publishedShellVersion
-          const hit = await cachedAppDocument(store)
-          // Another tab may publish a ready shell while this lookup checks the old files.
-          return version === publishedShellVersion ? hit : cachedAppDocument(store)
-        })).catch(() => null)
-        .then(document => document || response)
-    }, () => response)
-    selected = Promise.race([response, warm])
-  }
-  event.respondWith(selected.then(document => {
+    if (!fastShell || !canSaveDocument(document) || !await hasShellPrefix(document)) return document
+    const full = document.clone().arrayBuffer().then(() => document, () => offlineDocument(req, url, cache))
+    let grace
+    const warm = new Promise(resolve => { grace = setTimeout(resolve, DOCUMENT_GRACE_MS) })
+      .then(() => cache.then(async store => {
+        const version = publishedShellVersion
+        const hit = await cachedAppDocument(store)
+        return version === publishedShellVersion ? hit : cachedAppDocument(store)
+      })).catch(() => null)
+      .then(hit => hit || full)
+    return Promise.race([full, warm]).finally(() => clearTimeout(grace))
+  }, () => offlineDocument(req, url, cache))
+  event.respondWith(response.then(document => {
     req.signal?.throwIfAborted()
     return document
-  }).finally(() => clearTimeout(grace)))
+  }))
   event.waitUntil(network.then(async document => {
     if (shared && document.status === 200 && !document.redirected &&
         /^text\/html(?:;|$)/i.test(document.headers.get('content-type') || '')) {
