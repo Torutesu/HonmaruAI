@@ -56,13 +56,16 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  const historyLoaded=useRef(false),readVersion=useRef(0),epoch=useRef(0),pending=useRef(false),request=useRef<{body:string;id:string}|null>(null),list=useRef<HTMLDivElement>(null)
  const historyVersion=useRef(0)
  useLayoutEffect(()=>{const element=list.current;if(!element)return;if(scrollAnchor.current){element.scrollTop=scrollAnchor.current.top+element.scrollHeight-scrollAnchor.current.height;scrollAnchor.current=null}else if(stickToBottom.current)element.scrollTop=element.scrollHeight},[messages,source])
- const readFailed=useCallback((error:unknown)=>{
+ const readFailed=useCallback((error:unknown, superseded=false)=>{
   // Fetch rejects on transport failure. HTTP denials and unknown failures
   // must invalidate both directions of pagination before another read lands.
   const status=typeof error==='object' && error!==null && 'status' in error ? error.status : undefined
   const transient=status===undefined
    ? error instanceof TypeError || (error instanceof Error && ['AbortError','TimeoutError','NetworkError'].includes(error.name))
-   : typeof status==='number' && [408,429,502,503,504].includes(status)
+   : typeof status==='number' && (status===408 || status===429 || (status>=500 && status<600))
+  // A newer request may also fail. Never let it mask a denial from
+  // the same conversation, even if the denial arrives second.
+  if(transient && superseded)return
   if(!transient){
    readVersion.current++
    historyVersion.current++
@@ -75,7 +78,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   setError(error instanceof Error?error.message:String(error))
  },[rowId,tableId])
  const refresh=useCallback(async(generation:number)=>{
-  const read=++readVersion.current
+  const read=++readVersion.current,version=historyVersion.current
   try {
    const data=await api.conversation(appId,{tableId,rowId})
    if(generation!==epoch.current||read!==readVersion.current)return
@@ -85,7 +88,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
    if(!rowId&&!tableId)annotationsChanged.current?.(data.annotations||[])
    if(!historyLoaded.current)setHasMore(data.hasMore)
    setError('')
-  }catch(e){if(generation===epoch.current&&read===readVersion.current)readFailed(e)}
+  }catch(e){if(generation===epoch.current&&version===historyVersion.current)readFailed(e,read!==readVersion.current)}
   finally {if(generation===epoch.current)setLoading(false)}
  },[api,appId,tableId,rowId,readFailed])
  const reviewProposal=async(id:string,action:'approve'|'reject'|'undo')=>{if(!api.reviewRecordProposal)return;const generation=epoch.current;setReviewing(id);setError('');try{await api.reviewRecordProposal(appId,id,action);if(generation===epoch.current)await refresh(generation)}catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}finally{if(generation===epoch.current)setReviewing('')}}
