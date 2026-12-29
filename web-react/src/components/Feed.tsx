@@ -238,7 +238,7 @@ export const Feed: React.FC<Props> = ({ cards, userId, businesses, focusCardId, 
   }, [active, cards, index, scrollTo, fling])
 
   return (
-    <div className="feed" ref={container}>
+    <div className={layout === 'phone' ? 'feed feed-phone' : 'feed'} ref={container}>
       {!ready && (
         <section className="page page-empty page-loading" aria-busy="true" aria-live="polite">
           <div className="empty-mark loading-mark" aria-hidden="true" />
