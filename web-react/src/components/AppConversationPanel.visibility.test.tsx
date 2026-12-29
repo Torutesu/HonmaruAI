@@ -159,7 +159,7 @@ test('changing accounts rejects a late response from the prior account wake',asy
  expect(visibleText()).not.toContain('Prior account')
 })
 
-test.each([new TypeError('Failed to fetch'),Object.assign(new Error('Unavailable'),{status:503})])('transient wake failure %s keeps earlier pages and pagination',async failure=>{
+test.each([Object.assign(new Error('Server error'),{status:500}),new TypeError('Failed to fetch'),Object.assign(new Error('Unavailable'),{status:503})])('transient wake failure %s keeps earlier pages and pagination',async failure=>{
  const {conversation,visibility,annotations}=await mount(false,result('Recent',3,true))
  conversation.mockResolvedValueOnce(result('Earlier page',2,true))
  await act(async()=>panel!.root.findByProps({className:'pill-btn quiet'}).props.onClick())
