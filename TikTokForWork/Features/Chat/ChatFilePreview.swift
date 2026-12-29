@@ -19,7 +19,7 @@ struct ChatFilePreview: View {
                     ChatMediaPlayer(url: url, onExpired: onExpired)
                 } else {
                     ChatDocumentPreview(file: file, url: url, preparePhoto: preparePhoto)
-                        .id(preparePhoto == nil ? nil : url)
+                        .id(preparePhoto == nil ? nil : file.id)
                 }
             }
             .navigationTitle(file.name)
@@ -166,8 +166,15 @@ private struct ChatDocumentPreview: View {
         }
         .onChange(of: scenePhase) { _, phase in
             guard isVisible, preparePhoto != nil else { return }
-            if phase == .background { load.stop() }
+            if phase == .background { load.pause() }
             if phase == .active, !load.failed { start() }
+        }
+        .onChange(of: url) { _, _ in
+            guard isVisible, preparePhoto != nil else { return }
+            // A pending request belongs to the old signature. A completed
+            // preview belongs to the file while the sheet still has access.
+            load.pause()
+            start()
         }
     }
 
@@ -212,14 +219,18 @@ final class ChatPreviewLoad: ObservableObject {
         }
     }
 
-    func stop() {
+    func pause() {
         task?.cancel()
         task = nil
+        failed = false
+    }
+
+    func stop() {
+        pause()
         if let localURL {
             ChatPreviewFile.remove(localURL)
             self.localURL = nil
         }
-        failed = false
     }
 }
 
@@ -241,6 +252,10 @@ enum ChatPreviewFile {
             case .original(let bytes): try bytes.write(to: target, options: .atomic)
             case .download(let download): try FileManager.default.moveItem(at: download, to: target)
             }
+            #if os(iOS)
+            // A moved download can inherit weaker protection from URLSession.
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: target.path)
+            #endif
             try Task.checkCancellation()
             return target
         } catch {

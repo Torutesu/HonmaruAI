@@ -514,6 +514,32 @@ final class ChannelRecordTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenPhotoSurvivesBackgroundAndRenewalOffline() async throws {
+        let load = ChatPreviewLoad()
+        defer { load.stop() }
+        let bytes = Data(repeating: 7, count: 1024 * 1024)
+        let file = try await ChatPreviewFile.prepare(name: "photo.jpg", source: .original(bytes))
+        defer { ChatPreviewFile.remove(file) }
+        let ready = expectation(description: "preview ready")
+        load.start {
+            ready.fulfill()
+            return file
+        }
+        await fulfillment(of: [ready], timeout: 3)
+        for _ in 0..<2 {
+            load.pause()
+            load.start {
+                XCTFail("An open photo must not require another download")
+                throw URLError(.notConnectedToInternet)
+            }
+            XCTAssertEqual(load.localURL, file)
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+        }
+        load.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @MainActor
     func testStoppedPreviewDiscardsLateFileWithoutReplacingNewPreview() async throws {
         let oldFile = try await ChatPreviewFile.prepare(name: "photo.jpg", source: .original(Data([1])))
         defer { ChatPreviewFile.remove(oldFile) }

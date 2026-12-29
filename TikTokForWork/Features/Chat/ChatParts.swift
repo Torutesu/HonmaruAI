@@ -852,6 +852,7 @@ struct ChatAttachments: View {
     let files: [ChatFile]
     @State private var preview: ChatFile?
     @State private var previewGeneration: UUID?
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.chatAssets) private var assets
     @ObservedObject private var media = ChatMediaURLs.shared
 
@@ -915,6 +916,10 @@ struct ChatAttachments: View {
                 guard let wait = await media.renewDue(files, base: base) else { return }
                 try? await Task.sleep(for: .seconds(max(wait, 5)))
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // The expiry timer may have been suspended with the app.
+            if phase == .active, let preview, previewAddress(preview) == nil { self.preview = nil }
         }
         .onChange(of: previewURL) { _, next in
             if next == nil { preview = nil }
