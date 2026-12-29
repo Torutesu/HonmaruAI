@@ -487,3 +487,16 @@ it('uses a saved channel only after verifying the closed thread on reload', asyn
   expect(await closedThreadView('root','b:a',async () => 'denied')).toBeNull()
   expect(await closedThreadView('root','b:a',async () => ({...snapshot(),parent:{...root,replyCount:0}}))).toBeNull()
 })
+
+it.each([200, 403])('rechecks a pending link after reconnect, current status %i', async status => {
+  const cache = new ThreadMessageCache()
+  const stale = deferred<ReturnType<typeof ok>>()
+  const read = vi.fn().mockReturnValueOnce(stale.promise).mockResolvedValueOnce({ status, data: status === 200 ? snapshot('root', []) : null })
+  const result = cache.loadForLink('b:a', 'root', read, new AbortController().signal)
+  await Promise.resolve()
+  cache.invalidate()
+  stale.resolve(ok())
+  expect(await result).toEqual(status === 200 ? snapshot('root', []) : 'denied')
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(cache.get('b:a', 'root')?.replies).toEqual(status === 200 ? [] : undefined)
+})

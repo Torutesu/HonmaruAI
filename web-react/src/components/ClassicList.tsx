@@ -292,7 +292,7 @@ type ThreadPane = ThreadSnapshot & {
   previewReplies?: ChannelMessage[]
 }
 /// Your sidebar's own arrangement.
-type MessageLink = { controller: AbortController; view?: string; parentId?: string; pane?: number }
+type MessageLink = { controller: AbortController; view?: string; parentId?: string; pane?: number; reference?: string }
 type JumpTarget = { view: string; id: string; parentId?: string | null; link?: MessageLink }
 interface SidebarLayout { starred: string[]; sections: Array<{ id: string; name: string; views: string[]; collapsed?: boolean }>; order?: string[] }
 /// A group of the sidebar as it is drawn: its conversations, and what goes
@@ -1918,7 +1918,7 @@ export const ClassicList: React.FC<Props> = ({
         // The server's own share of the read, apart from the network's (#845).
         const server = r.ok ? serverTotal(r) : null
         if (server !== null) perfSample('read.server', server)
-        if ([401, 403, 404].includes(r.status) && isCurrent() && cacheScope.current === messageCache) {
+        if ([401, 403, 404, 410].includes(r.status) && isCurrent() && cacheScope.current === messageCache) {
           if (messageLink.current?.view === channel) cancelMessageLink()
           messageCache.threads.forgetChannel(channel)
           messageCache.forget(channel)
@@ -3639,6 +3639,7 @@ export const ClassicList: React.FC<Props> = ({
   }
   const showThreadReference = async (channel: string, parentId: string, id: string, link?: MessageLink) => {
     if (cacheScope.current !== messageCache || threadOwner.current !== messageCache) return
+    if (link) link.reference = id
     const ask = ++referenceAsk.current
     setThreadReference({ id })
     const readReferences = referenceRead()
@@ -3649,6 +3650,7 @@ export const ClassicList: React.FC<Props> = ({
     if (link) {
       if (link.controller.signal.aborted || link.pane !== threadAsk.current) return
       if (response && [401, 403, 404, 410].includes(response.status)) {
+        messageCache.threads.forgetChannel(channel)
         cancelMessageLink()
         setToast(t('That message is not somewhere you can read.'))
         return
@@ -3837,7 +3839,14 @@ export const ClassicList: React.FC<Props> = ({
     if (thread && threadOwner.current === messageCache) {
       const ask = ++threadAsk.current
       const link = messageLink.current
-      if (link?.pane === ask - 1) link.pane = ask
+      if (link?.pane === ask - 1) {
+        link.pane = ask
+        // Older replies are outside the latest page. Recheck the destination
+        // independently, keeping the old content hidden until authorized.
+        if (threadReference && link.reference === threadReference.id) {
+          void showThreadReference(thread.channel, thread.parent.id, threadReference.id, link)
+        }
+      }
       setThread(prev => prev ? { ...prev, loading: true, failed: false, previewReplies: undefined } : prev)
       void refreshThread(thread.channel, thread.parent.id, ask, thread.replies, true, true)
     }
@@ -3946,7 +3955,7 @@ export const ClassicList: React.FC<Props> = ({
       // The reply itself, found in the thread once it has loaded.
       const ask = threadAsk.current + 1
       const jumpInThread = (knownReply = false) => requestAnimationFrame(() => {
-        if (ask !== threadAsk.current || cacheScope.current !== messageCache || j.link?.controller.signal.aborted) return
+        if ((link?.pane ?? ask) !== threadAsk.current || cacheScope.current !== messageCache || j.link?.controller.signal.aborted) return
         // The thread's own first message is drawn at its head as `thread-<id>`;
         // it is on screen already, never an "original message" to fetch.
         const lit = j.id === j.parentId ? `thread-${j.id}` : j.id

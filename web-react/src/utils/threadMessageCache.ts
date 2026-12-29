@@ -157,7 +157,8 @@ export class ThreadMessageCache {
           visited.add(cursor)
         } while (cursor)
         if (generation !== this.generation) {
-          if (signal) return 'obsolete'
+          // A reconnect invalidates the page, not the destination. Navigation
+          // and room revocation still stop the retry through current().
           older = false
           continue
         }
