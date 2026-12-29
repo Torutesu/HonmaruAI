@@ -14,7 +14,7 @@ export default function createLoader(bindings) {
   const {
     api, here, channel, thread, threadId, token, isCurrentToken, selected, generation,
     focused, pendingRead, pending, history, setMessages, setMore, setCursor, setError, setLoading,
-    setAction, setThread, setKeepHistoryPosition, ApiError, coversOldest, threadRows, threadCursor,
+    setAction, setThread, setKeepHistoryPosition, ApiError, coversUnread, coversOldest, threadRows, threadCursor,
     firstReplyLimit, olderReplyLimit, useCallback, useLayoutEffect, useFocusEffect
   } = bindings
   ${source.slice(start, end)}
@@ -42,9 +42,9 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function opened(here = 'workspace-a') {
+function opened(here = 'workspace-a', replyCount) {
   const state = { messages: [parent, recent], cursor: 'older-cursor', error: null, keepHistoryPosition: false }
-  const thread = { id: parent.id, fromReply: false }
+  const thread = { id: parent.id, fromReply: false, replyCount }
   const requests = []
   let activeToken = 'account-a'
   let dispose
@@ -223,4 +223,39 @@ test('sending after a full first window refreshes once and retains the oldest re
   await sent
   assert.deepEqual(view.state.messages, [parent, ...replies])
   assert.equal(view.requests.length, 2)
+})
+
+test('a 31-reply thread fits in one authorized request and clears its single unread reply', async () => {
+  const view = opened('workspace-a', 31)
+  const load = view.load()
+  const limit = view.requests[0].options.query.limit
+  assert.ok(limit >= 31 && limit <= 50)
+  const replies = Array.from({ length: 31 }, (_, i) => ({ ...recent, id: String(i) }))
+  view.requests[0].resolve({ parent, replies, more: false })
+  await load
+  assert.equal(view.state.messages.length, 32)
+  assert.equal(view.requests[1].options.body.at, recent.createdAt)
+})
+
+test('only a known thread read boundary reaching the visible page covers the gap', async () => {
+  for (const lastReadAt of [undefined, null, 'invalid', parent.createdAt, older.createdAt]) {
+    const view = opened()
+    const load = view.load()
+    view.requests[0].resolve({ parent, replies: [older, recent], more: true, nextCursor: 'c', lastReadAt })
+    await load
+    assert.equal(view.requests[1]?.options.body.at, lastReadAt === older.createdAt ? recent.createdAt : undefined)
+  }
+})
+
+test('concurrent arrivals after sending cannot hide the sent reply behind a failed full reload', async () => {
+  const view = opened()
+  const load = view.load({ sent: true })
+  const replies = [{ ...recent, id: 'sent' }, { ...recent, id: 'incoming' }]
+  view.requests[0].resolve({ parent, replies, more: true, nextCursor: 'new' })
+  await Promise.resolve()
+  view.requests[1]?.reject(Error('offline'))
+  await load
+  assert.deepEqual(view.state.messages, [parent, ...replies])
+  assert.equal(view.state.cursor, 'new')
+  assert.equal(view.requests.length, 1)
 })

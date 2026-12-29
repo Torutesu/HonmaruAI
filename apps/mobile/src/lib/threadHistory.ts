@@ -8,6 +8,17 @@ export interface ThreadPage {
   replies: ChatMessage[]
   more?: boolean
   nextCursor?: string | null
+  lastReadAt?: string | null
+}
+
+// The current Worker can omit the thread position. Only trust canonical
+// server timestamps from this page, never a room receipt or a local guess.
+export function coversUnread(page: ThreadPage): boolean {
+  const read = page.lastReadAt
+  const first = page.replies[0]?.createdAt
+  const valid = (at: unknown): at is string =>
+    typeof at === 'string' && Number.isFinite(Date.parse(at)) && new Date(at).toISOString() === at
+  return valid(read) && valid(first) && read >= first
 }
 
 export function threadCursor(page: ThreadPage, before?: string): string | null {
