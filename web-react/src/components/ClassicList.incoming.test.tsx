@@ -50,10 +50,12 @@ test.each([false, true])('keeps visible formatting through other-room traffic (h
 
     expect(formatted(visible.body)).toBe(true)
     format.mockClear()
-    receive({ ...visible, id: 'background', channel: 'b:elsewhere', body: 'Background message' })
+    for (let i = 0; i < 8; i++) {
+      receive({ ...visible, id: 'background-' + i, channel: 'b:elsewhere', body: 'Background message' })
+    }
     const room = tree!.root.findAllByProps({ 'data-view': 'b:elsewhere' }).find(node => node.props.className?.includes('unread'))
     expect(room).toBeDefined()
-    expect(formatted(visible.body)).toBe(false)
+    expect(format.mock.calls.filter(([token]) => token === visible.body)).toHaveLength(0)
 
     const edit = { ...visible, body: 'Selected room edit', contentVersion: 2 }
     receive(edit)

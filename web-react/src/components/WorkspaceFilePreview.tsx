@@ -1,27 +1,59 @@
-import React,{lazy,Suspense,useEffect,useState} from 'react'
+import React,{lazy,Suspense,useEffect,useMemo,useState} from 'react'
 import {Icon} from './Icon'
 import {Dialog} from './Dialog'
 import {DocumentCreate} from './DocumentCreate'
+import {TextDocument} from './TextDocument'
 import {useT} from '../utils/i18n'
-import {workspaceFilePreviewKind} from '../utils/workspaceFilePreview'
+import {readWorkspaceTextPreview,textPreviewStreamThreshold,workspaceFilePreviewKind} from '../utils/workspaceFilePreview'
 import type {WorkspaceFileApi,WorkspaceFile,FileVersion} from '../utils/workspaceFiles'
 import './DocumentPreview.css'
-const Content=lazy(()=>import('./DocumentPreview').then(module=>({default:module.DocumentContent})))
+const PdfContent=lazy(()=>import('./DocumentPreview').then(module=>({default:module.DocumentContent})))
 export function WorkspaceFilePreview({api,file,version,onClose,onShare,onOpenFile,inline=false}:{api:WorkspaceFileApi;file:WorkspaceFile;version:FileVersion;inline?:boolean;onClose:()=>void;onShare?:()=>void;onOpenFile?:(id:string)=>void}){
- const t=useT(),kind=workspaceFilePreviewKind(version.contentType||'',file.path),[bytes,setBytes]=useState<Uint8Array|null>(null),[error,setError]=useState(''),[attempt,setAttempt]=useState(0)
- useEffect(()=>{let live=true;const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000);setBytes(null);setError('')
-  const load=async()=>{const limit=kind==='pdf'||kind==='image'?25*1024*1024:2*1024*1024
+ const t=useT(),kind=workspaceFilePreviewKind(version.contentType||'',file.path),[attempt,setAttempt]=useState(0)
+ const {id}=file,{version:revision,size}=version
+ const request=useMemo(()=>({api,id,revision,size,kind,attempt,t}),[api,id,revision,size,kind,attempt,t])
+ const [result,setResult]=useState<{request:typeof request;bytes?:Uint8Array;prefix?:string;error?:string}|null>(null)
+ const {bytes,prefix,error}=result?.request===request?result:{}
+ useEffect(()=>{
+  let live=true
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000)
+  const {api,id,revision,size,kind,t}=request
+  const load=async()=>{
+   const limit=kind==='pdf'||kind==='image'?25*1024*1024:2*1024*1024
    if(!kind)throw new Error(t('Preview is not available for this file type.'))
-   if((version.size??0)>limit)throw new Error(t('This file is too large to preview. Download it instead.'))
-   const blob=await api.download(file.id,version.version,controller.signal)
+   if((size??0)>limit)throw new Error(t('This file is too large to preview. Download it instead.'))
+   if(kind==='text'&&size!==null&&size>=textPreviewStreamThreshold){
+    const response=await api.downloadResponse(id,revision,controller.signal)
+    return readWorkspaceTextPreview(response,size,limit,t,prefix=>{
+     if(live&&!controller.signal.aborted)setResult({request,prefix})
+    })
+   }
+   const blob=await api.download(id,revision,controller.signal)
    if(blob.size>limit)throw new Error(t('This file is too large to preview. Download it instead.'))
-   const data=new Uint8Array(await blob.arrayBuffer());if(live&&!controller.signal.aborted)setBytes(data)
+   return new Uint8Array(await blob.arrayBuffer())
   }
-  void load().catch(reason=>{if(live)setError(controller.signal.aborted?t('Preview timed out. Try again.'):String(reason.message||reason))}).finally(()=>clearTimeout(timer))
+  void load().then(bytes=>{
+   if(!live)return
+   if(controller.signal.aborted)throw new Error(t('Preview timed out. Try again.'))
+   setResult({request,bytes})
+  }).catch(reason=>{
+   if(live)setResult({request,error:controller.signal.aborted?t('Preview timed out. Try again.'):String(reason.message||reason)})
+  }).finally(()=>clearTimeout(timer))
   return()=>{live=false;controller.abort();clearTimeout(timer)}
- },[api,file.id,version.version,version.size,kind,attempt,t])
- const fallback=<div role="alert"><p>{t('Preview could not be displayed.')}</p><button onClick={()=>setAttempt(value=>value+1)}>{t('Retry')}</button></div>
- const content=error?<div role="alert"><p>{error}</p><button onClick={()=>setAttempt(value=>value+1)}>{t('Retry')}</button></div>:bytes&&kind?<PreviewBoundary key={attempt} fallback={fallback}>{kind==='image'?<RasterPreview bytes={bytes} type={version.contentType||''} name={file.path} onError={()=>setError(t('Preview could not be displayed.'))}/>:<Suspense fallback={<p role="status">{t('Loading…')}</p>}><Content bytes={bytes} kind={kind} fit={inline}/></Suspense>}</PreviewBoundary>:<p role="status">{t('Loading…')}</p>
+ },[request])
+ const failure=(message:string)=><div role="alert"><p>{message}</p><button onClick={()=>setAttempt(value=>value+1)}>{t('Retry')}</button></div>
+ const loading=<p role="status">{t('Loading…')}</p>
+ let preview:React.ReactNode=loading
+ if(kind==='text'||kind==='csv'){
+  // Keep the same scrolling element mounted when the full text arrives.
+  if(bytes)preview=<TextDocument bytes={bytes} csv={kind==='csv'}/>
+  else if(prefix)preview=<TextDocument prefix={prefix} loadingLabel={t('Loading…')} csv={false}/>
+ }else if(bytes&&kind==='image'){
+  preview=<RasterPreview bytes={bytes} type={version.contentType||''} name={file.path} onError={()=>setResult({request,error:t('Preview could not be displayed.')})}/>
+ }else if(bytes&&kind==='pdf'){
+  preview=<Suspense fallback={loading}><PdfContent bytes={bytes} kind={kind} fit={inline}/></Suspense>
+ }
+ const content=error?failure(error):<PreviewBoundary key={attempt} fallback={failure(t('Preview could not be displayed.'))}>{preview}</PreviewBoundary>
  const filename=file.path.split('/').at(-1)||file.path
  const format:'html'|'markdown'|null=/\.html?$/i.test(filename)?'html':/\.md$/i.test(filename)?'markdown':null
  const source=bytes&&format&&bytes.length<=2*1024*1024?{text:new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/,''),name:filename.replace(/\.(html?|md)$/i,''),format}:undefined

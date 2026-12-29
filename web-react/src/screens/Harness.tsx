@@ -8,7 +8,7 @@ import { AppRowActions } from '../components/AppRowActions'
 import {AppDataMenu} from '../components/AppDataMenu'
 import {AppDataCell,relationOptionLabel,type RelationEntity} from '../components/AppDataCell'
 import {csvText, downloadCsv, downloadXlsx, serializeRowsToXlsx} from '../utils/csvExport'
-import {displayLayout, fitTableColumns, isSystemColumn, systemCellText, systemDateFormatter, nextColumnSort} from '../utils/systemColumns'
+import {displayLayout, fitTableColumns, isSystemColumn, isSystemTimestamp, systemCellText, systemDateFormatter, nextColumnSort} from '../utils/systemColumns'
 import { ColumnResize } from '../components/ColumnResize'
 import { PersonalViewControls } from '../components/PersonalViewControls'
 import type { PersonalViews } from '../utils/harness'
@@ -459,7 +459,13 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   useEffect(()=>{setAnnotationActive(false);setAnnotationSelection(null);setAnnotationListOpen(false)},[section])
   useEffect(()=>{
     let active=true
-    const refreshAnnotations=()=>{void api.conversation(appId).then(result=>{if(active)setAnnotations(result.annotations||[])},()=>{if(active)setAnnotations([])})}
+    const commitAnnotations=(next:AppAnnotation[])=>{
+      // Reusing the empty state lets React skip rendering the grid on idle refreshes.
+      if(active)setAnnotations(previous=>previous.length===0&&next.length===0?previous:next)
+    }
+    const refreshAnnotations=()=>{
+      void api.conversation(appId).then(result=>commitAnnotations(result.annotations||[]),()=>commitAnnotations([]))
+    }
     const onAppActivity=(event:Event)=>{if((event as CustomEvent<{appId?:string}>).detail?.appId===appId)refreshAnnotations()}
     const activityWindow=typeof window==='undefined'?null:window
     refreshAnnotations()
@@ -625,15 +631,16 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
       const source=table.columns.find(item=>item.id===column.id)
       return source?displayCellText(source,row.values[source.id]):''
     }
-    // The serializers read system fields from the Row object before calling
-    // formatCell. Give enabled fields the same display values as the table.
+    // The serializers read timestamps from the Row object before calling
+    // formatCell. Give visible timestamps the same display values as the table.
+    let exportDateFormatter: Intl.DateTimeFormat | undefined
     const rowsWithDisplayedSystemColumns=exportRows.map(row=>{
       const displayed={...row}
       for(const column of displayColumns){
-        if(!isSystemColumn(column.id))continue
-        const value=systemCellText(row,column.id)
-        if(column.id==='$row.id')displayed.id=value
-        else if(column.id==='$row.createdAt')displayed.createdAt=value
+        if(!isSystemColumn(column.id)||column.id==='$row.id')continue
+        exportDateFormatter??=systemDateFormatter()
+        const value=systemCellText(row,column.id,exportDateFormatter)
+        if(column.id==='$row.createdAt')displayed.createdAt=value
         else if(column.id==='$row.updatedAt')displayed.updatedAt=value
       }
       return displayed
@@ -676,6 +683,10 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
     })
   }
   const addRow = () => setCreating(true)
+
+  const gridDateFormatter = section === 'data' && view.type === 'table' && shownRows.length && displayColumns.some(column => isSystemTimestamp(column.id))
+    ? searchDateFormatter ?? systemDateFormatter()
+    : undefined
 
   return (
     <Shell
@@ -780,7 +791,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
               {group.rows.map((row) => (
                 <tr key={row.id} data-row={row.id}>
                   {displayColumns.map((c,i) => (
-                    <td key={c.id}><AppDataCell column={c} value={row.values[c.id]} displayValue={isSystemColumn(c.id)?systemCellText(row,c.id):displayCellText(c,row.values[c.id])} title={isSystemColumn(c.id)?c.id==='$row.id'?row.id:c.id==='$row.createdAt'?row.createdAt:row.updatedAt:undefined} editable={!isSystemColumn(c.id)} relationEntities={relationEntities} members={recordMembers} width={tableSizing.widths[c.id]} wrap={layout.wrapText===true} onSave={v=>save(row,c,v)}/>{i===displayColumns.length-1&&<AppRowActions label={displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'} actionsLabel={t('Actions')} openLabel={`${displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'}の詳細を開く`} deleteLabel={t('Delete row')} onOpen={()=>setEditingRecord(row)} onDelete={()=>setDeletingRecord({api,appId,tableId:table.id,id:row.id,updatedAt:row.updatedAt,label:displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'})} deleteDisabled={busy===`del:${row.id}`}/>}</td>
+                    <td key={c.id}><AppDataCell column={c} value={row.values[c.id]} displayValue={isSystemColumn(c.id)?systemCellText(row,c.id,gridDateFormatter):displayCellText(c,row.values[c.id])} title={isSystemColumn(c.id)?c.id==='$row.id'?row.id:c.id==='$row.createdAt'?row.createdAt:row.updatedAt:undefined} editable={!isSystemColumn(c.id)} relationEntities={relationEntities} members={recordMembers} width={tableSizing.widths[c.id]} wrap={layout.wrapText===true} onSave={v=>save(row,c,v)}/>{i===displayColumns.length-1&&<AppRowActions label={displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'} actionsLabel={t('Actions')} openLabel={`${displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'}の詳細を開く`} deleteLabel={t('Delete row')} onOpen={()=>setEditingRecord(row)} onDelete={()=>setDeletingRecord({api,appId,tableId:table.id,id:row.id,updatedAt:row.updatedAt,label:displayCellText(table.columns[0],row.values[table.columns[0].id])||'無題'})} deleteDisabled={busy===`del:${row.id}`}/>}</td>
                   ))}
 
                 </tr>
