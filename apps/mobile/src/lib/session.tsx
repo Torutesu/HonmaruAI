@@ -87,6 +87,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const usedForegroundRetry = useRef(false)
   const attempt = useRef<AbortController | null>(null)
   const confirmed = useRef(false)
+  const account = useRef<string | null>(null)
   const sessionVersion = useRef(0)
   const storage = useRef(Promise.resolve())
   const persist = useCallback((write: () => Promise<void>) => {
@@ -108,6 +109,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     retries.current = 0
     usedForegroundRetry.current = false
     confirmed.current = false
+    account.current = null
     // Even a reissued identical token must confirm membership again.
     if (client.getToken() === next) { setMe(null); setOrgId(null) }
     client.setToken(next)
@@ -125,6 +127,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (attempt.current !== current) return
       const orgs = who.orgs || []
       confirmed.current = true
+      account.current = who.userId
       setOrgId(orgs.some((o) => o.id === stored) ? stored : (who.orgId || orgs[0]?.id || null))
       setMe(who)
       // The channels need not wait on a push permission prompt.
@@ -171,6 +174,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     })
     return () => {
       sub.remove()
+      confirmed.current = false
       sessionVersion.current += 1
       stopConfirming()
     }
@@ -239,8 +243,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       stopConfirming()
       await persist(async () => {
         // Keep the departing credential until push removal finishes.
-        await unregisterPush(api)
+        const departing = account.current
         try {
+          await unregisterPush(api, () => {
+            // A device DELETE is scoped to the old account. Re-register only
+            // after a later sign-in confirms that identity again.
+            if (confirmed.current && sessionVersion.current !== version &&
+                (!departing || departing === account.current)) void registerForPush(api)
+          })
           await SecureStore.deleteItemAsync(TOKEN_KEY)
         } catch (err) {
           resumeConfirmation(version)

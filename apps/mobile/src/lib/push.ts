@@ -91,26 +91,33 @@ export function watchPushToken(api: Api): () => void {
   return () => sub.remove()
 }
 
+async function bounded<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => resolve(undefined), ms)
+  })
+  try { return await Promise.race([work, deadline]) }
+  finally { clearTimeout(timer) }
+}
+
 /// Forget this phone on the Worker, before the session that owns it ends, so
 /// the next person to sign in here is not sent the last one's messages.
-export async function unregisterPush(api: Api): Promise<void> {
-  // Bound the best-effort request even when native fetch ignores abort.
-  // Only this caller clears the local token, never a late response.
-  const controller = new AbortController()
-  const remove = async () => {
-    const token = await SecureStore.getItemAsync(PUSH_TOKEN_KEY)
-    if (token && !controller.signal.aborted) await api.unregisterDevice(token, controller.signal)
+export async function unregisterPush(api: Api, onLateRemoval: () => void): Promise<void> {
+  // Reading the device identifier gets its own deadline. A locked store is
+  // not evidence that there is no device to remove.
+  const token = await bounded(SecureStore.getItemAsync(PUSH_TOKEN_KEY), 10000)
+  if (token === undefined) throw new Error('Could not read push registration. Please try again.')
+  if (!token) return
+
+  // Aborting fetch cannot retract a DELETE already received by the Worker.
+  // Keep observing it so a late completion can repair a fresh registration.
+  const removal = api.unregisterDevice(token).then(() => true, () => false)
+  const removed = await bounded(removal, 5000)
+  if (removed === undefined) {
+    void removal.then(onLateRemoval)
+  } else if (removed) {
+    await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY).catch(() => {})
   }
-  const timeout = setTimeout(() => controller.abort(), 5000)
-  try {
-    await Promise.race([
-      new Promise<void>(resolve => controller.signal.addEventListener('abort', () => resolve(), { once: true })),
-      remove().catch(() => {}),
-    ])
-  } finally {
-    clearTimeout(timeout)
-  }
-  await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY).catch(() => {})
 }
 
 /// Where a tapped notification points: the parsed data on either platform,

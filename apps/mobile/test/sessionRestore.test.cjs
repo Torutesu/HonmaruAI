@@ -31,7 +31,7 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
+function mount(t, { fetchPlan, revision, beforeStoreRead, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
   const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, 'old-device']])
   const calls = []
   const removals = []
@@ -58,6 +58,7 @@ function mount(t, { fetchPlan, revision, readDelay = 0, initialState = 'active',
   })
   const secureStore = {
     getItemAsync: async (key) => {
+      if (beforeStoreRead) await beforeStoreRead(key)
       if (readDelay) await wait(readDelay)
       return store.get(key) ?? null
     },
@@ -498,11 +499,64 @@ test('stalled push removal cannot freeze sign-out or erase the next account regi
   t.mock.timers.tick(5000)
   await flush()
   assert.equal(app.value.token, null)
-  assert.equal(app.removals[0].signal.aborted, true)
+  assert.equal(app.store.get(pushKey), 'old-device')
   await leaving
   await app.value.signIn('B')
   finish(Response.json({ ok: true }))
   await flush()
   assert.equal(app.store.get(pushKey), 'device-B')
   assert.equal(app.value.me.userId, 'B')
+})
+
+test('a slow device lookup still removes the old registration before logout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const app = mount(t, {
+    fetchPlan: () => ok('A'),
+    beforeStoreRead: key => key === pushKey ? new Promise(resolve => setTimeout(resolve, 5001)) : undefined,
+  })
+  await app.confirmation
+  const leaving = app.value.signOut()
+  await flush()
+  t.mock.timers.tick(5000)
+  await flush()
+  assert.equal(app.value.token, 'A')
+  t.mock.timers.tick(1)
+  await leaving
+  assert.equal(app.removals[0].token, 'A')
+  assert.equal(app.value.token, null)
+})
+
+test('same-account sign-in repairs a late server deletion after the network deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let finish
+  const app = mount(t, {
+    fetchPlan: () => ok('A'),
+    unregisterDevice: () => new Promise(resolve => { finish = resolve }),
+  })
+  await app.confirmation
+  const leaving = app.value.signOut()
+  await flush()
+  t.mock.timers.tick(5000)
+  await leaving
+  await app.value.signIn('new-session')
+  assert.deepEqual(app.push, ['A', 'A'])
+  finish(Response.json({ ok: true }))
+  await flush()
+  assert.deepEqual(app.push, ['A', 'A', 'A'])
+})
+
+test('a hung push lookup keeps the token and restores confirmation on timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const app = mount(t, {
+    fetchPlan: n => n === 1 ? new Promise(() => {}) : ok('A'),
+    beforeStoreRead: key => key === pushKey ? new Promise(() => {}) : undefined,
+  })
+  await flush()
+  const leaving = assert.rejects(app.value.signOut(), /push/i)
+  await flush()
+  t.mock.timers.tick(10000)
+  await leaving
+  await flush()
+  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.removals.length, 0)
 })
