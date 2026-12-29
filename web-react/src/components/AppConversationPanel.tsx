@@ -18,15 +18,15 @@ export function mergeMessages(previous:AppMessage[], incoming:AppMessage[]) {
  return [...new Map([...previous,...incoming].map(m=>[m.id,m])).values()].sort((a,b)=>a.id-b.id)
 }
 
-const ConversationMessage = React.memo(function ConversationMessage({api,body,createdAt,authorName,avatar,isAI,locale}:{
- api:HarnessApi;body:string;createdAt:string;authorName:string;avatar:string|undefined;isAI:boolean;locale:string
+const ConversationMessage = React.memo(function ConversationMessage({api,body,createdAt,authorName,avatar,isAI,locale,timeZone}:{
+ api:HarnessApi;body:string;createdAt:string;authorName:string;avatar:string|undefined;isAI:boolean;locale:string;timeZone:string
 }) {
  // The rich formatter reads the workspace emoji store while rendering.
  useCustomEmoji()
  return <article>
   <div className="hx-chat-avatar" aria-hidden="true">{isAI?<Icon name="sparkle" size={14}/>:avatar}</div>
   <div className="hx-chat-message">
-   <div><strong>{authorName}</strong><time dateTime={createdAt}>{new Date(createdAt).toLocaleString(locale)}</time></div>
+   <div><strong>{authorName}</strong><time dateTime={createdAt}>{new Date(createdAt).toLocaleString(locale,{timeZone})}</time></div>
    <div className="hx-chat-body">{renderRich(body,()=>'slk-mention')}</div>
    <MessageAppCards text={body} api={api}/>
   </div>
@@ -36,6 +36,7 @@ const ConversationMessage = React.memo(function ConversationMessage({api,body,cr
 export function AppConversationPanel({api,appId,tableId,rowId,title,context,onClose,initialDraft,onInitialDraftConsumed,annotationDraft,onAnnotationDraftConsumed,onAnnotationsChange}:{api:HarnessApi;appId:string;tableId?:string;rowId?:string;title:string;context?:string;initialDraft?:string;onInitialDraftConsumed?:()=>void;annotationDraft?:{id:string;text:string;marker:AppAnnotationMeta}|null;onAnnotationDraftConsumed?:(id:string)=>void;onAnnotationsChange?:(annotations:AppAnnotation[])=>void;onClose?:()=>void}) {
  const t=useT()
  const locale=getLocale(),memberLabel=t('Member')
+ const timeZone=Intl.DateTimeFormat().resolvedOptions().timeZone
  const [messages,setMessages]=useState<AppMessage[]>([]),[draft,setDraft]=useState(''),[error,setError]=useState(''),[loading,setLoading]=useState(true),[sending,setSending]=useState(false),[hasMore,setHasMore]=useState(false),[older,setOlder]=useState(false)
  const [suggestedDraft,setSuggestedDraft]=useState('')
  const [annotationMeta,setAnnotationMeta]=useState<AppAnnotationMeta|null>(null)
@@ -55,12 +56,38 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  const historyLoaded=useRef(false),readVersion=useRef(0),epoch=useRef(0),pending=useRef(false),request=useRef<{body:string;id:string}|null>(null),list=useRef<HTMLDivElement>(null)
  const historyVersion=useRef(0)
  useLayoutEffect(()=>{const element=list.current;if(!element)return;if(scrollAnchor.current){element.scrollTop=scrollAnchor.current.top+element.scrollHeight-scrollAnchor.current.height;scrollAnchor.current=null}else if(stickToBottom.current)element.scrollTop=element.scrollHeight},[messages,source])
+ const readFailed=useCallback((error:unknown)=>{
+  // Fetch rejects on transport failure. HTTP denials and unknown failures
+  // must invalidate both directions of pagination before another read lands.
+  const status=error instanceof Error && 'status' in error ? error.status : undefined
+  const transient=status===undefined
+   ? error instanceof TypeError || (error instanceof Error && ['AbortError','TimeoutError','NetworkError'].includes(error.name))
+   : typeof status==='number' && [408,429,502,503,504].includes(status)
+  if(!transient){
+   readVersion.current++
+   historyVersion.current++
+   historyLoaded.current=false
+   scrollAnchor.current=null
+   setOlder(false);setHasMore(false);setMessages([]);setSource(null);setSources(null)
+   setAIReplies([]);setProposals([]);setCanEditRecord(false)
+   if(!rowId&&!tableId)annotationsChanged.current?.([])
+  }
+  setError(error instanceof Error?error.message:String(error))
+ },[rowId,tableId])
  const refresh=useCallback(async(generation:number)=>{
-  const read=++readVersion.current;
-  try {const data=await api.conversation(appId,{tableId,rowId});if(generation!==epoch.current||read!==readVersion.current)return;setMessages(previous=>mergeMessages(previous,data.messages));setSource(data.source||null);setAIReplies(data.aiReplies||[]);setProposals(data.proposals||[]);setCanEditRecord(Boolean(data.canEditRecord));annotationsChanged.current?.(data.annotations||[]);if(!historyLoaded.current)setHasMore(data.hasMore);setError('')}
-  catch(e){if(generation===epoch.current&&read===readVersion.current){historyVersion.current++;historyLoaded.current=false;setHasMore(false);setMessages([]);setSource(null);setSources(null);setAIReplies([]);setProposals([]);setCanEditRecord(false);annotationsChanged.current?.([]);setError(e instanceof Error?e.message:String(e))}}
+  const read=++readVersion.current
+  try {
+   const data=await api.conversation(appId,{tableId,rowId})
+   if(generation!==epoch.current||read!==readVersion.current)return
+   setMessages(previous=>mergeMessages(previous,data.messages))
+   setSource(data.source||null);setAIReplies(data.aiReplies||[]);setProposals(data.proposals||[])
+   setCanEditRecord(Boolean(data.canEditRecord))
+   if(!rowId&&!tableId)annotationsChanged.current?.(data.annotations||[])
+   if(!historyLoaded.current)setHasMore(data.hasMore)
+   setError('')
+  }catch(e){if(generation===epoch.current&&read===readVersion.current)readFailed(e)}
   finally {if(generation===epoch.current)setLoading(false)}
- },[api,appId,tableId,rowId])
+ },[api,appId,tableId,rowId,readFailed])
  const reviewProposal=async(id:string,action:'approve'|'reject'|'undo')=>{if(!api.reviewRecordProposal)return;const generation=epoch.current;setReviewing(id);setError('');try{await api.reviewRecordProposal(appId,id,action);if(generation===epoch.current)await refresh(generation)}catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}finally{if(generation===epoch.current)setReviewing('')}}
  useEffect(()=>{
   const generation=++epoch.current
@@ -111,7 +138,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  const loadOlder=async()=>{
   if(older||!messages.length)return
   const generation=epoch.current,version=historyVersion.current
-  // A failed refresh clears the visible history, including pages requested before it.
+  // A denied refresh clears the visible history, including pages requested before it.
   const isCurrent=()=>generation===epoch.current&&version===historyVersion.current
   setOlder(true)
   try {
@@ -119,8 +146,8 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
    if(!isCurrent())return
    if(list.current)scrollAnchor.current={height:list.current.scrollHeight,top:list.current.scrollTop}
    stickToBottom.current=false;setMessages(previous=>mergeMessages(previous,data.messages));historyLoaded.current=true;setHasMore(data.hasMore);setError('')
-  }catch(e){if(isCurrent())setError(e instanceof Error?e.message:String(e))}
-  finally{if(generation===epoch.current)setOlder(false)}
+  }catch(e){if(isCurrent())readFailed(e)}
+  finally{if(isCurrent())setOlder(false)}
  }
  return <section className="hx-object-chat" aria-label={rowId?t('Record conversation'):t('App conversation')}>
   <header><Icon name="message" size={16}/><strong>{title}</strong><button type="button" className="hx-app-icon-button" aria-label={t('Refresh conversation')} onClick={()=>void refresh(epoch.current)}><Icon name="refresh" size={14}/></button>{onClose&&<button type="button" className="hx-app-icon-button" aria-label={t('Close chat')} onClick={onClose}><Icon name="x" size={16}/></button>}</header>
@@ -128,11 +155,11 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
    {hasMore&&<button type="button" className="pill-btn quiet" disabled={older} onClick={()=>void loadOlder()}>{older?t('Loading…'):t('Earlier messages')}</button>}
    {loading?<p className="hx-chat-empty">{t('Loading…')}</p>:!messages.length&&!source&&!error?<div className="hx-chat-empty"><Icon name="message" size={28}/><strong>{rowId?t('Start a conversation about this record'):t('Start a conversation about this app')}</strong><span>{rowId?t('Conversation is saved with this record.'):t('Conversation is saved with this app.')}</span></div>:null}
    {source&&<><a className="hx-chat-origin" href={hashForAppSource(appId,api.orgId)} aria-label={t('Open source thread')}><Icon name="link" size={14}/>{t('Source thread')} · {source.channel.startsWith('b:')?'#'+source.channel.slice(2):t('Original conversation')}</a>
-    {source.messages.map(message=><ConversationMessage key={message.id} api={api} locale={locale} body={message.body} createdAt={message.createdAt}
+    {source.messages.map(message=><ConversationMessage key={message.id} api={api} locale={locale} timeZone={timeZone} body={message.body} createdAt={message.createdAt}
      authorName={message.authorName||(message.kind==='ai'?'AI':memberLabel)} avatar={(message.authorName||memberLabel).slice(0,1)} isAI={message.kind==='ai'}/>)}
    </>}
    {source&&messages.length>0&&<div className="hx-chat-origin">{t('Earlier app conversation')}</div>}
-   {messages.map(message=><ConversationMessage key={message.id} api={api} locale={locale} body={message.body} createdAt={message.createdAt}
+   {messages.map(message=><ConversationMessage key={message.id} api={api} locale={locale} timeZone={timeZone} body={message.body} createdAt={message.createdAt}
     authorName={message.authorName} avatar={Array.from(message.authorName)[0]} isAI={message.authorId==='__app_ai'}/>)}
   </div>
   {aiReplies.some(r=>r.status==='running')&&<div className="hx-chat-context" role="status">{t('AI is preparing a reply…')}</div>}

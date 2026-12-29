@@ -167,3 +167,46 @@ test('a page that was in flight before access was denied cannot restore history'
   expect(tree!.root.findAllByType('article')).toHaveLength(0)
   expect(snapshot()).toContain('Access revoked')
 })
+
+test('the next poll moves retained source, earlier and new messages to the same local zone', async () => {
+  vi.useFakeTimers()
+  const DateTimeFormat = Intl.DateTimeFormat
+  let timeZone = 'America/New_York'
+  vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(function (locale, options) {
+    return new DateTimeFormat(locale, {timeZone, ...options})
+  })
+  const local = Date.prototype.toLocaleString
+  vi.spyOn(Date.prototype, 'toLocaleString').mockImplementation(function (this: Date, locale, options) {
+    return local.call(this, locale, {timeZone, ...options})
+  })
+  const source = {channel: 'b:source', threadId: 'source', messages: [{id: 's1', body: 'Source', createdAt}]}
+  const api = {orgId: 'test', conversation: vi.fn()
+    .mockResolvedValueOnce({...conversation([message(2, 'Recent')], source), hasMore: true})
+    .mockResolvedValueOnce(conversation([message(1, 'Older')]))
+    .mockResolvedValue(conversation([message(2, 'Recent'), message(3, 'New')], source))}
+  await act(async () => { tree = create(panel(api)) })
+  await act(async () => tree!.root.findByProps({className:'pill-btn quiet'}).props.onClick())
+  const times = () => tree!.root.findAllByType('time').map(time => time.children[0])
+  const expected = () => local.call(new Date(createdAt), 'en', {timeZone})
+  expect(times()).toEqual(Array(3).fill(expected()))
+  timeZone = 'Asia/Kolkata'
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+  expect(times()).toEqual(Array(4).fill(expected()))
+  timeZone = 'UTC'
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+  expect(times()).toEqual(Array(4).fill(expected()))
+})
+
+test('300 unchanged messages cost no rich formatting on a poll and only two calls on edit plus reply', async () => {
+  vi.useFakeTimers()
+  const rich = vi.spyOn(MessageParts, 'renderRich')
+  const rows = Array.from({length:300}, (_, i) => message(i+1, 'Existing'))
+  const api = {orgId:'test', conversation:vi.fn().mockImplementation(() => response(conversation(rows)))}
+  await act(async () => { tree = create(panel(api)) })
+  rich.mockClear()
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+  expect(rich).not.toHaveBeenCalled()
+  rows.splice(299, 1, message(300, 'Edited'), message(301, 'Reply'))
+  await act(async () => activity())
+  expect(rich).toHaveBeenCalledTimes(2)
+})
