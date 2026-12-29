@@ -498,30 +498,54 @@ describe('the offline shell', () => {
     expect((await response).status).toBe(status)
   })
 
-  it.each(['session', 'stylesheet', 'no redirect', 'different imports', 'ambiguous', 'private'])(
-    'checks the last complete legacy bundle across successive releases (%s)', async failure => {
-      const cached = warmed(page(built + 'new', '/c/room?org=fixture'))
+  it('does not substitute a cached workspace for a delayed public login page', async () => {
+    vi.useFakeTimers()
+    let body!: ReadableStreamDefaultController<Uint8Array>
+    const origin = page(new ReadableStream({ start(controller) {
+      body = controller
+      body.enqueue(new TextEncoder().encode('<!doctype html>'))
+    } }))
+    const w = worker({ cached: warmed(), fetch: async () => origin })
+    const { response } = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(700)
+    body.enqueue(new TextEncoder().encode('Please sign in'))
+    body.close()
+    expect(await (await response).text()).toBe('<!doctype html>Please sign in')
+  })
+
+  it.each(['session', 'stylesheet', 'damaged archive', 'fresh install'])(
+    'uses the exact workspace from the new build for incomplete legacy upgrades (%s)', async failure => {
+      const cached = warmed(page(built, '/c/room?org=fixture'))
       const store = cached['honmaru-shell-v3']
       store['/index.html'] = legacyRedirect()
-      if (failure === 'no redirect') store['/index.html'] = Object.defineProperty(page(built, '/index.html'), 'type', { value: 'basic' })
       delete store[entry]
-      const bundle = (path: string) => {
-        const source = 'import{a}from"./' + (failure === 'different imports' ? 'different.js' : preload.slice(8)) + '";'
-        const response = new Response(source, { headers: { 'content-type': 'text/javascript' } })
-        if (failure === 'private') response.headers.set('cache-control', 'private')
-        store[path] = Object.defineProperties(response, { url: { value: 'https://app.example' + path }, type: { value: 'basic' } })
-      }
-      const previous = '/assets/index-previous.js'
-      bundle(previous)
-      if (failure === 'ambiguous') bundle('/assets/index-other123.js')
+      store['/assets/index-previous.js'] = assets[entry].clone()
+      store['/assets/index-another1.js'] = assets[entry].clone()
+      const js = '/assets/Dashboard-new.js'
+      const css = '/assets/Dashboard-new.css'
+      const archive = JSON.stringify({ [js]: 'export default 1', [css]: '.workspace{}' })
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(archive))
+      const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
       const fresh = built.replace(entry, '/assets/index-current1.js').replace('</head>',
-        '<meta name="offline-workspace" content="/assets/Dashboard-new.js /assets/Dashboard-new.css"></head>')
-      store['/__honmaru_sign_in_document__'] = page(fresh)
-      store['/assets/index-current1.js'] = assets[entry].clone()
-      if (failure === 'stylesheet') store['/assets/Dashboard-new.js'] = assets[entry].clone()
-      const w = worker({ cached })
-      const result = await w.startNavigation('/').response
-      expect(await result.text()).toBe(['session', 'stylesheet', 'no redirect'].includes(failure) ? built.replace(entry, previous) : fresh)
+        `<meta name="offline-workspace" content="${js} ${css}"><meta name="offline-recovery" content="${hash}"></head>`)
+      const fetch = vi.fn(async (req: { url: string }) => {
+        const path = new URL(req.url).pathname
+        if (path === '/') return page(fresh)
+        if (path === '/assets/index-current1.js') return assets[entry].clone()
+        if (path === '/assets/offline-' + hash + '.json') return new Response(failure === 'damaged archive' ? archive + ' ' : archive)
+        throw new Error('unavailable')
+      })
+      if (failure === 'stylesheet') store[js] = assets[entry].clone()
+      const w = worker({ cached, fetch, upgrading: failure !== 'fresh install' })
+      await w.fire('install', {})
+      if (failure === 'damaged archive' || failure === 'fresh install') {
+        expect(await w.cachedResponse(css)).toBeUndefined()
+        expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+        if (failure === 'fresh install') expect(fetch).toHaveBeenCalledTimes(2)
+        return
+      }
+      expect(await (await w.cachedResponse(css))?.text()).toBe('.workspace{}')
+      expect(await (await w.cachedResponse('/__honmaru_cached_document__'))?.text()).toBe(fresh)
     },
   )
 
@@ -621,7 +645,7 @@ describe('the offline shell', () => {
   it.each([false, true])('races only a stalled public body and keeps refreshing (prior frame redirect: %s)', async frame => {
     vi.useFakeTimers()
     let body!: ReadableStreamDefaultController
-    const origin = new Response(new ReadableStream({ start: controller => { body = controller } }), { headers: { 'content-type': 'text/html' } })
+    const origin = new Response(new ReadableStream({ start: controller => { body = controller; controller.enqueue(new TextEncoder().encode(indexHtml.slice(0, 128))) } }), { headers: { 'content-type': 'text/html' } })
     const w = worker({ cached: warmed(), fetch: async req =>
       req.url.endsWith('/frame') ? Response.redirect('https://app.example/login') : origin })
     if (frame) expect((await w.startNavigation('/frame', { destination: 'iframe' }).response).status).toBe(302)
@@ -736,7 +760,7 @@ describe('the offline shell', () => {
     const held = new Promise<void>(resolve => { finishOldRead = resolve })
     const fresh = built.replace(entry, '/assets/index-new.js')
     const fetch = vi.fn().mockImplementationOnce(async () =>
-      new Response(new ReadableStream(), { headers: { 'content-type': 'text/html' } }))
+      new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(indexHtml.slice(0, 128))) } }), { headers: { 'content-type': 'text/html' } }))
       .mockImplementation(async (request: { url: string }) =>
         new URL(request.url).pathname === '/' ? page(fresh) : assets[entry].clone())
     const w = worker({
