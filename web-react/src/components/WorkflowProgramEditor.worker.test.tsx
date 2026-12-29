@@ -195,3 +195,43 @@ test('handles a warm worker failure during the debounce and cleans up an unused 
   expect(diagnostics().findByType('code').props.children).toBe('export const repaired = 3;\n')
   expect(SyntaxWorker.instances).toHaveLength(3)
 })
+
+test('a stalled check yields to another editor, retries once and ignores late worker events', async () => {
+  await act(async () => { tree = create(<>{editor('const first = 1')}{editor('const second = 2')}</>) })
+  await debounce()
+  const [stalled] = SyntaxWorker.instances
+  const lateReply = stalled.onmessage
+  const lateError = stalled.onerror
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+  expect(stalled.terminate).toHaveBeenCalledOnce()
+  const replacement = SyntaxWorker.instances[1]
+  expect(replacement.postMessage.mock.calls).toEqual([['const second = 2']])
+  await act(async () => {
+    lateReply?.({ data: { diagnostics: [], output: 'wrong editor' } })
+    lateError?.()
+  })
+  expect(replacement.terminate).not.toHaveBeenCalled()
+  expect(tree!.root.findAllByType('code')).toHaveLength(0)
+  await act(async () => replacement.respond('second'))
+  expect(replacement.postMessage.mock.calls[1]).toEqual(['const first = 1'])
+  await act(async () => replacement.respond('first'))
+  expect(tree!.root.findAllByType('code').map(node => node.props.children)).toEqual(['first', 'second'])
+  await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+  expect(replacement.terminate).not.toHaveBeenCalled()
+})
+
+test('a stalled superseded edit cannot replace the latest draft and repeated stalls are bounded', async () => {
+  await show('const old = 1')
+  await debounce()
+  await show('const latest = 2')
+  await debounce()
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  expect(SyntaxWorker.instances.map(worker => worker.postMessage.mock.calls)).toEqual([
+    [['const old = 1']], [['const latest = 2']], [['const latest = 2']],
+  ])
+  expect(diagnostics().findByProps({role:'status'}).children.join('')).toContain('Saving is still available')
+  await show('const next = 3')
+  await debounce()
+  await act(async () => SyntaxWorker.instances[3].respond('next'))
+  expect(diagnostics().findByType('code').props.children).toBe('next')
+})
