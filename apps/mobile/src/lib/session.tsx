@@ -48,35 +48,39 @@ interface SessionValue {
   api: Api
   token: string | null
   isCurrentToken: (token: string | null) => boolean
-  retryConfirmation: () => void
   me: Me | null
   orgId: string | null
   /// `orgId`: where to land — the workspace an invitation just let them into.
   signIn: (token: string, orgId?: string | null) => Promise<void>
   signOut: () => Promise<void>
   chooseOrg: (orgId: string) => Promise<void>
+  retryConfirmation: () => void
 }
 
 const SessionContext = createContext<SessionValue | null>(null)
 
 // Keep the request-time credential behind a stable client, outside render.
-function createSessionClient() {
+function createSessionClient(clearIdentity: () => void) {
   let currentToken: string | null = null
   return {
     api: new Api({ base: API_BASE, token: () => currentToken }),
     getToken: () => currentToken,
     isCurrentToken: (token: string | null) => token !== null && token === currentToken,
-    setToken: (next: string | null) => { currentToken = next },
+    setToken: (next: string | null) => {
+      // The previous profile cannot authorize screens under a replacement token.
+      if (currentToken !== next) clearIdentity()
+      currentToken = next
+    },
   }
 }
 
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [client] = useState(createSessionClient)
-  const api = client.api
   const [ready, setReady] = useState(false)
   const [token, setToken] = useState<string | null>(null)
   const [me, setMe] = useState<Me | null>(null)
   const [orgId, setOrgId] = useState<string | null>(null)
+  const [client] = useState(() => createSessionClient(() => { setMe(null); setOrgId(null) }))
+  const api = client.api
 
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const retries = useRef(0)
@@ -104,7 +108,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     retries.current = 0
     usedForegroundRetry.current = false
     confirmed.current = false
-    setMe(null); setOrgId(null)
+    // Even a reissued identical token must confirm membership again.
+    if (client.getToken() === next) { setMe(null); setOrgId(null) }
     client.setToken(next)
     setToken(next)
   }, [client, stopConfirming])
@@ -198,11 +203,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const value: SessionValue = {
     ready, api, token, me, orgId, isCurrentToken: client.isCurrentToken,
-    retryConfirmation: () => {
-      if (token && client.getToken() === token && (attempt.current || retryTimer.current !== null)) {
-        resumeConfirmation(sessionVersion.current)
-      }
-    },
     signIn: async (next, landIn) => {
       const version = ++sessionVersion.current
       stopConfirming()
@@ -254,6 +254,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           replaceSession(null)
         }
       })
+    },
+    retryConfirmation: () => {
+      if (token && client.getToken() === token && (attempt.current || retryTimer.current !== null)) {
+        resumeConfirmation(sessionVersion.current)
+      }
     },
     chooseOrg: async (next) => {
       if (!token || client.getToken() !== token) return
