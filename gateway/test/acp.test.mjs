@@ -64,7 +64,7 @@ test('ACP v1 keeps host capabilities disabled, reuses agent-owned auth, and pres
   assert.ok(!JSON.stringify(progress).includes('do not forward'));
 });
 
-async function progressAgent(updates, { outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [] } = {}) {
+async function progressAgent(updates, { outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [], separateRead = false } = {}) {
   directory ||= await mkdtemp(join(tmpdir(), 'honmaru-acp-progress-'));
   const agentFile = join(directory, 'agent.cjs');
   await writeFile(agentFile, `
@@ -79,11 +79,40 @@ async function progressAgent(updates, { outcome = { result: { stopReason: 'end_t
       if (method === 'session/prompt') send(
         ...${JSON.stringify(updates)}.map(notification),
         { id, ...${JSON.stringify(outcome)} },
-        ...${JSON.stringify(lateUpdates)}.map(notification),
+        ...${JSON.stringify(separateRead ? [] : lateUpdates)}.map(notification),
+      );
+      if (method === 'session/prompt' && ${separateRead}) setTimeout(
+        () => send(...${JSON.stringify(lateUpdates)}.map(notification)), 30,
       );
     });
   `);
   return { fixture: { command: process.execPath, args: [agentFile], cwd: directory } };
+}
+
+for (const stalled of [false, true]) {
+  test('ACP includes a separate trailing read with ' + (stalled ? 'stalled' : 'fast') + ' progress', async t => {
+    const chunk = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    const acpAgents = await progressAgent([chunk('first')], {
+      separateRead: true, lateUpdates: [chunk(' last')],
+    });
+    let uploadSignal, completed = false;
+    const start = performance.now();
+    const result = await runAcp({ agentKey: 'fixture', prompt: 'Run checks' }, {
+      acpAgents, timeoutMs: 5000,
+      onProgress: async (_, { signal }) => {
+        uploadSignal = signal;
+        if (stalled) {
+          await sleep(2000, undefined, { signal });
+          completed = true;
+        }
+      },
+    });
+    const elapsed = performance.now() - start;
+    t.diagnostic('turn duration ' + Math.round(elapsed) + 'ms');
+    assert.equal(JSON.parse(result.stdout).text, 'first last');
+    assert.ok(uploadSignal.aborted);
+    assert.equal(completed, false);
+  });
 }
 
 test('ACP coalesces a slow mixed progress burst and sends the newest summaries before returning the reply', async () => {

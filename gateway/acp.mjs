@@ -8,6 +8,7 @@ const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const MAX_PROMPT_BYTES = 48 * 1024;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_TEXT_BYTES = 48 * 1024;
+const ACP_REPLY_DRAIN_MS = 200;
 const ACP_CANCEL_GRACE_MS = 3000;
 const ACP_CANCEL_TERM_MS = 750;
 const ACP_PERMISSION_POLICIES = new Set(['default', 'strict']);
@@ -310,6 +311,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
   };
   rpc.onNotification = message => {
     if (message.method !== 'session/update' || signal?.aborted) return;
+    if (promptSent && sessionId && message.params?.sessionId && message.params.sessionId !== sessionId) return;
     sessionActivity = true;
     const update = message.params?.update;
     if (update?.sessionUpdate === 'agent_message_chunk') {
@@ -319,7 +321,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
         text.push(allowed); textBytes += Buffer.byteLength(allowed);
       }
     }
-    // Reply chunks sharing a read with the prompt response still count, but
+    // Reply chunks arriving just after the prompt response still count, but
     // progress from notifications after the response would be stale.
     if (promptRequestId !== null && !rpc.pending.has(promptRequestId)) return;
     let progress = null;
@@ -419,7 +421,22 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     promptBlocks.push({ type: 'text', text: prompt });
     promptSent = true;
     const result = await rpc.request('session/prompt', { sessionId, prompt: promptBlocks }, remaining());
-    if (result.stopReason !== 'cancelled') await progressUpload;
+    // Some adapters write the final reply chunk after the response. Give
+    // stdout a bounded drain independent of progress transport latency.
+    // Pending summaries can upload concurrently, never extend this wait.
+    if (result.stopReason !== 'cancelled' && !signal?.aborted && !child.stdout.readableEnded) {
+      await new Promise(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          child.stdout.off('end', done);
+          signal?.removeEventListener('abort', done);
+          resolve();
+        };
+        const timer = setTimeout(done, Math.min(ACP_REPLY_DRAIN_MS, remaining()));
+        child.stdout.once('end', done);
+        signal?.addEventListener('abort', done, { once: true });
+      });
+    }
     if (signal?.aborted) throw new Error('ACP run cancelled.');
     const answer = text.join('').trim();
     return { status: result.stopReason === 'cancelled' ? 'failed' : 'succeeded', stdout: JSON.stringify({ text: answer, sessionId, stopReason: result.stopReason || null }), stderr: '', exitCode: 0 };
@@ -434,8 +451,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     };
   } finally {
     rpc.onNotification = () => {};
-    // Successful turns have drained. On failure, cancel the transport and
-    // let the job finish even if its progress callback ignores cancellation.
+    // Finish even if an optional progress callback ignores cancellation.
     progressStop.abort();
     pendingProgress.length = 0;
     clearTimeout(cancelTermTimer);
