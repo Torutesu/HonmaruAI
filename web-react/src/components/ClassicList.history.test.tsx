@@ -2,7 +2,7 @@ import React from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { expect, test, vi } from 'vitest'
 import { ClassicList } from './ClassicList'
-import * as messageParts from './MessageParts'
+import * as appLinks from '../utils/appLinks'
 
 test('earlier history reports progress without redrawing loaded messages and retries after a dropped read', async () => {
   const saved = new Map<string, string>()
@@ -40,7 +40,7 @@ test('earlier history reports progress without redrawing loaded messages and ret
     }
     return new Response(null, { status: 404 })
   }))
-  const renderRich = vi.spyOn(messageParts, 'renderRich')
+  const parseLink = vi.spyOn(appLinks, 'parseAppLink')
   let tree: ReactTestRenderer | undefined
   try {
     const noop = () => {}
@@ -55,7 +55,7 @@ test('earlier history reports progress without redrawing loaded messages and ret
         onCreateChannel={changeChannel} onRenameChannel={changeChannel} onDeleteChannel={changeChannel}
       />)
     })
-    expect(renderRich).toHaveBeenCalledWith(message.body, expect.any(Function))
+    expect(parseLink).toHaveBeenCalledWith(message.body)
     const root = tree!.root
     const pager = () => root.findByProps({ className: 'slk-older' })
     const button = () => pager().findByType('button')
@@ -63,18 +63,18 @@ test('earlier history reports progress without redrawing loaded messages and ret
     const control = button()
     const click = control.props.onClick
 
-    renderRich.mockClear()
+    parseLink.mockClear()
     act(() => { click(); click() })
     expect(status().children.join('')).toBe('Loading earlier messages…')
     expect(readOlder).toHaveBeenCalledTimes(1)
-    expect(renderRich).not.toHaveBeenCalled()
+    expect(parseLink).not.toHaveBeenCalled()
     expect(button()).toBe(control)
     expect(control.props['aria-disabled']).toBe(true)
 
     await act(async () => drop(new TypeError('Network error')))
     expect(button().children.join('')).toBe('Earlier messages')
     expect(status().children.join('')).toBe('')
-    expect(renderRich).not.toHaveBeenCalled()
+    expect(parseLink).not.toHaveBeenCalled()
     expect(button()).toBe(control)
     expect(control.props['aria-disabled']).toBeUndefined()
 
@@ -88,7 +88,7 @@ test('earlier history reports progress without redrawing loaded messages and ret
     expect(root.findAllByType('article').map(row => row.props.id)).toEqual(['msg-older', 'msg-recent'])
   } finally {
     act(() => tree?.unmount())
-    renderRich.mockRestore()
+    parseLink.mockRestore()
     vi.unstubAllGlobals()
   }
 })
