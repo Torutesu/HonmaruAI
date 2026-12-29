@@ -144,3 +144,56 @@ test('once returns after one finished job without starting the background poller
   }, { once: true });
   assert.deepEqual(paths, ['claim', 'jobs/job/finish']);
 });
+
+test('four-second ACP jobs share the edge window with default Remote MCP polls', async t => {
+  const { advance, now } = clock(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const requests = [], delivered = [], errors = [];
+  let claims = 0, runs = 0, polls = 0;
+  const serving = serve(async (path, body) => {
+    requests.push(now());
+    while (requests[0] <= now() - 300000) requests.shift();
+    if (requests.length > 600) throw Object.assign(Error('quota'), { status: 429 });
+    if (path === 'remote-mcp/claim') polls++;
+    if (path === 'claim') return { job: { id: ++claims, lease: 'lease', payload: { acp: true } } };
+    if (path.endsWith('/finish')) delivered.push(body.stdout);
+    return {};
+  }, {
+    signal: stop.signal, onError: error => errors.push(error),
+    runAcpAgent: async (_, { onProgress }) => {
+      const id = ++runs;
+      for (let i = 0; i < 6; i++) await onProgress({ title: String(i) });
+      await new Promise(resolve => setTimeout(resolve, 4000));
+      return { status: 'succeeded', stdout: String(id) };
+    },
+  });
+  await advance(0);
+  for (let i = 0; i < 610; i++) await advance(1000);
+  stop.abort();
+  await advance(4000);
+  await serving;
+  t.diagnostic(JSON.stringify({ polls, claims, runs, delivered: delivered.length, errors: errors.length }));
+  assert.deepEqual(errors, []);
+  assert.ok(polls >= 380 && claims >= 80);
+  assert.equal(runs, claims);
+  assert.deepEqual(delivered, Array.from({ length: runs }, (_, i) => String(i + 1)));
+});
+
+test('a 429 beyond the usual retry minute resends the same result before lease expiry', async t => {
+  const { advance, now } = clock(t);
+  let runs = 0, attempts = 0;
+  const errors = [];
+  const pending = serve(async path => {
+    if (path === 'claim') return { job };
+    attempts++;
+    if (now() < 70000) throw Object.assign(Error('quota'), { status: 429 });
+    return {};
+  }, { once: true, beforeClaim: () => runs++, onError: error => errors.push(error) });
+  await advance(0);
+  for (const delay of [1, 2, 4, 8, 15, 15, 15, 5, 5]) await advance(delay * 1000);
+  await pending;
+  assert.deepEqual(errors, []);
+  assert.equal(runs, 1);
+  assert.equal(attempts, 10);
+});

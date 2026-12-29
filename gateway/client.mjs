@@ -87,7 +87,7 @@ export async function serveRemoteMcpEgress(call, { signal, onError = () => {}, o
       onError(error.status || 'remote-mcp-egress');
     }
     if (once) return;
-    try { await sleep(intervalMs, undefined, { signal }); } catch { return; }
+    try { await timers.setTimeout(intervalMs, undefined, { signal }); } catch { return; }
   }
 }
 
@@ -102,6 +102,7 @@ async function processExecutionJob(call, { signal, run = runIsolated, runWorkflo
   capabilities.push('browser-action-v1');
   const localAcpAgents=configuredAcpAgentIds(acpAgents);
   if(localAcpAgents.length)capabilities.push('acp-v1');
+  const claimedAt = performance.now();
   const { job } = await call('claim',{capabilities,acpAgents:localAcpAgents});
   if (!job) return 'empty';
   const cancel = new AbortController();
@@ -318,16 +319,39 @@ async function processExecutionJob(call, { signal, run = runIsolated, runWorkflo
       try { await call(`jobs/${job.id}/finish`, { lease: job.lease, ...result }); return 'finished'; }
       catch (error) {
         if (error.code === 'already_finished') return 'finished';
-        if (!transient(error) || refused || attempt >= retryMs.length || signal?.aborted) throw error;
+        if (!transient(error) || refused || signal?.aborted) throw error;
+        // A shared edge window may reopen after the normal retry minute.
+        // Stay inside the original 90s lease even without a heartbeat.
+        if (attempt >= retryMs.length && (error.status !== 429 || retryMs !== FINISH_RETRY_MS ||
+            performance.now() - claimedAt >= 84000)) throw error;
       }
-      try { await sleep(retryMs[attempt], undefined, { signal }); } catch { return 'interrupted'; }
+      try { await timers.setTimeout(retryMs[attempt] ?? 5000, undefined, { signal }); } catch { return 'interrupted'; }
     }
   } finally { clearInterval(heartbeat); signal?.removeEventListener('abort', abort); }
 }
 
 const CLAIM_INTERVAL_MS = 5000;
 
-export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
+export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, runAcpAgent = runAcp, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
+  // All three clients share the 600-request edge window. Reserve 40
+  // requests for live leases and delivery. Suppress optional summaries
+  // sooner so a burst of tool updates cannot starve either polling loop.
+  const requests = [], summaries = [];
+  const metered = send => async (path, ...args) => {
+    const now = performance.now();
+    while (requests.length && requests[0] <= now - 300000) requests.shift();
+    if (requests.length >= 560 && (path === 'claim' || path === 'remote-mcp/claim')) return {};
+    if (path.endsWith('/progress')) {
+      // Leave space for 300 Remote MCP polls and 60 claim/finish pairs.
+      while (summaries.length && summaries[0] <= now - 300000) summaries.shift();
+      if (summaries.length >= 120 || requests.length >= 560) return {};
+      summaries.push(now);
+    }
+    requests.push(now);
+    return send(path, ...args);
+  };
+  call = metered(call);
+  if (document) document = { ...document, call: metered(document.call) };
   let preferDocument=false;
   let nextClaimAt = performance.now() - CLAIM_INTERVAL_MS;
   const egressStop = new AbortController();
@@ -348,7 +372,7 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
         await beforeClaim();
         if (!signal?.aborted) {
           const executionAttempt = async () => {
-            const outcome = await processExecutionJob(call, { signal, acpAgents });
+            const outcome = await processExecutionJob(call, { signal, acpAgents, runAcpAgent });
             finished = outcome === 'finished';
             return outcome !== 'empty';
           };
