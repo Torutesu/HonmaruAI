@@ -21,7 +21,22 @@ const NEAR_POLL_MS=1_000
 export function mergeMessages(previous:AppMessage[], incoming:AppMessage[]) {
  return [...new Map([...previous,...incoming].map(m=>[m.id,m])).values()].sort((a,b)=>a.id-b.id)
 }
-export function AppConversationPanel({api,appId,tableId,rowId,title,context,onClose,initialDraft,onInitialDraftConsumed,annotationDraft,onAnnotationDraftConsumed,onAnnotationsChange}:{api:HarnessApi;appId:string;tableId?:string;rowId?:string;title:string;context?:string;initialDraft?:string;onInitialDraftConsumed?:()=>void;annotationDraft?:{id:string;text:string;marker:AppAnnotationMeta}|null;onAnnotationDraftConsumed?:(id:string)=>void;onAnnotationsChange?:(annotations:AppAnnotation[])=>void;onClose?:()=>void}) {
+// One AppView owns two independent reads of the same app conversation.
+// Record conversations have their own permissions and never share this state.
+export interface AppConversationAccess {
+ version:number
+ invalidatePins:()=>void
+ denyPanel?:()=>void
+}
+
+export function isTransientConversationError(error:unknown){
+  const status=typeof error==='object' && error!==null && 'status' in error ? error.status : undefined
+  return status===undefined
+   ? error instanceof TypeError || (error instanceof Error && ['AbortError','TimeoutError','NetworkError'].includes(error.name))
+   : typeof status==='number' && (status===408 || status===429 || (status>=500 && status<600))
+}
+
+export function AppConversationPanel({api,appId,tableId,rowId,title,context,onClose,initialDraft,onInitialDraftConsumed,annotationDraft,onAnnotationDraftConsumed,onAnnotationsChange,access}:{access?:AppConversationAccess;api:HarnessApi;appId:string;tableId?:string;rowId?:string;title:string;context?:string;initialDraft?:string;onInitialDraftConsumed?:()=>void;annotationDraft?:{id:string;text:string;marker:AppAnnotationMeta}|null;onAnnotationDraftConsumed?:(id:string)=>void;onAnnotationsChange?:(annotations:AppAnnotation[])=>void;onClose?:()=>void}) {
  const t=useT()
  const [messages,setMessages]=useState<AppMessage[]>([]),[draft,setDraft]=useState(''),[error,setError]=useState(''),[loading,setLoading]=useState(true),[sending,setSending]=useState(false),[hasMore,setHasMore]=useState(false),[older,setOlder]=useState(false)
  const [suggestedDraft,setSuggestedDraft]=useState('')
@@ -36,38 +51,43 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  useEffect(()=>{let active=true;setMembers([]);if(api.members)void api.members().then(r=>{if(active)setMembers(r.members)},()=>{});return()=>{active=false}},[api])
  const sourceRead=useRef('')
  useEffect(()=>{const last=source?.messages.at(-1);if(!source||!last||!api.markSourceRead||document.visibilityState!=='visible')return;const key=source.threadId+':'+last.id;if(sourceRead.current===key)return;sourceRead.current=key;void api.markSourceRead(source.channel,source.threadId,last.createdAt).catch(()=>{if(sourceRead.current===key)sourceRead.current=''})},[api,source])
- const chooseSource=async(messageId:string)=>{const generation=epoch.current;setLinking(true);try{await api.inheritConversation(appId,messageId);if(generation!==epoch.current)return;setSources(null);await refresh(generation)}catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}finally{if(generation===epoch.current)setLinking(false)}}
- const findSources=async()=>{if(sources){setSources(null);return}const generation=epoch.current;try{const result=await api.conversationSources(appId);if(generation===epoch.current)setSources(result.candidates)}catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}}
  const stickToBottom=useRef(true),scrollAnchor=useRef<{height:number;top:number}|null>(null)
  const historyLoaded=useRef(false),readVersion=useRef(0),epoch=useRef(0),pending=useRef(false),request=useRef<{body:string;id:string}|null>(null),list=useRef<HTMLDivElement>(null)
  const historyVersion=useRef(0)
+ const [denied,setDenied]=useState(false)
  useLayoutEffect(()=>{const element=list.current;if(!element)return;if(scrollAnchor.current){element.scrollTop=scrollAnchor.current.top+element.scrollHeight-scrollAnchor.current.height;scrollAnchor.current=null}else if(stickToBottom.current)element.scrollTop=element.scrollHeight},[messages,source])
  const readFailed=useCallback((error:unknown, superseded=false)=>{
   // Fetch rejects on transport failure. HTTP denials and unknown failures
   // must invalidate both directions of pagination before another read lands.
-  const status=typeof error==='object' && error!==null && 'status' in error ? error.status : undefined
-  const transient=status===undefined
-   ? error instanceof TypeError || (error instanceof Error && ['AbortError','TimeoutError','NetworkError'].includes(error.name))
-   : typeof status==='number' && (status===408 || status===429 || (status>=500 && status<600))
+  const transient=isTransientConversationError(error)
   // A newer request may also fail. Never let it mask a denial from
   // the same conversation, even if the denial arrives second.
   if(transient && superseded)return
   if(!transient){
    readVersion.current++
    historyVersion.current++
+   setLoading(false);setLinking(false);setDenied(true)
+   sourceRead.current=''
+   access?.invalidatePins()
    historyLoaded.current=false
    scrollAnchor.current=null
    setOlder(false);setHasMore(false);setMessages([]);setSource(null);setSources(null)
    setAIReplies([]);setProposals([]);setCanEditRecord(false)
-   if(!rowId&&!tableId)annotationsChanged.current?.([])
+   if(!access&&!rowId&&!tableId)annotationsChanged.current?.([])
   }
   setError(error instanceof Error?error.message:String(error))
- },[rowId,tableId])
+ },[rowId,tableId,access])
+ useLayoutEffect(()=>{
+  if(!access)return
+  access.denyPanel=()=>readFailed(new Error(t('Unavailable')))
+  return()=>{delete access.denyPanel}
+ },[access,readFailed,t])
  const refresh=useCallback(async(generation:number)=>{
   const read=++readVersion.current,version=historyVersion.current
   try {
    const data=await api.conversation(appId,{tableId,rowId})
    if(generation!==epoch.current||read!==readVersion.current)return
+   setDenied(false)
    setMessages(previous=>mergeMessages(previous,data.messages))
    setSource(data.source||null);setAIReplies(data.aiReplies||[]);setProposals(data.proposals||[])
    setCanEditRecord(Boolean(data.canEditRecord))
@@ -77,7 +97,32 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   }catch(e){if(generation===epoch.current&&version===historyVersion.current)readFailed(e,read!==readVersion.current)}
   finally {if(generation===epoch.current)setLoading(false)}
  },[api,appId,tableId,rowId,readFailed])
- const reviewProposal=async(id:string,action:'approve'|'reject'|'undo')=>{if(!api.reviewRecordProposal)return;const generation=epoch.current;setReviewing(id);setError('');try{await api.reviewRecordProposal(appId,id,action);if(generation===epoch.current)await refresh(generation)}catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}finally{if(generation===epoch.current)setReviewing('')}}
+ const chooseSource=async(messageId:string)=>{
+  const generation=epoch.current,version=historyVersion.current
+  const current=()=>generation===epoch.current&&version===historyVersion.current
+  setLinking(true)
+  try{
+   await api.inheritConversation(appId,messageId)
+   if(!current())return
+   setSources(null)
+   await refresh(generation)
+  }catch(e){if(current())actionFailed(e)}
+  finally{if(current())setLinking(false)}
+ }
+ const findSources=async()=>{
+  if(sources){setSources(null);return}
+  const generation=epoch.current,version=historyVersion.current
+  const current=()=>generation===epoch.current&&version===historyVersion.current
+  try{
+   const result=await api.conversationSources(appId)
+   if(current())setSources(result.candidates)
+  }catch(e){if(current())actionFailed(e)}
+ }
+ function actionFailed(error:unknown){
+  if(typeof error==='object'&&error!==null&&'status' in error&&[401,403,404,410].includes(Number(error.status)))readFailed(error)
+  else setError(error instanceof Error?error.message:String(error))
+ }
+ const reviewProposal=async(id:string,action:'approve'|'reject'|'undo')=>{if(!api.reviewRecordProposal)return;const generation=epoch.current;setReviewing(id);setError('');try{await api.reviewRecordProposal(appId,id,action);if(generation===epoch.current)await refresh(generation)}catch(e){if(generation===epoch.current)actionFailed(e)}finally{if(generation===epoch.current)setReviewing('')}}
  useEffect(()=>{
   const generation=++epoch.current
   sourceRead.current='';setMessages([]);setSource(null);setSources(null);setLinking(false);setAIReplies([]);setProposals([]);setCanEditRecord(false)
@@ -150,7 +195,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   e.preventDefault();const body=draft.trim();if(!body||pending.current)return;const generation=epoch.current;pending.current=true;setSending(true);setError('');
   if(request.current?.body!==body)request.current={body,id:crypto.randomUUID()};
   try {await api.postConversation(appId,{tableId,rowId},body,request.current.id,annotationMeta||undefined);if(generation!==epoch.current)return;saveDraft('');setAnnotationMeta(null);api.drafts?.writeAnnotation?.(null,appId,tableId,rowId);request.current=null;stickToBottom.current=true;await refresh(generation);list.current?.scrollTo({top:list.current.scrollHeight,behavior:'smooth'})}
-  catch(e){if(generation===epoch.current)setError(e instanceof Error?e.message:String(e))}
+  catch(e){if(generation===epoch.current)actionFailed(e)}
   finally{if(generation===epoch.current){pending.current=false;setSending(false)}}
  }
  const appendSuggestedDraft=()=>{
@@ -190,7 +235,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   {aiReplies.some(r=>r.status==='running')&&<div className="hx-chat-context" role="status">{t('AI is preparing a reply…')}</div>}
   {aiReplies[0]?.status==='failed'&&<div className="hx-chat-error" role="status">{aiReplies[0].error}</div>}
   {proposals.map(proposal=><section className="hx-chat-context" key={proposal.id} aria-label={t('AI record change proposal')}><strong>{t(({pending:'Proposed change',applying:'Checking change…',applied:'Change applied',undone:'Change undone',rejected:'Proposal declined'} as const)[proposal.status as 'pending'|'applying'|'applied'|'undone'|'rejected']||'Change could not be applied')}</strong><ul>{proposal.fields.map(field=><li key={field.id}><b>{field.name}</b>: {typeof field.value==='string'?field.value:JSON.stringify(field.value)}</li>)}</ul>{proposal.status==='pending'&&(!proposal.expiresAt||Date.parse(proposal.expiresAt)>Date.now())&&<div>{canEditRecord?<><button type="button" className="pill-btn" disabled={Boolean(reviewing)} onClick={()=>void reviewProposal(proposal.id,'approve')}>{reviewing===proposal.id?t('Processing…'):t('Review and apply')}</button> <button type="button" className="pill-btn quiet" disabled={Boolean(reviewing)} onClick={()=>void reviewProposal(proposal.id,'reject')}>{t('Decline')}</button></>:<span>{t('A member with record write access can review this change.')}</span>}</div>}{proposal.status==='applied'&&proposal.appliedUpdatedAt&&canEditRecord&&<button type="button" className="pill-btn quiet" disabled={Boolean(reviewing)} onClick={()=>void reviewProposal(proposal.id,'undo')}>{t('Undo')}</button>}</section>)}
-  {!rowId&&!source&&<div className="hx-chat-source"><button type="button" disabled={linking||loading} onClick={()=>void findSources()}><Icon name="link" size={14}/>{t('Carry over a source thread')}</button>{sources&&<div><p>{t('Future messages will also appear in the selected thread. Its existing access rules stay in place.')}</p>{sources.length?<select aria-label={t('Source thread')} defaultValue="" disabled={linking} onChange={e=>{if(e.target.value)void chooseSource(e.target.value)}}><option value="">{t('Choose a thread')}</option>{sources.map(s=><option key={s.id} value={s.id}>{s.channel.startsWith('b:')?'#'+s.channel.slice(2):t('Original conversation')} · {s.body}</option>)}</select>:<p>{t('No selectable threads are available in rooms linked to this app.')}</p>}</div>}</div>}
+  {!denied&&!rowId&&!source&&<div className="hx-chat-source"><button type="button" disabled={linking||loading} onClick={()=>void findSources()}><Icon name="link" size={14}/>{t('Carry over a source thread')}</button>{sources&&<div><p>{t('Future messages will also appear in the selected thread. Its existing access rules stay in place.')}</p>{sources.length?<select aria-label={t('Source thread')} defaultValue="" disabled={linking} onChange={e=>{if(e.target.value)void chooseSource(e.target.value)}}><option value="">{t('Choose a thread')}</option>{sources.map(s=><option key={s.id} value={s.id}>{s.channel.startsWith('b:')?'#'+s.channel.slice(2):t('Original conversation')} · {s.body}</option>)}</select>:<p>{t('No selectable threads are available in rooms linked to this app.')}</p>}</div>}</div>}
   {error&&<div className="hx-chat-error" role="alert">{error}<button type="button" onClick={()=>void refresh(epoch.current)}>{t('Reload')}</button></div>}
   {context&&<div className="hx-chat-context">{context}</div>}
   <DraftSuggestion draft={suggestedDraft} onAppend={appendSuggestedDraft} onDismiss={dismissSuggestedDraft}/>
