@@ -436,7 +436,7 @@ test('failed logout and restart cannot leak earlier conversations to another acc
   assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'bob'), 'new')
 })
 
-test('unowned earlier drafts stay untouched and never populate a new box', async () => {
+test('unowned earlier drafts stay quarantined until logout removes them for rollback', async () => {
   const { draft, disk, fresh } = setup()
   const old = 'honmaru.draft.org_7croom'
   disk.set(old, 'unowned')
@@ -446,5 +446,78 @@ test('unowned earlier drafts stay untouched and never populate a new box', async
   assert.equal(disk.get(old), 'unowned')
   assert.equal(await fresh().loadDraft('org', 'room', 'v2', 'alice'), 'mine')
   await draft.clearDrafts()
-  assert.equal(disk.get(old), 'unowned')
+  assert.equal(disk.has(old), false)
+})
+
+test('a transient index failure does not lose the entire burst', async () => {
+  const { draft, fresh, intercept, calls } = setup()
+  let failed = false
+  intercept((op, key) => {
+    if (!failed && op === 'get' && key === indexKey) {
+      failed = true
+      throw Error('locked')
+    }
+  })
+  await Promise.all(Array.from({ length: 30 }, (_, i) => draft.saveDraft('org', 'room', String(i))))
+  assert.equal(await fresh().loadDraft('org', 'room'), '29')
+  assert.equal(calls.filter(c => c.operation === 'set' && c.key !== indexKey).length, 1)
+})
+
+test('22 small drafts survive a 2048 byte storage limit, send and logout', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  intercept((op, key, value) => {
+    if (op === 'set' && Buffer.byteLength(value) > 2048) throw Error('too large')
+  })
+  const rooms = Array.from({ length: 22 }, (_, i) => JSON.stringify(['room-' + 'r'.repeat(36) + i, null]))
+  const owner = 'user-' + 'a'.repeat(36)
+  for (const room of rooms) await draft.saveDraft('workspace-1234', room, room, 'v2', owner)
+  const read = room => fresh().loadDraft('workspace-1234', room, 'v2', owner)
+  assert.deepEqual(await Promise.all(rooms.map(read)), rooms)
+  await fresh().saveDraft('workspace-1234', rooms[16], '', 'v2', owner)
+  assert.equal(await read(rooms[16]), '')
+  assert.equal(await read(rooms[21]), rooms[21])
+  await fresh().clearDrafts()
+  assert.equal(disk.size, 0)
+})
+
+test('earlier composer saves edits after a failed restore without autosaving the blank box', async () => {
+  const { draft, fresh, intercept } = setup()
+  const box = JSON.stringify(['room', null])
+  await draft.saveDraft('org', box, 'kept', 'v2', 'alice')
+  let failures = 2
+  intercept((op, key) => {
+    if (op === 'get' && key === indexKey && failures-- > 0) throw Error('locked')
+  })
+  const component = readFileSync(new URL('../src/components/EarlierConversation.tsx', import.meta.url), 'utf8')
+  const effects = []
+  const restore = stripTypeScriptTypes(component.slice(component.indexOf('  const draftFor'), component.indexOf('  const shown')))
+  const render = new Function('useRef', 'useEffect', 'loadDraft', 'saveDraft', 'setDraft', 'setAlsoChannel', 'here', 'box', 'owner', 'draft', restore)
+  const ref = { current: null }
+  const api = fresh()
+  let text = 'other room'
+  const draw = () => render(() => ref, effect => effects.push(effect), api.loadDraft, api.saveDraft,
+    value => { text = value }, () => {}, 'org', box, 'alice', text)
+  draw()
+  effects[0]()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(text, '')
+  draw()
+  effects.at(-1)()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await fresh().loadDraft('org', box, 'v2', 'alice'), 'kept')
+  text = 'new edit'
+  draw()
+  effects.at(-1)()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await fresh().loadDraft('org', box, 'v2', 'alice'), 'new edit')
+})
+
+test('logout blanks unowned rollback data when deletion silently fails', async () => {
+  const { draft, disk, intercept } = setup()
+  const old = 'honmaru.draft.org_7croom'
+  disk.set(old, 'private')
+  disk.set(indexKey, JSON.stringify([old]))
+  intercept((op, key) => { if (op === 'delete' && key === old) return 'drop' })
+  await draft.clearDrafts()
+  assert.equal(disk.get(old), '')
 })

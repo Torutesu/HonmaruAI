@@ -9,7 +9,7 @@ const current = new Map<string, string>()
 const unreadableEarlierDrafts = new Set<string>()
 const INDEX_KEY = 'honmaru.drafts'
 // Chat boxes already include the user ID. Old v2 keys have no owner,
-// so leave them in storage and never adopt them into an account.
+// so keep them indexed for logout only. Never adopt them into an account.
 type Store = [] | ['v2', userId: string]
 function keyOf(orgId: string, channel: string, store: Store) {
   const earlier = store[0] === 'v2'
@@ -19,18 +19,48 @@ function keyOf(orgId: string, channel: string, store: Store) {
   return prefix + JSON.stringify(parts).replace(/[^A-Za-z0-9.-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
 }
 
-async function index(): Promise<string[]> {
-  // A failed read may be temporary. Keep the existing index in that case.
-  const stored = await SecureStore.getItemAsync(INDEX_KEY)
-  try {
-    const keys: unknown = JSON.parse(stored ?? '[]')
-    return Array.isArray(keys)
-      ? keys.filter((key): key is string => typeof key === 'string'
-        && (key.startsWith('honmaru.draft._005b_0022') || key.startsWith('honmaru.earlier.')) && !/[^A-Za-z0-9._-]/.test(key))
-      : []
-  } catch {
-    return []
+// Keep the original array format and reserve space for a link to the
+// next page. All keys are ASCII, so encoded length is also byte length.
+const pageKey = (n: number) => n === 0 ? INDEX_KEY : `${INDEX_KEY}.${n}`
+type Page = { id: string, keys: string[], next?: string }
+
+async function readPages(): Promise<Page[]> {
+  const pages: Page[] = []
+  for (let n = 0; ; n++) {
+    const id = pageKey(n)
+    const stored = await SecureStore.getItemAsync(id)
+    let entries: unknown
+    try { entries = JSON.parse(stored ?? '[]') } catch { entries = [] }
+    const items = Array.isArray(entries) ? entries : []
+    const keys = items.filter((key): key is string => typeof key === 'string'
+      && (key.startsWith('honmaru.draft.') || key.startsWith('honmaru.earlier.'))
+      && !/[^A-Za-z0-9._-]/.test(key))
+    const next = items.includes(pageKey(n + 1)) ? pageKey(n + 1) : undefined
+    pages.push({ id, keys, next })
+    if (!next) return pages
   }
+}
+
+async function index(): Promise<string[]> {
+  return (await readPages()).flatMap(page => page.keys)
+}
+
+function storePage(page: Page, keys: string[]) {
+  return SecureStore.setItemAsync(page.id, JSON.stringify(page.next ? [...keys, page.next] : keys))
+}
+
+async function addKey(pages: Page[], key: string) {
+  const room = pages.find(page => JSON.stringify([...page.keys, key]).length <= 2000)
+  if (room) return storePage(room, [...room.keys, key])
+
+  // Publish the link only after the new page is durable. A failed write
+  // must not reconnect a leftover page from before sign-out.
+  const last = pages[pages.length - 1]
+  const next = pageKey(pages.length)
+  const data = JSON.stringify([key])
+  await SecureStore.setItemAsync(next, data)
+  if (await SecureStore.getItemAsync(next) !== data) throw new Error('Draft page unavailable')
+  await storePage({ ...last, next }, last.keys)
 }
 
 type DraftCleanup = { done: Promise<boolean>, retry?: () => Promise<boolean> }
@@ -59,7 +89,7 @@ export async function loadDraft(orgId: string, channel: string, ...store: Store)
   const latest = current.get(key)
   if (latest !== undefined) return latest
   if (store[0] === 'v2') {
-    if (saved === undefined && retryItem) unreadableEarlierDrafts.add(key)
+    if (verifiedKeys === null || (saved === undefined && retryItem)) unreadableEarlierDrafts.add(key)
     else unreadableEarlierDrafts.delete(key)
   }
   if (!saved) return ''
@@ -107,8 +137,8 @@ export function saveDraft(orgId: string, channel: string, text: string, ...store
 
 async function write(key: string, edits: string[]): Promise<void> {
   if (edits[0]) {
-    const kept = await index()
-    const indexed = kept.includes(key)
+    const pages = await readPages().catch(() => readPages())
+    const indexed = pages.some(page => page.keys.includes(key))
     // Usually one write. If the newest text exceeds the native limit,
     // walk back to the latest accepted edit without changing the live box.
     for (let i = edits.length - 1; i >= 0; i--) {
@@ -122,20 +152,21 @@ async function write(key: string, edits: string[]): Promise<void> {
       // must not overwrite a potentially successful write with older text.
       if ((!indexed || i > 0) && await SecureStore.getItemAsync(key) !== text) continue
       if (!indexed) {
-        await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...kept, key]))
+        await addKey(pages, key)
           .catch(() => SecureStore.deleteItemAsync(key))
       }
       return
     }
   } else {
     // A sent draft should stay hidden if its item deletion stalls or fails.
-    const kept = await index().catch(() => null)
-    if (kept && !kept.includes(key)) {
+    const pages = await readPages().catch(() => null)
+    const page = pages?.find(p => p.keys.includes(key))
+    if (pages && !page) {
       await deleteDraft(key, true)
       return
     }
-    if (kept) {
-      await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key))).catch(() => {})
+    if (page) {
+      await storePage(page, page.keys.filter(k => k !== key)).catch(() => {})
     }
     // Verify the index alongside deletion because either write may be dropped.
     await deleteDraft(key, index().then((keys) => !keys.includes(key)).catch(() => false))
@@ -162,10 +193,18 @@ export function clearDrafts(): Promise<void> {
 }
 
 async function clearStoredDrafts(knownKeys: string[]): Promise<boolean> {
-  const keys = await index().catch(() => knownKeys)
+  const pages = await readPages().catch(() => readPages()).catch(() => [])
+  const keys = new Set([...knownKeys, ...pages.flatMap(page => page.keys)])
   // Revoke access before deleting items so a restart cannot restore leftovers.
   const revoked = await revokeIndex().catch(() => false)
-  for (const key of keys) await deleteDraft(key, revoked).catch(() => {})
+  for (const key of keys) {
+    // Old versions read unowned v2 items directly, even without an index.
+    const legacy = key.startsWith('honmaru.draft.') && key.includes('_7c')
+    await deleteDraft(key, revoked && !legacy).catch(() => {})
+  }
+  if (revoked) {
+    for (const page of pages.slice(1)) await SecureStore.deleteItemAsync(page.id).catch(() => {})
+  }
   return revoked
 }
 

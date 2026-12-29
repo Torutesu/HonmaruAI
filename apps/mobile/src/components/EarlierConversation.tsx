@@ -32,12 +32,15 @@ export function EarlierConversation({ here, channel, name }: { here: string; cha
     if (!here || !owner) return
     const at = `${here}|${box}`
     let live = true
-    void loadDraft(here, box, 'v2', owner).then((kept) => {
+    const restore = (kept: string) => {
       if (!live) return
       draftFor.current = at
       setDraft(kept)
       setAlsoChannel(false)
-    }).catch(() => { if (live) setDraft('') })
+    }
+    // On read failure the store suppresses the initial blank save, but
+    // the box must still accept and persist the next edit.
+    void loadDraft(here, box, 'v2', owner).then(restore, () => restore(''))
     return () => { live = false }
   }, [here, box, owner])
   useEffect(() => {
