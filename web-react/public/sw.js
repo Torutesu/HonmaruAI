@@ -1,11 +1,10 @@
 // The service worker: the app shell kept for offline, and a push turned into
 // something on the screen.
 //
-// The shell — the page, its script and stylesheet, the icon — is cached on
-// install and served from the cache when the network is not there, so the
-// app opens on a train and the outbox holds what you decide until it can
-// send. Cards themselves are not cached here: the relay's snapshot is the
-// truth, and the client keeps its own copy of the last one.
+// Keep a complete app shell so the app can open on a train and the outbox
+// holds what you decide until it can send. Cards themselves are not cached
+// here: the relay's snapshot is the truth, and the client keeps its own copy
+// of the last one.
 //
 // The push payload arrives already decrypted by the browser and already
 // written in this person's language by the Worker — there is nothing to
@@ -18,11 +17,18 @@ const SHELL = 'honmaru-shell-v3'
 // nothing about the old one (Firefox for Android does).
 const PUSH_KEY_CACHE = 'honmaru-push'
 const PUSH_KEY = '/push-key'
-const PRECACHE = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/badge-96.png']
+const PRECACHE = ['/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/badge-96.png']
+const SIGN_IN_DOCUMENT = '/__honmaru_sign_in_document__'
+const APP_DOCUMENT = '/__honmaru_cached_document__'
+const DOCUMENT_GRACE_MS = 180
+const REDIRECT_GRACE_MS = 1000
+const REDIRECT_MEMORY_MS = 30000
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(SHELL).then((cache) => cache.addAll(PRECACHE)).catch(() => {}).then(() => self.skipWaiting())
+    caches.open(SHELL)
+      .then(cache => Promise.allSettled([cache.addAll(PRECACHE), seedFreshInstallation(cache)]))
+      .catch(() => {}).then(() => self.skipWaiting())
   )
 })
 
@@ -40,35 +46,264 @@ function isAppShell(html) {
   return /<div id="root"><\/div>/.test(html)
 }
 
-// A connected network can stop answering without rejecting fetch. Bound the
-// document request so an already installed app can still open its saved shell.
-async function navigationResponse(req) {
-  const controller = new AbortController()
-  const abort = () => controller.abort()
-  req.signal?.addEventListener('abort', abort, { once: true })
-  if (req.signal?.aborted) controller.abort()
-  let timer
-  try {
-    return await Promise.race([
-      fetch(req, { signal: controller.signal }),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => { controller.abort(); reject(new Error('Navigation timed out')) }, 8000)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
-    req.signal?.removeEventListener('abort', abort)
-  }
-}
-
 // Pages may return its HTML fallback for a removed chunk with HTTP 200.
 // Never retain or replay that document as executable JS/CSS.
 function validAssetResponse(url, response) {
   if (!response || !response.ok || response.redirected) return false
   const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
-  if (url.pathname.startsWith('/assets/') && /\.(?:js|mjs)$/.test(url.pathname)) return ['text/javascript', 'application/javascript', 'application/ecmascript', 'text/ecmascript'].includes(mime)
-  if (url.pathname.startsWith('/assets/') && url.pathname.endsWith('.css')) return mime === 'text/css'
+  const built = url.pathname.startsWith('/assets/') || /^\/startup-v\d+\./.test(url.pathname)
+  if (built && /\.(?:js|mjs)$/.test(url.pathname)) return ['text/javascript', 'application/javascript', 'application/ecmascript', 'text/ecmascript'].includes(mime)
+  if (built && url.pathname.endsWith('.css')) return mime === 'text/css'
   return true
+}
+
+function isAppAddress(url) {
+  return !url.href.split('#', 1)[0].includes('?') && (url.pathname === '/' || url.pathname === '/index.html')
+}
+
+function hasSessionHeaders(req) {
+  return req.headers.has('authorization') || req.headers.has('x-session-token')
+}
+
+function canSaveDocument(response) {
+  const headers = response.headers
+  return response.status === 200 && !response.redirected
+    && /^text\/html(?:;|$)/i.test(headers.get('content-type') || '')
+    && !/\b(?:private|no-store)\b/i.test(headers.get('cache-control') || '')
+    && !(headers.get('vary') || '').split(',').some(field => field.trim() && field.trim().toLowerCase() !== 'accept-encoding')
+}
+
+// Vite lists the entry, its static imports and its CSS in the built document.
+// The standalone startup panel also has a versioned script and stylesheet.
+async function shellAssets(document) {
+  if (!document?.url || !canSaveDocument(document)) return null
+  const url = new URL(document.url)
+  if (url.origin !== self.location.origin || !isAppAddress(url)) return null
+  const html = await document.clone().text()
+  if (!isAppShell(html)) return null
+  const assets = new Set()
+  let hasEntry = false
+  for (const [, tag, attributes] of html.matchAll(/<(script|link)\b([^>]*)>/g)) {
+    if (tag === 'link' && !/\srel="(?:stylesheet|modulepreload)"/.test(attributes)) continue
+    const path = attributes.match(tag === 'script' ? /\ssrc="([^"]+)"/ : /\shref="([^"]+)"/)?.[1]
+    if (tag === 'script' && !path && !/\ssrc\s*=/.test(attributes)) continue
+    if (!/^\/(?:assets\/[\w.-]+-[\w-]+|startup-v\d+)\.(?:js|mjs|css)$/.test(path || '')) return null
+    // Vite can rename its entry when a build adds another HTML input.
+    if (tag === 'script' && /\stype="module"/.test(attributes) && /^\/assets\/.*\.m?js$/.test(path)) hasEntry = true
+    assets.add(path)
+  }
+  // Inert build metadata keeps the signed-out page from preloading the workspace.
+  const deferred = html.match(/<meta name="offline-workspace" content="([^"]+)"/)?.[1].split(' ') || []
+  if (deferred.some(path => !/^\/assets\/[\w.-]+-[\w-]+\.(?:js|mjs|css)$/.test(path))) return null
+  return hasEntry ? { startup: [...assets], deferred } : null
+}
+
+function isShellAsset(path, response) {
+  return response?.status === 200 && validAssetResponse(new URL(path, self.location.origin), response)
+}
+
+async function missingShellAssets(cache, assets) {
+  const missing = await Promise.all(assets.map(async path => isShellAsset(path, await cache.match(path)) ? null : path))
+  return missing.filter(Boolean)
+}
+
+async function fillShellAssets(cache, missing, signal, requestOptions = { cache: 'reload' }) {
+  const fetched = await Promise.allSettled(missing.map(async path => {
+    const asset = await fetch(new Request(new URL(path, self.location.origin), { ...requestOptions, signal }))
+    if (!isShellAsset(path, asset)) throw new Error('Shell asset unavailable')
+    await cache.put(path, asset)
+  }))
+  return fetched.every(asset => asset.status === 'fulfilled')
+}
+
+async function cachedAppDocument(cache, repairSignal) {
+  // Older workers kept the document at its public address. Check those
+  // entries too, so an upgrade can use a shell already on disk.
+  for (const key of [APP_DOCUMENT, '/', '/index.html', SIGN_IN_DOCUMENT]) {
+    const document = await cache.match(key)
+    const assets = await shellAssets(document)
+    if (!assets) continue
+    const required = key === SIGN_IN_DOCUMENT ? assets.startup : [...assets.startup, ...assets.deferred]
+    const missing = await missingShellAssets(cache, required)
+    if (!missing.length || (repairSignal && await fillShellAssets(cache, missing, repairSignal))) return document
+  }
+  return null
+}
+
+let nextNavigation = 0
+let latestOriginResponse = 0
+let publishedShellVersion = 0
+let shellWrite = Promise.resolve()
+const redirectRecheckUntil = new Map()
+
+async function refreshShell(cache, document, assets, version, signal, assetOptions, workspaceLoaded = false) {
+  if (!assets || version < latestOriginResponse) return
+  const required = workspaceLoaded ? [...assets.startup, ...assets.deferred] : assets.startup
+  const missing = await missingShellAssets(cache, required)
+  if (missing.length && !await fillShellAssets(cache, missing, signal, assetOptions)) return
+  // Publish only after every startup file is present. A slow request in
+  // another tab must not overwrite a document we fetched more recently.
+  const write = shellWrite.then(async () => {
+    if (signal.aborted || version !== latestOriginResponse) return
+    const missing = await missingShellAssets(cache, assets.startup)
+    const pending = await missingShellAssets(cache, assets.deferred)
+    if (!missing.length && !signal.aborted && version === latestOriginResponse) {
+      // Keep the last complete workspace first in the offline lookup order.
+      await cache.put(pending.length ? SIGN_IN_DOCUMENT : APP_DOCUMENT, document)
+      publishedShellVersion = version
+    }
+  })
+  shellWrite = write.catch(() => {})
+  await write
+}
+
+async function seedFreshInstallation(cache) {
+  // The first page was loaded without a worker. Use the public root even
+  // when that page was opened with a query or at a different path.
+  if (await cachedAppDocument(cache)) return
+  return refreshPublicRoot(cache, 0)
+}
+
+// Only a completed dynamic import opts into caching deferred files. The
+// document, never a client message, supplies the versioned asset paths.
+self.addEventListener('message', event => {
+  if (event.data?.type !== 'workspace-loaded') return
+  const version = ++nextNavigation
+  event.waitUntil(caches.open(SHELL).then(cache =>
+    refreshPublicRoot(cache, version, undefined, true)).catch(() => {}))
+})
+
+async function refreshPublicRoot(cache, version, navigation, workspaceLoaded = false) {
+  const request = new Request(new URL('/', self.location.origin), {
+    referrer: '', signal: navigation,
+    credentials: 'omit', cache: 'no-store', redirect: 'error', headers: { accept: 'text/html' },
+  })
+  const { signal, stop } = requestDeadline(request, 2500)
+  try {
+    const document = await fetch(request, { signal })
+    const assets = await shellAssets(document)
+    if (!assets || signal.aborted || version < latestOriginResponse) return
+    latestOriginResponse = version
+    // The first page may already have downloaded the versioned assets.
+    await refreshShell(cache, document, assets, version, signal, { cache: 'force-cache', credentials: 'omit', referrer: '' }, workspaceLoaded)
+  } finally {
+    stop()
+  }
+}
+
+function isInfoAddress(url) {
+  return !url.search && /^\/(?:privacy|support|terms|delete-account)(?:\.html)?$/.test(url.pathname)
+}
+
+function requestDeadline(req, ms) {
+  const controller = new AbortController()
+  const abort = () => controller.abort(req.signal.reason)
+  req.signal?.addEventListener('abort', abort, { once: true })
+  if (req.signal?.aborted) abort()
+  const timer = setTimeout(() => controller.abort(new Error('Navigation timed out')), ms)
+  return {
+    signal: controller.signal,
+    stop() {
+      clearTimeout(timer)
+      req.signal?.removeEventListener('abort', abort)
+    },
+  }
+}
+
+async function offlineDocument(req, url, cache) {
+  req.signal?.throwIfAborted()
+  const document = await cache.then(async store => {
+    if (!store || hasSessionHeaders(req)) return null
+    const own = isInfoAddress(url) ? await store.match(req) : null
+    if (own) return own
+    // HTML and assets can fail independently. After the document deadline,
+    // give the browser a usable shell if an evicted file can still be fetched.
+    const repair = requestDeadline(req, 1500)
+    return cachedAppDocument(store, repair.signal).finally(repair.stop)
+  }).catch(() => null)
+  req.signal?.throwIfAborted()
+  return document || new Response(
+    '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Honmaru AI</title><body><h1>画面を読み込めませんでした</h1><p>The page could not load. 通信状態を確認して、再試行してください。</p><p><a href="">再試行 / Try again</a></p></body></html>',
+    { status: 503, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } },
+  )
+}
+
+function serveNavigation(event, url) {
+  const req = event.request
+  const publicRequest = !hasSessionHeaders(req)
+  // Embedded navigations must see the origin's frame policy or redirect.
+  const topLevel = !req.destination || req.destination === 'document'
+  const app = publicRequest && topLevel && isAppAddress(url)
+  // Reloads must reach the origin, including the reload after a lazy chunk
+  // disappears from a previous deploy.
+  const fastShell = app && req.cache === 'default' && !req.headers.has('cache-control') && !req.headers.has('pragma')
+  // Shared links stay network-first. Never persist their HTML or forward
+  // their query, cookies or referrer to the public shell request.
+  const shared = publicRequest && topLevel && !app &&
+    (url.pathname.startsWith('/c/') || url.pathname === '/' || url.pathname === '/index.html')
+  const version = app || shared ? ++nextNavigation : 0
+  const cache = caches.open(SHELL).catch(() => null)
+  // Keep the deadline through the background refresh, including response
+  // bodies and any missing assets fetched for the new shell.
+  const { signal, stop } = requestDeadline(req, 8000)
+  const cancelled = new Promise((_, reject) => {
+    if (signal.aborted) reject(signal.reason)
+    else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+  })
+  const network = Promise.race([fetch(req, { signal }), cancelled])
+  const response = network.then(async document => {
+    // The origin may send headers and then stall. Only give the origin the
+    // app launch once its small HTML body can actually be read.
+    if (fastShell && canSaveDocument(document)) await document.clone().arrayBuffer()
+    return document
+  }).catch(() => offlineDocument(req, url, cache))
+  let grace
+  let selected = response
+  if (fastShell) {
+    // A recent redirect says the cached shell may no longer be the right
+    // page. Give that path longer to answer while keeping a stalled launch bounded.
+    const graceMs = (redirectRecheckUntil.get(url.pathname) ?? 0) > Date.now() ? REDIRECT_GRACE_MS : DOCUMENT_GRACE_MS
+    const warm = new Promise(resolve => { grace = setTimeout(resolve, graceMs) })
+      .then(() => cache.then(async store => {
+        const version = publishedShellVersion
+        const hit = await cachedAppDocument(store)
+        // Another tab may publish a ready shell while this lookup checks the old files.
+        return version === publishedShellVersion ? hit : cachedAppDocument(store)
+      })).catch(() => null)
+      .then(document => document || response)
+    selected = Promise.race([response, warm])
+  }
+  event.respondWith(selected.then(document => {
+    req.signal?.throwIfAborted()
+    return document
+  }).finally(() => clearTimeout(grace)))
+  event.waitUntil(network.then(async document => {
+    if (shared && document.status === 200 && !document.redirected &&
+        /^text\/html(?:;|$)/i.test(document.headers.get('content-type') || '')) {
+      const store = await cache
+      if (store && !signal.aborted) await refreshPublicRoot(store, version, signal)
+      return
+    }
+    const cacheable = publicRequest && canSaveDocument(document)
+    const copy = cacheable && (app || isInfoAddress(url)) ? document.clone() : null
+    // Wait for the full app document before letting it supersede a pending publication.
+    const assets = app && copy ? await shellAssets(copy) : null
+    if (app && version >= latestOriginResponse && !signal.aborted) {
+      const redirected = document.type === 'opaqueredirect' || document.redirected || [301, 302, 303, 307, 308].includes(document.status)
+      // A server error cannot supersede a usable release another tab is staging.
+      if (document.status < 500 || redirected) latestOriginResponse = version
+      if (redirected) {
+        redirectRecheckUntil.set(url.pathname, Date.now() + REDIRECT_MEMORY_MS)
+      } else if (cacheable) {
+        redirectRecheckUntil.delete(url.pathname)
+      }
+    }
+    if (!copy) return
+    const store = await cache
+    if (!store) return
+    if (app) await refreshShell(store, copy, assets, version, signal)
+    else await store.put(req, copy)
+  }).catch(() => {}).finally(stop))
 }
 
 self.addEventListener('fetch', (event) => {
@@ -79,33 +314,13 @@ self.addEventListener('fetch', (event) => {
   // a cached session response would be a stale feed served as fresh.
   if (url.origin !== self.location.origin) return
 
-  // The page: network first, so a deploy shows up, and the shell when the
-  // network does not answer.
   if (req.mode === 'navigate') {
-    event.respondWith(
-      navigationResponse(req).then((res) => {
-        // Only a page that actually is the app becomes the shell: a 404 or
-        // a 5xx during a bad deploy would otherwise be what every offline
-        // open shows until the next good one, and the privacy, support and
-        // account-deletion pages are on this origin too. Those are kept
-        // under their own address instead, for opening them offline.
-        if (res.ok && !res.redirected) {
-          const copy = res.clone()
-          copy.clone().text()
-            .then((html) => caches.open(SHELL).then((cache) => cache.put(isAppShell(html) ? '/' : req, copy)))
-            .catch(() => {})
-        }
-        return res
-      }).catch(() => caches.match(req)
-        .then((own) => own || caches.match('/'))
-        .then((hit) => hit || caches.match('/index.html'))
-        .then((hit) => hit || new Response(
-          '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Honmaru AI</title><body><h1>画面を読み込めませんでした</h1><p>The page could not load. 通信状態を確認して、再試行してください。</p><p><a href="">再試行 / Try again</a></p></body></html>',
-          { status: 503, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } },
-        )))
-    )
+    serveNavigation(event, url)
     return
   }
+
+  // A relay behind the app origin still needs to authenticate every read.
+  if (hasSessionHeaders(req)) return
 
   // Built assets carry a hash in their name and never change under it;
   // everything else on this origin is small and safe to keep. Cache first,

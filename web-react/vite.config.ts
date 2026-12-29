@@ -35,8 +35,37 @@ function pdfAssets():Plugin {
   }
 }
 
+// Describe the entire static import graph without a preload. The worker
+// only needs these files after a session actually opens the workspace.
+function offlineWorkspace(): Plugin {
+  return {
+    name: 'offline-workspace',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'post',
+      handler(_, { bundle, path }) {
+        if (!bundle || path !== '/index.html') return
+        const files = new Set<string>()
+        function visit(name: string) {
+          const chunk = bundle?.[name]
+          if (!chunk || chunk.type !== 'chunk' || files.has(name)) return
+          files.add(name)
+          chunk.viteMetadata?.importedCss.forEach(file => files.add(file))
+          chunk.imports.forEach(visit)
+        }
+        const dashboard = Object.values(bundle).find(chunk =>
+          chunk.type === 'chunk' && chunk.facadeModuleId?.endsWith('/components/Dashboard.tsx'))
+        if (!dashboard) throw new Error('Missing offline Dashboard entry')
+        visit(dashboard.fileName)
+        const content = Array.from(files, file => '/' + file).join(' ')
+        return [{ tag: 'meta', attrs: { name: 'offline-workspace', content } }]
+      },
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react(),pdfAssets()],
+  plugins: [react(),pdfAssets(),offlineWorkspace()],
   resolve: {
     alias: { '@honmaru/core': shared('core'), '@honmaru/protocol': shared('protocol') },
   },

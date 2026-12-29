@@ -16,10 +16,18 @@ interface Shown { title: string; options: Record<string, unknown> & { data: Reco
 type Existing = { title?: string; body?: string; timestamp?: number; data: Record<string, unknown> }
 
 type CacheKey = string | { url: string }
-const keyOf = (key: CacheKey) => (typeof key === 'string' ? key : new URL(key.url).pathname)
+const keyOf = (key: CacheKey) => {
+  const url = new URL(typeof key === 'string' ? key : key.url, 'https://app.example')
+  return url.pathname + url.search
+}
 const answer = (value: unknown) => (typeof value === 'string' ? { text: async () => value } : value)
 
-function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Existing[]; cached?: Record<string, Record<string, unknown>>; subscribed?: boolean; fetch?: (req: { url: string }) => Promise<Response> } = {}) {
+function worker(opts: {
+  upgrading?: boolean
+  windows?: Array<Record<string, unknown>>; existing?: Existing[]; cached?: Record<string, Record<string, unknown>>; subscribed?: boolean
+  fetch?: (req: { url: string }, options?: { signal: AbortSignal }) => Promise<Response>
+  beforeCacheMatch?: (path: string) => Promise<void> | void
+} = {}) {
   const handlers: Record<string, Handler> = {}
   const shown: Shown[] = []
   const subscribed: unknown[] = []
@@ -30,7 +38,11 @@ function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Exi
       if (!store.has(name)) store.set(name, new Map())
       const entries = store.get(name)!
       return {
-        match: async (key: CacheKey) => (entries.has(keyOf(key)) ? answer(entries.get(keyOf(key))) : undefined),
+        match: async (key: CacheKey) => {
+          const path = keyOf(key)
+          if (opts.beforeCacheMatch) await opts.beforeCacheMatch(path)
+          return entries.has(path) ? answer(entries.get(path)) : undefined
+        },
         put: async (key: CacheKey, value: unknown) => { entries.set(keyOf(key), value) },
         addAll: async () => {},
       }
@@ -55,6 +67,7 @@ function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Exi
     addEventListener: (name: string, fn: Handler) => { handlers[name] = fn },
     skipWaiting: async () => {},
     registration: {
+      active: opts.upgrading ? {} : null,
       scope: 'https://app.example/',
       showNotification: async (title: string, options: Shown['options']) => { shown.push({ title, options }) },
       getNotifications: async () => opts.existing || [],
@@ -77,18 +90,31 @@ function worker(opts: { windows?: Array<Record<string, unknown>>; existing?: Exi
   }
   const push = (data: Record<string, unknown>) => fire('push', { data: { json: () => data, text: () => JSON.stringify(data) } })
   const click = (data: Record<string, unknown>) => fire('notificationclick', { notification: { data, close: () => {} } })
-  // A page load: what the worker answers with, once whatever it keeps has
-  // been written.
-  const navigate = async (path: string, mode = 'navigate') => {
+  type FetchOptions = { mode?: string; destination?: string; cache?: string; signal?: AbortSignal; headers?: Headers }
+  const dispatchFetch = (path: string, options: FetchOptions = {}) => {
     let answered: Promise<Response> | undefined
-    handlers.fetch({ request: { url: `https://app.example${path}`, method: 'GET', mode }, respondWith: (p: Promise<Response>) => { answered = p } })
-    if (!answered) throw new Error(`${path} was not answered`)
-    const res = await answered
+    let work: Promise<unknown> = Promise.resolve()
+    handlers.fetch({
+      request: { url: `https://app.example${path}`, method: 'GET', mode: 'navigate', destination: 'document', cache: 'default', headers: new Headers(), ...options },
+      respondWith: (p: Promise<Response>) => { answered = p },
+      waitUntil: (p: Promise<unknown>) => { work = p },
+    })
+    return { response: answered, work }
+  }
+  const startNavigation = (path: string, options: FetchOptions = {}) => {
+    const { response, work } = dispatchFetch(path, options)
+    if (!response) throw new Error(`${path} was not answered`)
+    return { response, work }
+  }
+  const navigate = async (path: string, mode = 'navigate') => {
+    const { response, work } = startNavigation(path, { mode })
+    const res = await response
+    await work
     await new Promise((resolve) => setTimeout(resolve, 0))
     return res
   }
-  const shell = () => store.get('honmaru-shell-v3')?.get('/') as Response | undefined
-  return { shown, opened, posted, focused, push, click, fire, subscribed, deleted, navigate, shell }
+  const cachedResponse = (path: string) => caches.match(path) as Promise<Response | undefined>
+  return { shown, opened, posted, focused, push, click, fire, subscribed, deleted, navigate, dispatchFetch, startNavigation, cachedResponse }
 }
 
 describe('a push, shown', () => {
@@ -258,23 +284,425 @@ describe('a new version of the worker', () => {
 })
 
 describe('the offline shell', () => {
-  const page = (html: string) => new Response(html, { headers: { 'content-type': 'text/html' } })
+  const page = (html: string | ReadableStream<Uint8Array>, path = '/') => {
+    const withUrl = (res: Response): Response => Object.defineProperties(res, {
+      url: { value: `https://app.example${path}` },
+      clone: { value: () => withUrl(Response.prototype.clone.call(res)) },
+    })
+    return withUrl(new Response(html, { headers: { 'content-type': 'text/html' } }))
+  }
+  const entry = '/assets/index-old.js'
+  const preload = '/assets/common-shared.js'
+  const stylesheet = '/assets/index-old.css'
+  const built = indexHtml.replace('/src/main.tsx', entry)
+    .replace('</head>', `<link rel="modulepreload" href="${preload}"><link rel="stylesheet" href="${stylesheet}"></head>`)
+  const assets: Record<string, Response> = {
+    [entry]: new Response('', { headers: { 'content-type': 'text/javascript' } }),
+    [preload]: new Response('', { headers: { 'content-type': 'text/javascript' } }),
+    [stylesheet]: new Response('', { headers: { 'content-type': 'text/css' } }),
+    '/startup-v2.js': new Response('', { headers: { 'content-type': 'text/javascript' } }),
+    '/startup-v1.css': new Response('', { headers: { 'content-type': 'text/css' } }),
+  }
+  const warmed = (html = page(built)): Record<string, Record<string, Response>> => ({ 'honmaru-shell-v3': { ...assets, '/': html } })
+  const deferred = () => {
+    let deliver!: (res: Response) => void
+    const response = new Promise<Response>(resolve => { deliver = resolve })
+    return { deliver, response }
+  }
   // Online for whatever `pages` names, offline otherwise.
   const site = (pages: Record<string, string>) => async (req: { url: string }) => {
-    const html = pages[new URL(req.url).pathname]
+    const path = new URL(req.url).pathname
+    const html = pages[path]
     if (html === undefined) throw new Error('offline')
-    return page(html)
+    return page(html, path)
   }
+
+  it.each([entry, '/assets/app-fixture.js'])('opens %s offline after the first install', async module => {
+    const html = built.replace(entry, module)
+    const fetch = vi.fn(async (req: { url: string }) => {
+      const path = new URL(req.url).pathname
+      return path === '/' ? page(html) : assets[path === module ? entry : path].clone()
+    })
+    const w = worker({ fetch })
+    await w.fire('install', {})
+    const requested = fetch.mock.calls.map(([req]) => new URL(req.url).pathname)
+    fetch.mockRejectedValue(new Error('offline'))
+    const reopened = await w.startNavigation('/deep-link?lang=en').response
+    expect(reopened.status).toBe(200)
+    expect(await reopened.text()).toBe(html)
+    expect(fetch.mock.calls[0]?.[0]).toMatchObject({ url: 'https://app.example/', credentials: 'omit' })
+    expect(fetch.mock.calls[1]?.[0]).toMatchObject({ cache: 'force-cache' })
+    expect(requested.sort()).toEqual(['/', ...Object.keys(assets).map(path => path === entry ? module : path)].sort())
+  })
+
+  it.each(['ready', 'interrupted', 'private', 'rollback'])('refreshes only the public root after a room link (%s)', async state => {
+    const room = '/c/b%3Akitchen?org=fixture'
+    const fresh = built.replace(entry, '/assets/index-new.js')
+    const fetch = vi.fn(async (req: { url: string }) => {
+      const url = new URL(req.url)
+      if (url.pathname !== '/' && !url.pathname.startsWith('/assets/')) return page(fresh + 'private query', room)
+      if (url.pathname === '/') {
+        const root = page(state === 'rollback' ? built : fresh)
+        if (state === 'private') root.headers.set('cache-control', 'private')
+        return root
+      }
+      if (state === 'interrupted') throw new Error('offline')
+      return assets[entry].clone()
+    })
+    const cached = warmed()
+    if (state === 'rollback') {
+      cached['honmaru-shell-v3']['/__honmaru_cached_document__'] = page(fresh)
+      cached['honmaru-shell-v3']['/assets/index-new.js'] = assets[entry].clone()
+    }
+    const w = worker({ cached, fetch })
+    expect(await (await w.navigate(room)).text()).toBe(fresh + 'private query')
+    expect(await w.cachedResponse(room)).toBeUndefined()
+    expect(fetch.mock.calls[1]?.[0]).toMatchObject({ url: 'https://app.example/', credentials: 'omit', referrer: '' })
+    fetch.mockRejectedValue(new Error('offline'))
+    expect(await (await w.navigate('/')).text()).toBe(state === 'ready' ? fresh : built)
+  })
+
+  it('requires an executable module entry instead of a preload alone', async () => {
+    const html = built.replace(`<script type="module" src="${entry}"></script>`, `<link rel="modulepreload" href="${entry}">`)
+    const w = worker({ fetch: async req => {
+      const path = new URL(req.url).pathname
+      return path === '/' ? page(html) : assets[path].clone()
+    } })
+    await w.fire('install', {})
+    expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+  })
+
+  it('rebuilds the public shell when the previous worker saved a room link over root', async () => {
+    const cached = warmed(page(built + 'private', '/c/b%3Aroom?via=fixture'))
+    delete cached['honmaru-shell-v3'][entry]
+    const fetch = vi.fn(async (req: { url: string }) =>
+      new URL(req.url).pathname === '/' ? page(built) : assets[entry].clone())
+    const w = worker({ cached, fetch, upgrading: true })
+    await w.fire('install', {})
+    fetch.mockRejectedValue(new Error('offline'))
+    expect(await (await w.navigate('/c/b%3Aroom')).text()).toBe(built)
+  })
+
+  it('keeps the working workspace until deferred scripts and styles are both on disk', async () => {
+    const js = '/assets/Dashboard-new.js'
+    const css = '/assets/Dashboard-new.css'
+    const fresh = built.replace('</head>', `<meta name="offline-workspace" content="${js} ${css}"></head>`)
+    let interrupted = true
+    const fetch = vi.fn(async (req: { url: string }) => {
+      const path = new URL(req.url).pathname
+      if (path === '/') return page(fresh)
+      if (path === css && interrupted) throw new Error('download interrupted')
+      return assets[path === js ? entry : stylesheet].clone()
+    })
+    const w = worker({ cached: warmed(), fetch })
+    await w.navigate('/')
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+    await w.fire('message', { data: { type: 'workspace-loaded' } })
+    expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+    fetch.mockRejectedValueOnce(new Error('offline'))
+    expect(await (await w.navigate('/')).text()).toBe(built)
+    interrupted = false
+    await w.fire('message', { data: { type: 'workspace-loaded' } })
+    fetch.mockRejectedValue(new Error('offline'))
+    expect(await (await w.navigate('/')).text()).toBe(fresh)
+  })
+
+  it('keeps a complete app already on disk when installing', async () => {
+    const fetch = vi.fn()
+    const w = worker({ cached: warmed(), fetch })
+    await w.fire('install', {})
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await (await w.cachedResponse('/'))?.clone().text()).toBe(built)
+  })
+
+  it.each(['private HTML', 'a broken entry'])('does not publish %s on install', async failure => {
+    const shell = page(built)
+    if (failure === 'private HTML') shell.headers.set('cache-control', 'private, no-store')
+    const w = worker({ fetch: async req => {
+      const path = new URL(req.url).pathname
+      if (path === '/') return shell
+      return path === entry ? page('<html>Missing chunk</html>') : assets[path].clone()
+    } })
+    await w.fire('install', {})
+    expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+  })
+
+  it('opens the complete warm shell after a short grace period and keeps refreshing', async () => {
+    vi.useFakeTimers()
+    const origin = deferred()
+    const w = worker({ cached: warmed(), fetch: () => origin.response })
+    const { response, work } = w.startNavigation('/')
+    const answered = vi.fn()
+    void response.then(answered)
+    await vi.advanceTimersByTimeAsync(179)
+    expect(answered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(21)
+    expect(answered).toHaveBeenCalledTimes(1)
+    expect(await (await response).text()).toBe(built)
+    const fresh = built.replace('<html', '<html data-new')
+    origin.deliver(page(fresh))
+    await work
+    expect(await (await w.startNavigation('/').response).text()).toBe(fresh)
+  })
+
+  it.each([preload, stylesheet, '/startup-v2.js', '/startup-v1.css', entry])('waits for the origin when %s is missing', async path => {
+    vi.useFakeTimers()
+    const cached = warmed()
+    delete cached['honmaru-shell-v3'][path]
+    const origin = deferred()
+    const w = worker({ cached, fetch: () => origin.response })
+    const { response } = w.startNavigation('/')
+    const answered = vi.fn()
+    void response.then(answered)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(answered).not.toHaveBeenCalled()
+    origin.deliver(new Response(null, { status: 503 }))
+    expect((await response).status).toBe(503)
+  })
+
+  it('can repair an evicted entry after the document origin drops', async () => {
+    const cached = warmed()
+    delete cached['honmaru-shell-v3'][entry]
+    const w = worker({ cached, fetch: async req => {
+      if (new URL(req.url).pathname === entry) return assets[entry].clone()
+      throw new Error('The document origin dropped the request')
+    } })
+    expect(await (await w.startNavigation('/').response).text()).toBe(built)
+    expect((await w.cachedResponse(entry))?.headers.get('content-type')).toBe('text/javascript')
+  })
+
+  it.each([
+    { path: '/?lang=en' }, { path: '/?' }, { path: '/privacy' }, { path: '/auth/callback' },
+    { destination: 'iframe' }, { destination: 'frame' },
+    { cache: 'reload' }, { cache: 'no-cache' }, { headers: new Headers({ authorization: 'Bearer fixture' }) },
+    { headers: new Headers({ 'x-session-token': 'fixture' }) },
+  ])('allows navigation to finish at the origin for %o', async ({ path = '/', ...options }) => {
+    vi.useFakeTimers()
+    const origin = deferred()
+    const w = worker({ cached: warmed(), fetch: () => origin.response })
+    const { response } = w.startNavigation(path, options)
+    const answered = vi.fn()
+    void response.then(answered)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(answered).not.toHaveBeenCalled()
+    origin.deliver(Response.redirect('https://app.example/elsewhere'))
+    expect((await response).status).toBe(302)
+  })
+
+  it.each([new Response(null, { status: 503 }), Response.redirect('https://app.example/elsewhere')])(
+    'passes through an immediate $status from the app origin',
+    async origin => {
+      const w = worker({ cached: warmed(), fetch: async () => origin })
+      expect(await w.startNavigation('/').response).toBe(origin)
+    },
+  )
+
+  it('does not extend the grace for a top-level launch after a frame redirect', async () => {
+    vi.useFakeTimers()
+    const fetch = vi.fn().mockResolvedValueOnce(Response.redirect('https://app.example/frame-next'))
+      .mockImplementation(() => new Promise<Response>(() => {}))
+    const w = worker({ cached: warmed(), fetch })
+    const frame = w.startNavigation('/', { destination: 'iframe' })
+    expect((await frame.response).status).toBe(302)
+    await frame.work
+
+    const top = w.startNavigation('/')
+    const answered = vi.fn()
+    void top.response.then(answered)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(answered).toHaveBeenCalledTimes(1)
+  })
+
+  it('lets a recently observed slow redirect win on the next normal launch', async () => {
+    vi.useFakeTimers()
+    const redirect = Object.defineProperties(new Response(), {
+      type: { value: 'opaqueredirect' }, status: { value: 0 },
+    })
+    const w = worker({
+      cached: warmed(),
+      fetch: () => new Promise(resolve => setTimeout(() => resolve(redirect), 500)),
+    })
+    const first = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(500)
+    expect((await first.response).status).toBe(200)
+    await first.work
+
+    const next = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(await next.response).toBe(redirect)
+    await next.work
+  })
+
+  it('keeps offline launch and bounds the extra wait after a redirect', async () => {
+    vi.useFakeTimers()
+    const fetch = vi.fn()
+      .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(Response.redirect('https://app.example/elsewhere')), 500)))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockImplementation(() => new Promise<Response>(() => {}))
+    const w = worker({ cached: warmed(), fetch })
+    const first = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(500)
+    await first.work
+
+    expect((await w.startNavigation('/').response).status).toBe(200)
+    const stalled = w.startNavigation('/')
+    const answered = vi.fn()
+    void stalled.response.then(answered)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(answered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect((await stalled.response).status).toBe(200)
+
+    await vi.advanceTimersByTimeAsync(30000)
+    const later = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(180)
+    expect((await later.response).status).toBe(200)
+  })
+
+  it('can open the warm app even when the origin has sent only headers', async () => {
+    vi.useFakeTimers()
+    let body!: ReadableStreamDefaultController
+    const origin = new Response(new ReadableStream({ start: controller => { body = controller } }), { headers: { 'content-type': 'text/html' } })
+    const w = worker({ cached: warmed(), fetch: async () => origin })
+    const { response, work } = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(await (await response).text()).toBe(built)
+    body.close()
+    await work
+  })
+
+  it.each([['cache-control', 'private'], ['vary', 'Cookie']])(
+    'does not adopt an app-shaped personalized navigation with %s: %s',
+    async (name, value) => {
+      const personal = page(built.replace('<html', '<html data-personal'))
+      personal.headers.set(name, value)
+      const fetch = vi.fn().mockResolvedValueOnce(personal).mockRejectedValue(new Error('offline'))
+      const w = worker({ cached: warmed(), fetch })
+      const { response, work } = w.startNavigation('/')
+      expect(await response).toBe(personal)
+      await work
+      expect(await (await w.startNavigation('/').response).text()).toBe(built)
+    },
+  )
+
+  it('does not answer an explicitly aborted navigation with the cached app', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const w = worker({ cached: warmed(), fetch: (_req, options?: { signal: AbortSignal }) => new Promise((_resolve, reject) => {
+      options?.signal.addEventListener('abort', () => reject(options.signal.reason))
+    }) })
+    const { response } = w.startNavigation('/', { signal: controller.signal })
+    const rejected = expect(response).rejects.toMatchObject({ name: 'AbortError' })
+    controller.abort()
+    await rejected
+  })
+
+  it('keeps the previous shell when a refresh points at an unavailable chunk', async () => {
+    const fresh = built.replace(entry, '/assets/index-new.js')
+    const cached = { 'honmaru-shell-v3': { ...assets, '/__honmaru_cached_document__': page(built) } }
+    const w = worker({
+      cached,
+      fetch: async req => {
+        if (new URL(req.url).pathname === '/') return page(fresh)
+        return page('<html>Missing chunk</html>')
+      },
+    })
+    const { response, work } = w.startNavigation('/')
+    expect(await (await response).text()).toBe(fresh)
+    await work
+    const saved = await w.cachedResponse('/__honmaru_cached_document__')
+    expect(await saved?.clone().text()).toBe(built)
+  })
+
+  it('keeps the newer shell when an older tab finishes later', async () => {
+    const old = deferred()
+    const fresh = built.replace('<html', '<html data-new')
+    const fetch = vi.fn().mockImplementationOnce(() => old.response).mockImplementationOnce(async () => page(fresh))
+      .mockRejectedValue(new Error('offline'))
+    const w = worker({ cached: warmed(), fetch })
+    const first = w.startNavigation('/')
+    const second = w.startNavigation('/')
+    expect(await (await second.response).text()).toBe(fresh)
+    await second.work
+    old.deliver(page(built))
+    await first.response
+    await first.work
+    expect(await (await w.startNavigation('/').response).text()).toBe(fresh)
+  })
+
+  it.each(['server error', 'interrupted document'])('publishes a complete rollback after a concurrent %s', async failure => {
+    const rollback = built.replace(entry, '/assets/index-rollback.js')
+    const asset = deferred()
+    let markRequested!: () => void
+    let dropBody!: () => void
+    const requested = new Promise<void>(resolve => { markRequested = resolve })
+    let documents = 0
+    const w = worker({
+      cached: { 'honmaru-shell-v3': { ...assets, '/__honmaru_cached_document__': page(built) } },
+      fetch: async req => {
+        if (new URL(req.url).pathname === '/') {
+          if (documents++ === 0) return page(rollback)
+          if (failure === 'server error') return new Response(null, { status: 503 })
+          return page(new ReadableStream({
+            start(controller) { dropBody = () => controller.error(new Error('connection dropped')) },
+          }))
+        }
+        markRequested()
+        return asset.response
+      },
+    })
+
+    const first = w.startNavigation('/', { cache: 'reload' })
+    await requested
+    const unavailable = w.startNavigation('/', { cache: 'reload' })
+    expect((await unavailable.response).status).toBe(failure === 'server error' ? 503 : 200)
+    if (failure === 'interrupted document') dropBody()
+    await unavailable.work
+    asset.deliver(assets[entry].clone())
+    await first.work
+    expect(await (await w.cachedResponse('/__honmaru_cached_document__'))?.clone().text()).toBe(rollback)
+  })
+
+  it('uses the shell published while a warm launch was checking the previous files', async () => {
+    vi.useFakeTimers()
+    let markReading!: () => void
+    let finishOldRead!: () => void
+    const reading = new Promise<void>(resolve => { markReading = resolve })
+    const held = new Promise<void>(resolve => { finishOldRead = resolve })
+    const fresh = built.replace(entry, '/assets/index-new.js')
+    const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockImplementation(async (request: { url: string }) =>
+        new URL(request.url).pathname === '/' ? page(fresh) : assets[entry].clone())
+    const w = worker({
+      cached: { 'honmaru-shell-v3': { ...assets, '/__honmaru_cached_document__': page(built) } },
+      fetch,
+      beforeCacheMatch: path => {
+        if (path === entry) {
+          markReading()
+          return held
+        }
+      },
+    })
+
+    const warmLaunch = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(200)
+    await reading
+    await w.startNavigation('/', { cache: 'reload' }).work
+    finishOldRead()
+    expect(await (await warmLaunch.response).text()).toBe(fresh)
+  })
+
   it('uses the saved shell when the network never answers', async () => {
     vi.useFakeTimers()
     const request = vi.fn((_req: { url: string }, _options?: { signal: AbortSignal }) => new Promise<Response>(() => {}))
-    const w = worker({ cached: { 'honmaru-shell-v3': { '/': page(indexHtml) } }, fetch: request })
+    const w = worker({ cached: warmed(), fetch: request })
     let finished = false
     const result = w.navigate('/c/example').then(res => { finished = true; return res })
     await vi.advanceTimersByTimeAsync(7999)
     expect(finished).toBe(false)
     await vi.advanceTimersByTimeAsync(2)
-    expect(await (await result).text()).toBe(indexHtml)
+    expect(await (await result).text()).toBe(built)
     expect(request.mock.calls[0][1]?.signal.aborted).toBe(true)
   })
   it('offers a retry page when no saved shell exists and the network stalls', async () => {
@@ -286,24 +714,23 @@ describe('the offline shell', () => {
     expect(response.status).toBe(503)
     expect(response.headers.get('cache-control')).toBe('no-store')
     expect(await response.text()).toContain('再試行 / Try again')
-    expect(w.shell()).toBeUndefined()
+    expect(await w.cachedResponse('/')).toBeUndefined()
   })
 
   it('is kept from the app, and is what an offline open shows — on a deep link too', async () => {
-    const w = worker({ fetch: site({ '/': indexHtml }) })
+    const w = worker({ cached: { 'honmaru-shell-v3': assets }, fetch: site({ '/': built }) })
     await w.navigate('/')
-    expect(await w.shell()!.clone().text()).toBe(indexHtml)
-    expect(await (await w.navigate('/c/b%3Akitchen')).text()).toBe(indexHtml)
+    expect(await (await w.navigate('/c/b%3Akitchen')).text()).toBe(built)
   })
 
   it('is never replaced by the privacy, support or account-deletion page', async () => {
     const info = { '/privacy.html': privacyHtml, '/privacy': privacyHtml, '/support': supportHtml, '/delete-account.html': deleteAccountHtml }
-    const w = worker({ fetch: site({ '/': indexHtml, ...info }) })
+    const w = worker({ cached: warmed(), fetch: site({ '/': built, ...info }) })
     await w.navigate('/')
     for (const path of Object.keys(info)) await w.navigate(path)
-    expect(await w.shell()!.clone().text()).toBe(indexHtml)
-    const offline = worker({ cached: { 'honmaru-shell-v3': { '/': page(indexHtml), '/privacy': page(privacyHtml) } } })
-    expect(await (await offline.navigate('/')).text()).toBe(indexHtml)
+    expect(await (await w.cachedResponse('/'))?.clone().text()).toBe(built)
+    const offline = worker({ cached: { 'honmaru-shell-v3': { ...assets, '/': page(built), '/privacy': page(privacyHtml) } } })
+    expect(await (await offline.navigate('/')).text()).toBe(built)
     expect(await (await offline.navigate('/privacy')).text()).toBe(privacyHtml)
   })
 
@@ -319,12 +746,17 @@ describe('the offline shell', () => {
     })
     await w.navigate('/broken')
     await w.navigate('/moved')
-    expect(await w.shell()!.clone().text()).toBe(indexHtml)
+    expect(await (await w.cachedResponse('/'))?.clone().text()).toBe(indexHtml)
   })
 })
 
 
 describe('asset cache content validation', () => {
+ it.each(['authorization', 'x-session-token'])('leaves same-origin account reads with %s to the network', async header => {
+   const w = worker({ cached: { 'honmaru-shell-v3': { '/me': new Response('old account') } } })
+   const { response } = w.dispatchFetch('/me', { mode: 'cors', headers: new Headers({ [header]: 'new-session' }) })
+   expect(response).toBeUndefined()
+ })
  it('does not retain HTML fallbacks under a missing JavaScript asset', async () => {
    const fetch = vi.fn().mockResolvedValue(new Response('<html>fallback</html>', {headers:{'content-type':'text/html'}}))
    const w = worker({fetch})

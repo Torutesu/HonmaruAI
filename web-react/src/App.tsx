@@ -40,7 +40,14 @@ import { recoverMissingAppChunk } from './utils/chunkRecovery'
 // A cached shell can outlive its Dashboard files. Handle import failures
 // here so AccountApp stays mounted and can revalidate on reconnect.
 const Dashboard = lazy<typeof import('./components/Dashboard').Dashboard>(() => import('./components/Dashboard').then(
-  ({ Dashboard }) => ({ default: Dashboard }),
+  ({ Dashboard }) => {
+    if (import.meta.env.PROD && navigator.serviceWorker) {
+      void navigator.serviceWorker.ready.then(registration => {
+        registration.active?.postMessage({ type: 'workspace-loaded' })
+      }).catch(() => { /* Offline storage is optional. */ })
+    }
+    return { default: Dashboard }
+  },
   (error: unknown) => ({ default: () => <DashboardUnavailable error={error} /> }),
 ))
 
