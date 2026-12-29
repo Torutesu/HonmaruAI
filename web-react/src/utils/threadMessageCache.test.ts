@@ -9,6 +9,27 @@ const snapshot = (parent = 'root', replies = [message('1', parent)]): ThreadSnap
 const ok = (data = snapshot()) => ({ status: 200, data })
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done }); return { promise, resolve } }
 afterEach(() => { clearMessageCaches(); vi.restoreAllMocks() })
+it('evicts every denied room thread and fences delayed reads without losing other rooms', async () => {
+  const owner = channelMessageCache({ orgId: 'one', sessionToken: 'a', httpBase: 'https://a.test' })
+  const cache = owner.threads
+  await cache.load('b:a', 'root', async () => ok())
+  cache.remember('b:other', { ...message('root'), channel: 'b:other' }, [], true)
+  const response = deferred<ReturnType<typeof ok>>()
+  const pending = cache.load('b:a', 'second', () => response.promise)
+  await Promise.resolve()
+  owner.forget('b:a')
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+  cache.remember('b:a', message('root'), [message('1', 'root')])
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+  expect(cache.fresh('b:other', 'root')).toBe(true)
+  const fresh = vi.fn(async () => ok(snapshot('second', [])))
+  await cache.load('b:a', 'second', fresh)
+  response.resolve(ok(snapshot('second')))
+  expect(await pending).toBe('obsolete')
+  expect(cache.get('b:a', 'second')?.replies).toEqual([])
+  expect(fresh).toHaveBeenCalledTimes(1)
+})
+
 it('joins hover, click and reopen, with zero new reads for a fresh reopen', async () => {
   const cache = new ThreadMessageCache(), response = deferred<ReturnType<typeof ok>>()
   const read = vi.fn(() => response.promise)
@@ -303,25 +324,4 @@ it('uses a saved channel only after verifying the closed thread on reload', asyn
   expect(await closedThreadView('other','b:a',read)).toBeNull()
   expect(await closedThreadView('root','b:a',async () => 'denied')).toBeNull()
   expect(await closedThreadView('root','b:a',async () => ({...snapshot(),parent:{...root,replyCount:0}}))).toBeNull()
-})
-
-it('evicts every denied room thread and fences delayed reads without losing other rooms', async () => {
-  const owner = channelMessageCache({ orgId: 'one', sessionToken: 'a', httpBase: 'https://a.test' })
-  const cache = owner.threads
-  await cache.load('b:a', 'root', async () => ok())
-  cache.remember('b:other', { ...message('root'), channel: 'b:other' }, [], true)
-  const response = deferred<ReturnType<typeof ok>>()
-  const pending = cache.load('b:a', 'second', () => response.promise)
-  await Promise.resolve()
-  owner.forget('b:a')
-  expect(cache.get('b:a', 'root')).toBeUndefined()
-  cache.remember('b:a', message('root'), [message('1', 'root')])
-  expect(cache.get('b:a', 'root')).toBeUndefined()
-  expect(cache.fresh('b:other', 'root')).toBe(true)
-  const fresh = vi.fn(async () => ok(snapshot('second', [])))
-  await cache.load('b:a', 'second', fresh)
-  response.resolve(ok(snapshot('second')))
-  expect(await pending).toBe('obsolete')
-  expect(cache.get('b:a', 'second')?.replies).toEqual([])
-  expect(fresh).toHaveBeenCalledTimes(1)
 })
