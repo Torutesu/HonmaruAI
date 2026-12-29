@@ -1,6 +1,7 @@
 import React, { useRef } from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createMentionResolver } from '../utils/mentions'
 import { useMentionHighlight } from './MentionMenu'
 
 afterEach(() => { vi.unstubAllGlobals() })
@@ -23,7 +24,7 @@ it('realigns a mention highlight on resize without rendering the composer again'
   function Composer() {
     renders += 1
     const box = useRef<HTMLTextAreaElement>(null)
-    const highlight = useMentionHighlight(box, 'Ask @taylor', members)
+    const highlight = useMentionHighlight(box, 'Ask @taylor', createMentionResolver(members))
     return <><textarea ref={box} className={composer.className} />{highlight.layer}</>
   }
 

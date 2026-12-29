@@ -3231,7 +3231,7 @@ export const ClassicList: React.FC<Props> = ({
     if (!el) return
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`
-  }, [threadDraft, thread?.channel, thread?.parent?.id])
+  }, [threadDraft, thread?.channel, thread?.parent?.id, wide])
 
   // ---- Who is typing ----
   // Others typing where this person can read, heard from the relay: ended
@@ -3822,7 +3822,11 @@ export const ClassicList: React.FC<Props> = ({
   }
   // Leaving a conversation closes what was open on it.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { setEditing(null); setThread(null); setPins(null); setPickerFor(null); setReplyingTo(null); setMsgMenu(null); setReactAt(null) }, [current?.key])
+  useEffect(() => {
+    // Resizing changes the fallback conversation behind Activity.
+    if (!threadInActivity.current) setThread(null)
+    setEditing(null); setPins(null); setPickerFor(null); setReplyingTo(null); setMsgMenu(null); setReactAt(null)
+  }, [current?.key])
   const lastThreadKey = JSON.stringify(['thread-view', api.httpBase, api.orgId, userId])
   useEffect(() => {
     if (!harness || !thread?.parent.id) return
@@ -5305,7 +5309,7 @@ export const ClassicList: React.FC<Props> = ({
             })}
           </div>
         </section>
-        <section className="slk-inbox-view" aria-label={t('Notification')}>
+        {wide && <section className="slk-inbox-view" aria-label={t('Notification')}>
           {!picked ? (
             <div className="slk-inbox-empty">
               <span className="slk-inbox-art" aria-hidden="true"><i /><Icon name="bell" size={22} /></span>
@@ -5360,7 +5364,7 @@ export const ClassicList: React.FC<Props> = ({
               )}
             </>
           )}
-        </section>
+        </section>}
       </div>
     )
   }
