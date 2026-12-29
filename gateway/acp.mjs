@@ -58,6 +58,31 @@ function signalAgent(child, signal) {
   child.kill(signal);
 }
 
+function stopAgent(child, closed) {
+  signalAgent(child, 'SIGTERM');
+  return new Promise(resolve => {
+    const onClose = () => {
+      // Reaping the adapter and closing its pipes do not prove its descendants exited.
+      try {
+        process.kill(-child.pid, 0);
+      } catch (error) {
+        if (error.code === 'ESRCH') {
+          clearTimeout(timer);
+          resolve();
+        }
+      }
+    };
+    const timer = setTimeout(() => {
+      child.off('close', onClose);
+      signalAgent(child, 'SIGKILL');
+      resolve();
+    }, 300);
+    if (process.platform === 'win32' || !child.pid) return;
+    if (closed) onClose();
+    else child.once('close', onClose);
+  });
+}
+
 class StdioJsonRpc {
   constructor(child) {
     this.child = child;
@@ -240,6 +265,8 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     stdio: ['pipe', 'pipe', 'ignore'],
     windowsHide: true,
   });
+  let childClosed = false;
+  child.once('close', () => { childClosed = true; });
   const rpc = new StdioJsonRpc(child);
   rpc.permissionPolicy = cfg.permissionPolicy || 'default';
   const text = [];
@@ -387,8 +414,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     }
     signal?.removeEventListener('abort', abort);
     promptRequestId = null;
-    signalAgent(child, 'SIGTERM');
-    await new Promise(resolve => setTimeout(() => { signalAgent(child, 'SIGKILL'); resolve(); }, 300));
+    await stopAgent(child, childClosed);
   }
 }
 
