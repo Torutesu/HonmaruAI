@@ -14,10 +14,6 @@ import {useT} from '../utils/i18n'
 import {getLocale} from '../utils/locale'
 import {useCustomEmoji} from '../utils/customEmoji'
 
-export function mergeMessages(previous:AppMessage[], incoming:AppMessage[]) {
- return [...new Map([...previous,...incoming].map(m=>[m.id,m])).values()].sort((a,b)=>a.id-b.id)
-}
-
 const ConversationMessage = React.memo(function ConversationMessage({api,body,createdAt,authorName,avatar,isAI,locale,timeZone}:{
  api:HarnessApi;body:string;createdAt:string;authorName:string;avatar:string|undefined;isAI:boolean;locale:string;timeZone:string
 }) {
@@ -33,6 +29,9 @@ const ConversationMessage = React.memo(function ConversationMessage({api,body,cr
  </article>
 })
 
+export function mergeMessages(previous:AppMessage[], incoming:AppMessage[]) {
+ return [...new Map([...previous,...incoming].map(m=>[m.id,m])).values()].sort((a,b)=>a.id-b.id)
+}
 // One AppView owns two independent reads of the same app conversation.
 // Record conversations have their own permissions and never share this state.
 export interface AppConversationAccess {
