@@ -22,6 +22,12 @@ test('native project, shared mobile code, app versions and root dependencies run
     'package-lock.json',
     'scripts/check-versions.mjs',
     'project.yml',
+    'Config/Base.xcconfig',
+    'scripts/test-ios-share.swift',
+    'scripts/verify-review-config.mjs',
+    'scripts/ExportOptions.plist.template',
+    '.github/scripts/ios-share.test.cjs',
+    '.github/workflows/testflight.yml',
   ]) assert.equal(affectsIos([path]), true, path);
 });
 

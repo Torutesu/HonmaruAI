@@ -1,8 +1,15 @@
 const fs = require('node:fs');
 
+// Keep the native-only skip list and simulator selection in sync.
+const nativeProject = /^(?:TikTokForWork|TikTokForWorkTests|TikTokForWorkUITests|TikTokForWork\.xcodeproj|HonmaruShare)\//;
 const IOS_AFFECTING_PATHS = [
-  /^TikTokForWork\//,
-  /^HonmaruShare\//,
+  nativeProject,
+  /^Config\//,
+  // Inputs read by the share extension and release checks in the iOS job.
+  /^web-react\/public\/privacy\.html$/,
+  /^scripts\/(?:test-ios-share\.swift|verify-review-config\.mjs|ExportOptions\.plist\.template)$/,
+  /^\.github\/scripts\/(?:ios-share\.test|ios-impact|pr-impact)\.cjs$/,
+  /^\.github\/workflows\/testflight\.yml$/,
   /^apps\/mobile\//,
   /^packages\/(?:core|protocol)\//,
   /\.xcodeproj\//,
@@ -21,4 +28,4 @@ if (require.main === module) {
   process.stdout.write(`required=${affectsIos(paths)}\n`);
 }
 
-module.exports = {affectsIos};
+module.exports = {affectsIos, nativeProject};
