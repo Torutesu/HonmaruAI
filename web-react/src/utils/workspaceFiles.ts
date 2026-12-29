@@ -32,6 +32,7 @@ export function workspaceFileApi(base:string,orgId:string,sessionToken:string){
  async function json<T>(route:string,method:string,body?:Record<string,unknown>,query?:Record<string,string>,signal?:AbortSignal):Promise<T>{
   return (await response(route,method,body===undefined?undefined:JSON.stringify(body),query,'application/json',signal)).json()
  }
+ const downloadResponse=(id:string,version:number,signal?:AbortSignal)=>response(`${path(id)}/versions/${version}/content`,'GET',undefined,undefined,'application/json',signal)
  return {
   filePins:()=>json<{pins:WorkspaceFile[]}>('/hx/files/pins','GET'),
   setFilePin:(fileId:string,pinned:boolean)=>json<{pins:WorkspaceFile[]}>('/hx/files/pins','PUT',{fileId,pinned}),
@@ -80,7 +81,8 @@ export function workspaceFileApi(base:string,orgId:string,sessionToken:string){
   revokeExternal:(id:string,recipientRef:string)=>json<{revoked:boolean;recipientRef:string}>(`${path(id)}/external-grants/${encodeURIComponent(recipientRef)}`,'DELETE',{}),
   externalLink:(id:string)=>`${typeof window==='undefined'?'':window.location.origin}/#/external-file/${encodeURIComponent(orgId)}/${encodeURIComponent(id)}`,
   versions:(id:string,before?:number,signal?:AbortSignal)=>json<{versions:FileVersion[]}>(`${path(id)}/versions`,'GET',undefined,before===undefined?{}:{before:String(before)},signal),
-  download:async(id:string,version:number,signal?:AbortSignal)=>(await response(`${path(id)}/versions/${version}/content`,'GET',undefined,undefined,'application/json',signal)).blob(),
+  downloadResponse,
+  download:async(id:string,version:number,signal?:AbortSignal)=>(await downloadResponse(id,version,signal)).blob(),
   remove:(id:string,expectedVersion:number)=>json<{saved:true;version:number}>(path(id),'DELETE',{expectedVersion}),
   restore:(id:string,version:number,expectedVersion:number)=>json<{saved:true;version:number}>(`${path(id)}/restore`,'POST',{version,expectedVersion}),
   purge:(id:string,reason:string,selection:{version:number}|{expectedVersion:number})=>json<{purged?:boolean;purgedCount?:number}>(`${path(id)}/purge`,'POST',{reason,...selection}),
