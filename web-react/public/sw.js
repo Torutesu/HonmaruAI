@@ -267,7 +267,11 @@ async function offlineDocument(req, url, cache) {
     return cachedAppDocument(store, repair.signal, !req.destination || req.destination === 'document').finally(repair.stop)
   }).catch(() => null)
   req.signal?.throwIfAborted()
-  return document || new Response(
+  return document || retryDocument()
+}
+
+function retryDocument() {
+  return new Response(
     '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Honmaru AI</title><body><h1>画面を読み込めませんでした</h1><p>The page could not load. 通信状態を確認して、再試行してください。</p><p><a href="">再試行 / Try again</a></p></body></html>',
     { status: 503, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } },
   )
@@ -310,14 +314,25 @@ function serveNavigation(event, url) {
   const cache = caches.open(SHELL).catch(() => null)
   // Keep the deadline through the background refresh, including response
   // bodies and any missing assets fetched for the new shell.
-  const { signal, stop } = requestDeadline(req, 8000)
+  const { signal, stop } = requestDeadline(req, navigator.onLine === false ? 8000 : 30000)
   const cancelled = new Promise((_, reject) => {
     if (signal.aborted) reject(signal.reason)
     else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
   })
-  const network = Promise.race([fetch(req, { signal }), cancelled])
+  // Ask the origin on every ordinary launch. A cached success can hide
+  // a login challenge, and identical pending cache reads serialize tabs.
+  const options = fastShell ? { signal, cache: 'no-store' } : { signal }
+  const network = Promise.race([fetch(req, options), cancelled])
+  // A timeout or broken connection can hide a login or denial. Until
+  // the public shell identifies itself, only an offline browser may replay it.
+  const unavailable = () => navigator.onLine === false ? offlineDocument(req, url, cache) : retryDocument()
   const response = network.then(async document => {
-    if (!fastShell || !canSaveDocument(document) || !await hasShellPrefix(document)) return document
+    if (!fastShell || !canSaveDocument(document)) return document
+    try {
+      if (!await hasShellPrefix(document)) return document
+    } catch {
+      return unavailable()
+    }
     const full = document.clone().arrayBuffer().then(() => document, () => offlineDocument(req, url, cache))
     let grace
     const warm = new Promise(resolve => { grace = setTimeout(resolve, DOCUMENT_GRACE_MS) })
@@ -328,7 +343,7 @@ function serveNavigation(event, url) {
       })).catch(() => null)
       .then(hit => hit || full)
     return Promise.race([full, warm]).finally(() => clearTimeout(grace))
-  }, () => offlineDocument(req, url, cache))
+  }, unavailable)
   event.respondWith(response.then(document => {
     req.signal?.throwIfAborted()
     return document

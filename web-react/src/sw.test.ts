@@ -23,6 +23,7 @@ const keyOf = (key: CacheKey) => {
 const answer = (value: unknown) => (typeof value === 'string' ? { text: async () => value } : value)
 
 function worker(opts: {
+  online?: boolean
   upgrading?: boolean
   windows?: Array<Record<string, unknown>>; existing?: Existing[]; cached?: Record<string, Record<string, unknown>>; subscribed?: boolean
   fetch?: (req: { url: string }, options?: { signal: AbortSignal }) => Promise<Response>
@@ -83,7 +84,7 @@ function worker(opts: {
       claim: async () => {},
     },
   }
-  new Function('self', 'caches', 'fetch', 'navigator', source)(self, caches, opts.fetch || (() => Promise.reject(new Error('offline'))), {})
+  new Function('self', 'caches', 'fetch', 'navigator', source)(self, caches, opts.fetch || (() => Promise.reject(new Error('offline'))), { onLine: opts.online ?? false })
   const fire = async (name: string, event: Record<string, unknown>) => {
     let work: Promise<unknown> = Promise.resolve()
     handlers[name]({ ...event, waitUntil: (p: Promise<unknown>) => { work = p } })
@@ -619,6 +620,39 @@ describe('the offline shell', () => {
     await vi.advanceTimersByTimeAsync(500)
     expect(await next.response).toBe(redirect)
     await next.work
+  })
+
+  it.each([200, 302, 401, 403])('keeps waiting online for a late HTTP %s instead of opening a workspace', async status => {
+    vi.useFakeTimers()
+    const origin = deferred()
+    const fetch = vi.fn(() => origin.response)
+    const w = worker({ online: true, cached: warmed(), fetch })
+    const { response } = w.startNavigation('/')
+    expect(fetch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ cache: 'no-store' }))
+    const answered = vi.fn()
+    void response.then(answered)
+    await vi.advanceTimersByTimeAsync(8550)
+    expect(answered).not.toHaveBeenCalled()
+    const login = status === 302 ? Response.redirect('https://app.example/login') :
+      new Response('Sign in', { status, headers: { 'content-type': 'text/html' } })
+    origin.deliver(login)
+    expect(await response).toBe(login)
+  })
+
+  it.each(['timeout', 'disconnect', 'truncated prefix'])('offers retry before a confirmed shell while online (%s)', async reason => {
+    vi.useFakeTimers()
+    const w = worker({ online: true, cached: warmed(), fetch: async () => {
+      if (reason === 'timeout') return new Promise<Response>(() => {})
+      if (reason === 'disconnect') throw new Error('connection reset')
+      return page(new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(indexHtml.slice(0, 18)))
+        controller.error(new Error('truncated response'))
+      } }))
+    } })
+    const { response } = w.startNavigation('/')
+    const result = expect(response.then(res => res.status)).resolves.toBe(503)
+    await vi.advanceTimersByTimeAsync(30001)
+    await result
   })
 
   it('keeps offline launch and waits for the document deadline without headers', async () => {
