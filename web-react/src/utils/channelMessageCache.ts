@@ -46,9 +46,18 @@ export class ChannelMessageCache {
     this.pending.clear()
   }
   clear() { this.invalidate(); this.messages = {}; this.more = {}; this.views.clear(); this.threads.clear(); this.lastRead.clear() }
-  accessRevision = 0
+  // A response can span rooms. Only drop rows whose room lost access
+  // since that request started, even if a retry has already succeeded.
+  private revision = 0
+  private deniedAt = new Map<string, number>()
+  beginRead() {
+    const revision = this.revision
+    return (channel: string) => (this.deniedAt.get(channel) ?? 0) <= revision
+  }
   forget(channel: string) {
-    this.accessRevision++
+    this.deniedAt.set(channel, ++this.revision)
+    this.pending.get(channel)?.controller.abort()
+    this.pending.delete(channel)
     this.threads.forgetChannel(channel)
     this.views.delete('threads')
     this.views.delete('activity')

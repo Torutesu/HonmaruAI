@@ -1052,14 +1052,14 @@ export const ClassicList: React.FC<Props> = ({
   const [threadItems, setThreadItems] = useState<ThreadItem[] | null>(() => views.get<ThreadItem[]>('threads') ?? null)
   useEffect(() => { if (threadItems) views.set('threads', threadItems, { read: false }) }, [threadItems, views])
   const loadThreads = useCallback(() => {
-    const revision = messageCache.accessRevision
+    const allowed = messageCache.beginRead()
     const ticket = readGuard.ask('threads')
     const readReferences = referenceRead()
     return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/threads?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!data || revision !== messageCache.accessRevision || !readGuard.fresh('threads', ticket)) return
-        const list = readGuard.threadList<ThreadItem>(data.threads || [])
+        if (!data || !readGuard.fresh('threads', ticket)) return
+        const list = readGuard.threadList<ThreadItem>(data.threads || []).filter(item => allowed(item.parent.channel))
         readReferences(list.flatMap(x => [x.parent, ...x.replies]))
         views.set('threads', list); setThreadItems(list)
       })
@@ -1101,15 +1101,15 @@ export const ClassicList: React.FC<Props> = ({
   const [activityPick, setActivityPick] = useState<string | null>(null)
   const [appActivityUnavailable, setAppActivityUnavailable] = useState(false)
   const loadActivity = useCallback(() => {
-    const revision = messageCache.accessRevision
+    const allowed = messageCache.beginRead()
     const ticket = readGuard.ask('activity')
     const readReferences = referenceRead()
     return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/activity?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!data || revision !== messageCache.accessRevision || !readGuard.fresh('activity', ticket)) return
+        if (!data || !readGuard.fresh('activity', ticket)) return
         setAppActivityUnavailable(data.appActivityUnavailable === true)
-        const list = readGuard.activity<ActivityItem>(data.items || [], activityKey)
+        const list = readGuard.activity<ActivityItem>(data.items || [], activityKey).filter(item => allowed(item.message.channel))
         readReferences(list.map(x => x.message))
         views.set('activity', list); setActivityItems(list)
       })
@@ -1905,6 +1905,20 @@ export const ClassicList: React.FC<Props> = ({
     }
   }, [messageCache])
   useEffect(() => { messageCache.remember(messages, more) }, [messageCache, messages, more])
+  const denyRoom = useCallback((channel: string) => {
+    if (cacheScope.current !== messageCache) return
+    messageCache.forget(channel)
+    if (loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
+    setThreadItems(items => items && items.filter(item => item.parent.channel !== channel))
+    setActivityItems(items => items && items.filter(item => item.message.channel !== channel))
+    if (shownNow.current.view === channel) setPins(null)
+    if (shownNow.current.threadChannel === channel) setThread(null)
+    referenceRead()([...referenceUpdates.current.values()].filter(m => m.channel === channel).map(m => missingReplySource(m.id, channel)))
+    setReplyingTo(prev => prev?.view === channel ? null : prev)
+    setThreadReplying(prev => prev?.quote.source?.channel === channel ? null : prev)
+    setMessages(prev => { const next = { ...prev }; delete next[channel]; return next })
+    setMore(prev => ({ ...prev, [channel]: false }))
+  }, [messageCache])
   const PAGE = 150
   const passiveRows = useRef(new WeakSet<ChannelMessage>())
   /// The newest page, laid over what is loaded rather than in place of it:
@@ -1920,18 +1934,7 @@ export const ClassicList: React.FC<Props> = ({
         // The server's own share of the read, apart from the network's (#845).
         const server = r.ok ? serverTotal(r) : null
         if (server !== null) perfSample('read.server', server)
-        if ([401, 403, 404, 410].includes(r.status) && isCurrent() && cacheScope.current === messageCache) {
-          messageCache.forget(channel)
-          setThreadItems(items => items && items.filter(item => item.parent.channel !== channel))
-          setActivityItems(items => items && items.filter(item => item.message.channel !== channel))
-          if (loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
-          if (shownNow.current.threadChannel === channel) setThread(null)
-          readReferences([...referenceUpdates.current.values()].filter(m => m.channel === channel).map(m => missingReplySource(m.id, channel)))
-          setReplyingTo(prev => prev?.view === channel ? { ...prev, quote: { ...prev.quote, deleted: true, source: undefined, excerpt: '' } } : prev)
-          setThreadReplying(prev => prev?.quote.source?.channel === channel ? { ...prev, quote: { ...prev.quote, deleted: true, source: undefined, excerpt: '' } } : prev)
-          setMessages((prev) => { const next = { ...prev }; delete next[channel]; return next })
-          setMore((prev) => ({ ...prev, [channel]: false }))
-        }
+        if ([401, 403, 404, 410].includes(r.status) && isCurrent()) denyRoom(channel)
         return r.ok ? r.json() : null
       })
       .then((data) => {
@@ -1969,6 +1972,7 @@ export const ClassicList: React.FC<Props> = ({
   const olderRequest = useMemo(createOlderRequest, [messageCache])
   const keepScroll = useRef<number | null>(null)
   const loadOlder = useCallback(async (channel: string) => {
+    const allowed = messageCache.beginRead()
     const list = messagesRef.current[channel]
     if (loadingOlder.current || !list?.length || !more[channel]) return
     const controller = new AbortController()
@@ -1977,8 +1981,10 @@ export const ClassicList: React.FC<Props> = ({
     const readReferences = referenceRead()
     try {
       const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders, signal: controller.signal })
+      if (!allowed(channel) || cacheScope.current !== messageCache) return
+      if ([401, 403, 404, 410].includes(res.status)) { denyRoom(channel); return }
       const data = res.ok ? await res.json() : null
-      if (!data || controller.signal.aborted || cacheScope.current !== messageCache) return
+      if (!data || !allowed(channel) || controller.signal.aborted || cacheScope.current !== messageCache) return
       const older = readReferences(data.messages || [], true).filter(m => !m.deleted || (!m.parentId && m.replyCount))
       // A place is kept only for a page that puts something above. One that
       // adds nothing (the conversation had exactly a page) changes no length,
@@ -3124,7 +3130,8 @@ export const ClassicList: React.FC<Props> = ({
   const refreshQuotedSources = useCallback(async (channel: string, ids: string[]) => {
     const accountCurrent = translationFence()
     const readReferences = referenceRead()
-    const current = () => accountCurrent() && referenceIdentityRef.current === referenceIdentity && cacheScope.current === messageCache
+    const allowed = messageCache.beginRead()
+    const current = () => allowed(channel) && accountCurrent() && referenceIdentityRef.current === referenceIdentity && cacheScope.current === messageCache
     for (const batch of translationBatches(ids)) {
       if (!current()) return
       const query = new URLSearchParams({ orgId: api.orgId, channel, sourceIds: JSON.stringify(batch) })
@@ -3864,9 +3871,11 @@ export const ClassicList: React.FC<Props> = ({
   }, [])
   const loadPins = async (channel: string) => {
     if (pins) { setPins(null); return }
+    const allowed = messageCache.beginRead()
     const readReferences = referenceRead()
     const res = await fetch(`${api.httpBase}/channels/pins?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}`, { headers: authHeaders }).catch(() => null)
     const data = res?.ok ? await res.json().catch(() => null) : null
+    if (!allowed(channel) || cacheScope.current !== messageCache) return
     if (data) readReferences(data.messages || [])
     setPins(data?.messages || [])
   }
@@ -3960,10 +3969,10 @@ export const ClassicList: React.FC<Props> = ({
     knowsReply: message => Boolean(threadItems?.some(item => item.parent.id === message.parentId)
       || activityItems?.some(item => item.message.id === message.id)),
     prepareUpdate: parentId => {
-      const revision = messageCache.accessRevision
+      const allowed = messageCache.beginRead()
       const readReferences = referenceRead()
       return ({ thread, items }) => {
-        if (revision !== messageCache.accessRevision) return
+        if ((thread && !allowed(thread.parent.channel)) || items.some(item => !allowed(item.message.channel))) return
         const threadList = thread ? readGuard.threadList([thread]) : []
         const activityList = readGuard.activity(items, activityKey)
         readReferences([...threadList.flatMap(item => [item.parent, ...item.replies]), ...activityList.map(item => item.message)])
@@ -4241,11 +4250,16 @@ export const ClassicList: React.FC<Props> = ({
       void openThread(channel, parent)
       return true
     }
+    const allowed = messageCache.beginRead()
+    const current = () => cacheScope.current === messageCache && allowed(channel)
     let list = messagesRef.current[channel] || []
     let older = more[channel]
     for (let page = 0; page < 20 && older && list.length && !list.some((m) => m.id === cite.id); page += 1) {
       const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders }).catch(() => null)
+      if (!current()) return false
+      if (res && [401, 403, 404, 410].includes(res.status)) { denyRoom(channel); return false }
       const data = res?.ok ? await res.json().catch(() => null) : null
+      if (!current()) return false
       if (!data) break
       const got = (data.messages || []) as ChannelMessage[]
       const known = new Set(list.map((m) => m.id))
@@ -4256,7 +4270,7 @@ export const ClassicList: React.FC<Props> = ({
     const merged = list.filter((m) => !isTemp(m))
     setMessages((prev) => ({ ...prev, [channel]: keepTemps(merged, prev[channel]) }))
     setMore((prev) => ({ ...prev, [channel]: Boolean(older) }))
-    setTimeout(() => jumpTo(cite.id), 80)
+    setTimeout(() => { if (current()) jumpTo(cite.id) }, 80)
     return list.some((m) => m.id === cite.id)
   }
   /// An inline reply's quote, pressed: to the original where it is on

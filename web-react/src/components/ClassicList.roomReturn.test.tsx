@@ -28,22 +28,22 @@ async function inRoom(fetchHistory: (url: string, init: RequestInit) => Promise<
   rows: (id: string) => ReturnType<ReactTestRenderer['root']['findAllByProps']>
   visibility: (state: string, at: number) => Promise<void>
   live: (detail: ChannelMessage) => void
-}) => Promise<void>) {
+}) => Promise<void>, otherFetch: (url: string) => Promise<Response> = async () => new Response(null, { status: 404 })) {
   const location = { hash: '' }
   const window = Object.assign(new EventTarget(), {
-    location, history: { state: null },
+    location, history: { state: null, pushState: noop, replaceState: noop },
     matchMedia: (query: string) => Object.assign(new EventTarget(), { matches: query.includes('min-width') }),
   })
-  const document = Object.assign(new EventTarget(), { querySelector: () => null, visibilityState: 'visible', hasFocus: () => true })
+  const document = Object.assign(new EventTarget(), { getElementById: () => null, querySelector: () => null, visibilityState: 'visible', hasFocus: () => true })
   vi.stubGlobal('window', window)
   vi.stubGlobal('document', document)
   vi.stubGlobal('navigator', { onLine: true })
   vi.stubGlobal('location', location)
-  vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem: () => {} })
-  vi.stubGlobal('sessionStorage', { getItem: (key: string) => key === 'list.open' ? 'channel:general' : null, setItem: () => {} })
+  vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem: () => {}, removeItem: noop })
+  vi.stubGlobal('sessionStorage', { getItem: (key: string) => key === 'list.open' ? 'channel:general' : null, setItem: () => {}, removeItem: noop })
   vi.stubGlobal('requestAnimationFrame', vi.fn())
 
-  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => url.includes('/channels/messages?') ? fetchHistory(url, init) : new Response(null, { status: 404 }))
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => url.includes('/channels/messages?') ? fetchHistory(url, init) : otherFetch(url))
   const live = (detail: ChannelMessage) => window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail }))
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000)
   const visibility = async (state: string, at: number) => {
@@ -172,4 +172,44 @@ it('removes denied replies from Activity and Threads on return, including the re
     expect(cache.views.get('activity')).toEqual([])
     expect(cache.views.get('threads')).toEqual([])
   })
+})
+
+it('keeps a late quote page out of a denied room', async () => {
+  const row = message('private', 2, { replyTo: { id: 'before', kind: 'message', authorName: 'Mate', authorRef: null, excerpt: 'hidden', deleted: false } })
+  const requests = vi.fn().mockResolvedValueOnce(Response.json({ messages: [row], more: true }))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+  let resolve!: (response: Response) => void
+  const older = new Promise<Response>(done => { resolve = done })
+  await inRoom(url => url.includes('before=') ? older : requests(), async ({ tree, rows, visibility }) => {
+    await act(async () => { tree.root.findByProps({ 'data-reply-to': 'before' }).props.onClick() })
+    await visibility('hidden', 101_000)
+    await visibility('visible', 122_000)
+    expect(rows(row.id)).toHaveLength(0)
+    await act(async () => resolve(history(message('before', 1))))
+    const cache = channelMessageCache({ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'room-return' })
+    expect(cache.messages[channel]).toBeUndefined()
+    expect(rows(row.id)).toHaveLength(0)
+    expect(rows('before')).toHaveLength(0)
+  })
+})
+
+it('finishes loading unrelated Activity when one room is denied', async () => {
+  const denied = message('private', 2, { parentId: 'root' })
+  const safe = message('unrelated', 3, { channel: 'b:other' })
+  let resolve!: (response: Response) => void
+  const pending = new Promise<Response>(done => { resolve = done })
+  let deny!: (response: Response) => void
+  const requests = vi.fn().mockResolvedValueOnce(history(message('root', 1)))
+    .mockReturnValueOnce(new Promise<Response>(done => { deny = done }))
+  await inRoom(requests, async ({ tree, visibility }) => {
+    await visibility('hidden', 101_000)
+    await visibility('visible', 122_000)
+    await act(async () => { tree.root.findByProps({ 'data-activity': '1' }).props.onClick() })
+    await act(async () => deny(new Response(null, { status: 403 })))
+    await act(async () => resolve(Response.json({ items: [denied, safe].map(message => ({ message, type: 'reply', unread: false })) })))
+    const cache = channelMessageCache({ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'room-return' })
+    expect(cache.views.get<{ message: ChannelMessage }[]>('activity')?.map(item => item.message.id)).toEqual([safe.id])
+    expect(tree.root.findAllByProps({ 'data-kind': 'reply' })).toHaveLength(1)
+    expect(JSON.stringify(tree.toJSON())).not.toContain('Loading…')
+  }, async url => url.includes('/channels/activity?') ? pending : new Response(null, { status: 404 }))
 })
