@@ -22,12 +22,13 @@ async function mount(record=false,initial=result('Initial')) {
  const win=new EventTarget()
  vi.stubGlobal('document',doc)
  vi.stubGlobal('window',win)
+ const annotations=vi.fn()
  const conversation=vi.fn<HarnessApi['conversation']>().mockResolvedValue(initial)
  const render=(read:HarnessApi['conversation']=conversation,rowId=record?'row':undefined)=><AppConversationPanel
-  api={{conversation:read} as HarnessApi} appId="app" tableId={rowId?'table':undefined} rowId={rowId} title="Chat"/>
+  onAnnotationsChange={annotations} api={{conversation:read} as HarnessApi} appId="app" tableId={rowId?'table':undefined} rowId={rowId} title="Chat"/>
  await act(async()=>{panel=create(render())})
  return {
-  conversation,render,
+  conversation,render,annotations,
   visibility:(state:string)=>{doc.visibilityState=state;doc.dispatchEvent(new Event('visibilitychange'))},
   activity:(appId='app')=>win.dispatchEvent(new CustomEvent('honmaru:app-activity-changed',{detail:{appId}})),
  }
@@ -156,4 +157,40 @@ test('changing accounts rejects a late response from the prior account wake',asy
  expect(next).toHaveBeenCalledTimes(1)
  expect(visibleText()).toContain('Current account')
  expect(visibleText()).not.toContain('Prior account')
+})
+
+test.each([new TypeError('Failed to fetch'),Object.assign(new Error('Unavailable'),{status:503})])('transient wake failure %s keeps earlier pages and pagination',async failure=>{
+ const {conversation,visibility,annotations}=await mount(false,result('Recent',3,true))
+ conversation.mockResolvedValueOnce(result('Earlier page',2,true))
+ await act(async()=>panel!.root.findByProps({className:'pill-btn quiet'}).props.onClick())
+ visibility('hidden')
+ await advance(1000)
+ conversation.mockRejectedValueOnce(failure)
+ visibility('visible')
+ await advance(50)
+ expect(visibleText()).toContain('Earlier page')
+ expect(annotations).toHaveBeenCalledTimes(1)
+ await advance(8950)
+ expect(visibleText()).toContain('Earlier page')
+ expect(visibleText()).not.toContain(failure.message)
+ expect(conversation).toHaveBeenCalledTimes(4)
+})
+
+test('record reads never overwrite app pins, even when access is denied',async()=>{
+ const {conversation,annotations,activity}=await mount(true)
+ conversation.mockRejectedValueOnce(new Error('Access revoked'))
+ await act(async()=>{activity()})
+ expect(panel!.root.findAllByType('article')).toHaveLength(0)
+ expect(annotations).not.toHaveBeenCalled()
+})
+
+test('denied pagination clears history and fences an outstanding refresh',async()=>{
+ const {conversation,activity}=await mount(false,result('Recent',3,true))
+ let finish!:(data:AppConversation)=>void
+ conversation.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+ activity()
+ conversation.mockRejectedValueOnce(Object.assign(new TypeError('Network failed'),{status:403}))
+ await act(async()=>panel!.root.findByProps({className:'pill-btn quiet'}).props.onClick())
+ await act(async()=>finish(result('Stale')))
+ expect(panel!.root.findAllByType('article')).toHaveLength(0)
 })
