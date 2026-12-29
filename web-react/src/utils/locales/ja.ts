@@ -1,6 +1,7 @@
 // The interface in ja: keys are the English strings (see i18n.ts).
 
 const table: Record<string, string> = {
+  'Check your connection and reload the workspace.': '接続を確認して、ワークスペースを再読み込みしてください。',
   'Fallback to Workspace AI': 'Workspace AIへの切り替え',
   'Ask me': '確認してから許可',
   'Always allow': '常に許可',

@@ -35,10 +35,33 @@ import {externalThreadAccessFromInvite,externalThreadHash} from './utils/externa
 import {rememberExternalThreadAuthReturn,takeExternalThreadAuthReturn} from './utils/externalThreadAuthReturn'
 import {PublicAppShare} from './screens/PublicAppShare'
 import {connectionFailed,connectionRecovered} from './utils/connectionFailures'
+import { recoverMissingAppChunk } from './utils/chunkRecovery'
 
-// Wait for a usable session before importing. A failed import is cached for
-// the life of the page and could otherwise break the next sign-in.
-const Dashboard = lazy(() => import('./components/Dashboard').then(({ Dashboard }) => ({ default: Dashboard })))
+// A cached shell can outlive its Dashboard files. Handle import failures
+// here so AccountApp stays mounted and can revalidate on reconnect.
+const Dashboard = lazy<typeof import('./components/Dashboard').Dashboard>(() => import('./components/Dashboard').then(
+  ({ Dashboard }) => ({ default: Dashboard }),
+  (error: unknown) => ({ default: () => <DashboardUnavailable error={error} /> }),
+))
+
+function DashboardUnavailable({ error }: { error: unknown }) {
+  useEffect(() => {
+    try {
+      recoverMissingAppChunk(error, {
+        origin: window.location.origin, online: navigator.onLine,
+        storage: window.sessionStorage, reload: () => window.location.reload(),
+      })
+    } catch { /* Manual reload still works when storage is blocked. */ }
+  }, [error])
+  return (
+    <div className="screen">
+      <div className="screen-body boot-body">
+        <p role="status">{t('Check your connection and reload the workspace.')}</p>
+        <button className="btn btn-primary" onClick={() => window.location.reload()}>{t('Reload')}</button>
+      </div>
+    </div>
+  )
+}
 
 function DashboardLoading() {
   const [showReload, setShowReload] = useState(false)

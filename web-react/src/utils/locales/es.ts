@@ -1,6 +1,7 @@
 // The interface in es: keys are the English strings (see i18n.ts).
 
 const table: Record<string, string> = {
+  'Check your connection and reload the workspace.': 'Comprueba la conexión y vuelve a cargar el espacio de trabajo.',
   'Fallback to Workspace AI': 'Cambiar a Workspace AI',
   'Ask me': 'Solicitar aprobación',
   'Always allow': 'Permitir siempre',
