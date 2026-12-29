@@ -408,6 +408,18 @@ describe('the offline shell', () => {
     expect(await (await w.navigate('/')).text()).toBe(fresh)
   })
 
+  it('updates a complete legacy fallback on worker upgrade without waiting for another visit', async () => {
+    const cached = warmed(page(built, '/c/b%3Aroom'))
+    cached['honmaru-shell-v3']['/index.html'] = page(built, '/index.html')
+    const fresh = built.replace(entry, '/assets/index-new.js')
+    const fetch = vi.fn(async (req: { url: string }) =>
+      new URL(req.url).pathname === '/' ? page(fresh) : assets[entry].clone())
+    const w = worker({ cached, fetch, upgrading: true })
+    await w.fire('install', {})
+    fetch.mockRejectedValue(new Error('offline'))
+    expect(await (await w.navigate('/')).text()).toBe(fresh)
+  })
+
   it('keeps a complete app already on disk when installing', async () => {
     const fetch = vi.fn()
     const w = worker({ cached: warmed(), fetch })
