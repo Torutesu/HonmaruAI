@@ -338,6 +338,8 @@ function seenAt(orgId: string, view: string): string {
 const isMac = isMacPlatform()
 
 const WIDE = '(min-width: 720px)'
+// Keep in sync with .slk-inbox-view in ClassicList.css.
+const ACTIVITY_SPLIT = '(min-width: 900px)'
 /// Where the thread pane's dragged width is kept, for every workspace.
 const THREAD_WIDTH_KEY = 'honmaru:threadWidth'
 const isWide = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(WIDE).matches
@@ -920,6 +922,7 @@ export const ClassicList: React.FC<Props> = ({
     try { return sessionStorage.getItem('list.open') } catch { return null }
   })
   const [wide, setWide] = useState(isWide)
+  const [activitySplit, setActivitySplit] = useState(() => typeof window !== 'undefined' && Boolean(window.matchMedia?.(ACTIVITY_SPLIT).matches))
   // The thread pane's width, as the reader dragged it: kept in this
   // browser, and the layout's own width until it is dragged.
   const threadPane = useRef<HTMLElement>(null)
@@ -936,9 +939,11 @@ export const ClassicList: React.FC<Props> = ({
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return
     const mq = window.matchMedia(WIDE)
-    const on = () => setWide(mq.matches)
+    const split = window.matchMedia(ACTIVITY_SPLIT)
+    const on = () => { setWide(mq.matches); setActivitySplit(split.matches) }
     mq.addEventListener?.('change', on)
-    return () => mq.removeEventListener?.('change', on)
+    split.addEventListener?.('change', on)
+    return () => { mq.removeEventListener?.('change', on); split.removeEventListener?.('change', on) }
   }, [])
   const current = everything.find((th) => th.key === openKey)
     || (wide ? (everything.find((th) => th.unread > 0) || everything[0]) : undefined)
@@ -3231,7 +3236,7 @@ export const ClassicList: React.FC<Props> = ({
     if (!el) return
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`
-  }, [threadDraft, thread?.channel, thread?.parent?.id, wide])
+  }, [threadDraft, thread?.channel, thread?.parent?.id, wide, activitySplit])
 
   // ---- Who is typing ----
   // Others typing where this person can read, heard from the relay: ended
@@ -4356,16 +4361,20 @@ export const ClassicList: React.FC<Props> = ({
   }, [presence, hashes])
   // The same people by ref, for a channel's member list.
   const onlineRefs = useMemo(() => new Set(members.filter((m) => isOnline(m, onlineKeys)).map((m) => m.ref)), [members, onlineKeys])
+  // Activity can show a reply from a different room than the sidebar selection.
+  const activityChannel = activityOpen ? thread?.channel : undefined
+  const mentionRoom = useMemo(() => activityChannel ? everything.find(room => room.view === activityChannel) : current, [activityChannel, everything, current])
+  const mentionView = activityChannel || mentionRoom?.view || ''
   const withAI = useMemo(() => {
-    const view = current?.view || ''
+    const view = mentionView
     // Who is in the conversation being written in: everyone, in a public
     // channel; its people, in a private one, a group or a DM.
-    const privateKeys = current?.kind === 'channel' && current.private ? new Set(businesses.find((b) => b.slug === current.slug)?.memberKeys || []) : null
+    const privateKeys = mentionRoom?.kind === 'channel' && mentionRoom.private ? new Set(businesses.find((b) => b.slug === mentionRoom.slug)?.memberKeys || []) : null
     const inside = (m: (typeof mentionable)[number]) => {
       if (m.mine) return true
-      if (current?.kind === 'channel') return privateKeys ? Boolean(m.presence && privateKeys.has(m.presence)) : true
+      if (mentionRoom?.kind === 'channel') return privateKeys ? Boolean(m.presence && privateKeys.has(m.presence)) : true
       if (view.startsWith('dm:')) return view === `dm:${m.ref}`
-      if (current?.kind === 'group') return Boolean(current.refs?.includes(m.ref))
+      if (mentionRoom?.kind === 'group') return Boolean(mentionRoom.refs?.includes(m.ref))
       return true
     }
     const people = mentionable.map((m) => ({ ...m, online: Boolean(m.presence && onlineKeys.has(m.presence)), outside: privateKeys && !privateKeys.size ? false : !inside(m) }))
@@ -4382,7 +4391,7 @@ export const ClassicList: React.FC<Props> = ({
       ...userGroups.map((g) => ({ ref: `group:${g.handle}`, name: g.name, handle: g.handle, title: t('{n} people', { n: g.refs.length }) }) as (typeof mentionable)[number]),
       ...here,
     ]
-  }, [mentionable, userGroups, agents, current, businesses, onlineKeys, t])
+  }, [mentionable, userGroups, agents, mentionRoom, mentionView, businesses, onlineKeys, t])
   const mention = useMentionMenu(composer, draft, setDraft, withAI)
   const threadMention = useMentionMenu(threadComposer, threadDraft, setThreadDraft, withAI)
   const resolveMention = useMemo(() => createMentionResolver(withAI), [withAI])
@@ -5238,12 +5247,12 @@ export const ClassicList: React.FC<Props> = ({
     const readAhead = (i: ActivityItem) => {
       if(i.app)return
       prefetchThread(i.message.channel, i.message.parentId || ((i.message.replyCount || 0) > 0 ? i.message.id : null))
-      if (!wide) prefetchConversation(i.message.channel)
+      if (!activitySplit) prefetchConversation(i.message.channel)
     }
     const open = (i: ActivityItem) => {
       markActivitySeen([keyOf(i)])
       if(i.app){location.hash=hashForApp(i.app.id,api.orgId,{tableId:i.app.tableId,rowId:i.app.rowId});return}
-      if (wide) {
+      if (activitySplit) {
         setActivityPick(keyOf(i))
         // Part of a thread: the whole of it, open, beside the list.
         const parentId = i.message.parentId || ((i.message.replyCount || 0) > 0 ? i.message.id : null)
@@ -5309,7 +5318,7 @@ export const ClassicList: React.FC<Props> = ({
             })}
           </div>
         </section>
-        {wide && <section className="slk-inbox-view" aria-label={t('Notification')}>
+        {activitySplit && <section className="slk-inbox-view" aria-label={t('Notification')}>
           {!picked ? (
             <div className="slk-inbox-empty">
               <span className="slk-inbox-art" aria-hidden="true"><i /><Icon name="bell" size={22} /></span>
@@ -6742,7 +6751,7 @@ export const ClassicList: React.FC<Props> = ({
           })()}
         </aside>
       )}
-      {!detail && thread && !(activityOpen && wide) && (
+      {!detail && thread && !(activityOpen && activitySplit) && (
         <aside ref={threadPane} className={`slk-pane slk-thread-pane${threadDropping ? ' slk-dropping' : ''}`} aria-label={t('Thread')}
           style={wide && threadWidth ? { width: threadWidth } : undefined}
           // Files dropped on the thread are the reply's, not the conversation's.
