@@ -14,7 +14,7 @@ export default function createLoader(bindings) {
   const {
     api, here, channel, thread, threadId, token, isCurrentToken, selected, generation,
     focused, pendingRead, pending, history, setMessages, setMore, setCursor, setError, setLoading,
-    setAction, setThread, setKeepHistoryPosition, ApiError, coversUnread, coversOldest, threadRows, threadCursor,
+    setAction, setThread, setKeepHistoryPosition, ApiError, coversOldest, threadRows, threadCursor,
     firstReplyLimit, olderReplyLimit, useCallback, useLayoutEffect, useFocusEffect
   } = bindings
   ${source.slice(start, end)}
@@ -42,7 +42,7 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function opened(here = 'workspace-a', replyCount) {
+function opened(here = 'workspace-a', replyCount, inbox = async () => ({ thread: null })) {
   const state = { messages: [parent, recent], cursor: 'older-cursor', error: null, keepHistoryPosition: false }
   const thread = { id: parent.id, fromReply: false, replyCount }
   const requests = []
@@ -51,6 +51,7 @@ function opened(here = 'workspace-a', replyCount) {
   const load = createLoader({
     ...paging, ApiError, here, channel: 'b:room', thread, threadId: thread.id, token: activeToken,
     api: { request: (path, options) => {
+      if (path === '/channels/inbox-thread') return inbox(options)
       const answer = deferred()
       requests.push({ path, options, ...answer })
       return answer.promise
@@ -237,16 +238,6 @@ test('a 31-reply thread fits in one authorized request and clears its single unr
   assert.equal(view.requests[1].options.body.at, recent.createdAt)
 })
 
-test('only a known thread read boundary reaching the visible page covers the gap', async () => {
-  for (const lastReadAt of [undefined, null, 'invalid', parent.createdAt, older.createdAt]) {
-    const view = opened()
-    const load = view.load()
-    view.requests[0].resolve({ parent, replies: [older, recent], more: true, nextCursor: 'c', lastReadAt })
-    await load
-    assert.equal(view.requests[1]?.options.body.at, lastReadAt === older.createdAt ? recent.createdAt : undefined)
-  }
-})
-
 test('concurrent arrivals after sending cannot hide the sent reply behind a failed full reload', async () => {
   const view = opened()
   const load = view.load({ sent: true })
@@ -258,4 +249,81 @@ test('concurrent arrivals after sending cannot hide the sent reply behind a fail
   assert.deepEqual(view.state.messages, [parent, ...replies])
   assert.equal(view.state.cursor, 'new')
   assert.equal(view.requests.length, 1)
+})
+
+for (const count of [100, 101, 1000]) {
+  test('one unread reply in ' + count + ' opens immediately and clears only after full coverage', async () => {
+    const status = deferred()
+    const view = opened('workspace-a', count, options => {
+      assert.deepEqual(options.query, { orgId: 'workspace-a', channel: 'b:room', parentId: parent.id })
+      return status.promise
+    })
+    const replies = Array.from({ length: count }, (_, i) => ({ ...recent, id: String(i) }))
+    replies[count - 30].id = recent.id
+    const load = view.load()
+    assert.equal(view.requests[0].options.query.limit, 30)
+    view.requests[0].resolve({ parent, replies: replies.slice(-30), more: true, nextCursor: 'c' })
+    await Promise.resolve()
+    assert.equal(view.state.messages.length, 31)
+    assert.equal(view.requests.length, 1)
+    status.resolve({ thread: { parent, unread: true, lastReplyAt: recent.createdAt } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(view.requests[1]?.path, '/channels/thread')
+    assert.equal(view.requests[1].options.query.limit, undefined)
+    view.requests[1].resolve({ parent, replies })
+    await load
+    assert.equal(view.state.messages.length, count + 1)
+    assert.equal(view.requests[2].options.body.at, recent.createdAt)
+  })
+}
+
+test('a late inbox response cannot open history under a new credential', async () => {
+  const status = deferred()
+  const view = opened('workspace-a', 100, () => status.promise)
+  const load = view.load()
+  view.requests[0].resolve({ parent, replies: [recent], more: true, nextCursor: 'c' })
+  await Promise.resolve()
+  view.replaceToken('B')
+  status.resolve({ thread: { parent, unread: true } })
+  await load
+  assert.equal(view.requests.length, 1)
+})
+
+test('a sent reply displaced by a burst triggers recovery after the latest page is visible', async () => {
+  const view = opened()
+  const load = view.load({ sent: true, messageId: 'sent' })
+  const replies = Array.from({ length: 32 }, (_, i) => ({ ...recent, id: String(i) }))
+  view.requests[0].resolve({ parent, replies, more: true, nextCursor: 'c' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(view.state.messages.length, 33)
+  assert.equal(view.requests[1]?.path, '/channels/thread')
+  view.requests[1].resolve({ parent, replies: [{ ...older, id: 'sent' }, ...replies] })
+  await load
+  assert.equal(view.state.messages[1].id, 'sent')
+})
+
+test('a read thread stays paged and a denied inbox check clears the visible window', async () => {
+  for (const denied of [false, true]) {
+    const view = opened('workspace-a', 1000, async () => {
+      if (denied) throw new ApiError(403)
+      return { thread: { parent, unread: false } }
+    })
+    const load = view.load()
+    view.requests[0].resolve({ parent, replies: [recent], more: true, nextCursor: 'c' })
+    await load
+    assert.deepEqual(view.state.messages, denied ? [] : [parent, recent])
+    assert.equal(view.requests.length, 1)
+  }
+})
+
+test('unread history failure preserves the newest page without a receipt', async () => {
+  const view = opened('workspace-a', 1000, async () => ({ thread: { parent, unread: true } }))
+  const load = view.load()
+  view.requests[0].resolve({ parent, replies: [recent], more: true, nextCursor: 'c' })
+  await new Promise(resolve => setImmediate(resolve))
+  view.requests[1].reject(Error('offline'))
+  await load
+  assert.deepEqual(view.state.messages, [parent, recent])
+  assert.equal(view.state.error.all, true)
+  assert.equal(view.requests.length, 2)
 })

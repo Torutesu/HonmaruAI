@@ -12,7 +12,7 @@ import { SharedItems } from '../../components/SharedItems'
 import { fileUrl } from '../../lib/chatFiles'
 import { useSession } from '../../lib/session'
 import { conversationScope } from '../../lib/conversationScope'
-import { coversUnread, coversOldest, firstReplyLimit, olderReplyLimit, threadCursor, threadRows, type ThreadPage } from '../../lib/threadHistory'
+import { coversOldest, firstReplyLimit, olderReplyLimit, threadCursor, threadRows, type ThreadPage } from '../../lib/threadHistory'
 
 const loadMore = new Map([
   ['ja', 'さらに読み込む'], ['es', 'Cargar más'], ['fr', 'Charger plus'], ['de', 'Mehr laden'],
@@ -25,7 +25,7 @@ const t = (text: 'Load more' | 'Load all replies', locale?: string | null) =>
   (text === 'Load more' ? loadMore : loadAllReplies).get(locale?.split('-')[0] ?? '') ?? text
 
 type ThreadSelection = { id: string; fromReply: boolean; replyCount?: number }
-type HistoryRequest = { before: ChatMessage | string } | { all: true } | { sent: true }
+type HistoryRequest = { before: ChatMessage | string } | { all: true } | { sent: true; messageId?: string }
 
 export default function Channel() {
   const { channel, name, org, earlier } = useLocalSearchParams<{ channel: string; name?: string; org?: string; earlier?: string }>()
@@ -98,7 +98,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
     setMessages([]); setLoading(true); setMore(false); setCursor(null); setError(null); setAction(undefined); setThread(next)
   }
 
-  const load = useCallback(async (intent?: HistoryRequest) => {
+  const load = useCallback(async function loadHistory(intent?: HistoryRequest): Promise<void> {
     const sent = Boolean(intent && 'sent' in intent)
     if (!focused.current || thread !== selected.current || !isCurrentToken(token) || (intent && !sent && pending.current)) return
     const before = intent && 'before' in intent ? intent.before : undefined
@@ -155,8 +155,30 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
         }
         setMessages(current => threadRows(page, current, pageCursor))
         setCursor(nextCursor)
-        // Never infer a thread boundary from the room or a previous session.
-        if (!nextCursor || coversUnread(page)) at = newestAt
+        if (!nextCursor) {
+          at = newestAt
+        } else if (!full && !olderCursor) {
+          // The thread endpoint has no read position. Show the first page
+          // immediately and leave paging available during the inbox check.
+          pending.current = null
+          setLoading(false)
+          const sentId = intent && 'sent' in intent ? intent.messageId : undefined
+          let needsHistory = Boolean(sentId && !page.replies.some(reply => reply.id === sentId))
+          if (!sent) {
+            const status = await api.request<{
+              thread: { parent: { id: string }; unread: boolean } | null
+              items?: { unread: boolean; message: { parentId?: string } }[]
+            }>('/channels/inbox-thread', {
+              signal: controller.signal, query: { ...scope, parentId: thread.id },
+            })
+            if (!isCurrent()) return
+            needsHistory = (status.thread?.parent.id === thread.id && status.thread.unread === true) ||
+              Boolean(status.items?.some(item => item.unread && item.message?.parentId === thread.id))
+          }
+          // A boolean cannot locate the first unread reply. Never advance
+          // other devices until all older replies have actually loaded.
+          if (needsHistory) await loadHistory({ all: true })
+        }
       } else {
         const row = typeof before === 'string' ? undefined : before
         const result = await api.request<{ messages: ChatMessage[]; more: boolean }>('/channels/messages', {
@@ -271,7 +293,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
       />
       {error && !error.before && <Text style={styles.error} onPress={() => void load(error.all ? { all: true } : undefined)}>{error.message} · Retry</Text>}
       {thread && (!messages.length || messages[0].deleted) ? <View style={{ height: bottom }} /> :
-        <ChatComposer key={JSON.stringify(threadId)} org={here} channel={channel} thread={threadId} sent={() => void load({ sent: true })} />}
+        <ChatComposer key={JSON.stringify(threadId)} org={here} channel={channel} thread={threadId} sent={messageId => void load({ sent: true, messageId })} />}
       {action && <MessageActions org={here} {...action} close={() => setAction(undefined)} refresh={() => void load()}
         reply={thread ? undefined : () => change(action.message.parentId || action.message.id, Boolean(action.message.parentId), action.message.replyCount)} />}
     </KeyboardAvoidingView>

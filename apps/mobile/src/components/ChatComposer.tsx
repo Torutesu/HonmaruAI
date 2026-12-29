@@ -12,7 +12,7 @@ interface Draft { text: string; files: LocalFile[]; both: boolean; id: string }
 const empty = (): Draft => ({ text: '', files: [], both: false, id: 'tmp-' + randomUUID() })
 
 export function ChatComposer({ org, channel, thread, sent }: {
-  org: string; channel: string; thread: string | null; sent: () => void
+  org: string; channel: string; thread: string | null; sent: (messageId?: string) => void
 }) {
   const { token, me, api } = useSession()
   const box = draftBox(me!.userId, channel, thread)
@@ -55,7 +55,7 @@ export function ChatComposer({ org, channel, thread, sent }: {
         ids.push(await upload(token, org, channel, file))
       }
       if (!live.current) return
-      await api.request('/channels/messages', { method: 'POST', body: {
+      const result = await api.request<{ message?: { id: string } }>('/channels/messages', { method: 'POST', body: {
         orgId: org, channel, ...sendDraft(draft.text, thread, draft.both, ids, draft.id),
       } })
       // The message is sent. Tidying the draft must not report it as failed.
@@ -68,7 +68,7 @@ export function ChatComposer({ org, channel, thread, sent }: {
       } catch {
         if (live.current) update(empty())
       }
-      if (live.current) sent()
+      if (live.current) sent(result?.message?.id)
     } catch (e) {
       if (live.current) setError(e instanceof Error ? e.message : 'Try again.')
     } finally { if (live.current) setBusy(false) }
