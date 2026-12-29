@@ -3820,7 +3820,7 @@ export const ClassicList: React.FC<Props> = ({
     setPins(null)
     const el = document.getElementById(`msg-${id}`)
     if (el) {
-      prepareAttachmentVideo(el)
+      prepareAttachmentVideo(el, logRef.current)
       el.scrollIntoView({ block: 'center', behavior: 'smooth' })
       setFlash(id)
       setTimeout(() => setFlash(null), 1600)

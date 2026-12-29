@@ -94,6 +94,39 @@ describe('attachment video playback', () => {
       expect(start).toHaveBeenCalledTimes(2)
     } finally { stop() }
   })
+  it.each(['End', 'PageDown', 'Tab', 'stopped', 'arrived', 'manual', 'unmounted'])(
+    'releases speculative loading only for interrupted jumps (%s)', mode => {
+      setup()
+      vi.useFakeTimers()
+      const video = Object.assign(new Video(), { paused: true, readyState: 0 })
+      const log = Object.assign(new EventTarget(), { contains: (node: unknown) => node === video })
+      const start = vi.fn(), cancel = vi.fn(() => true)
+      const stop = watchAttachmentVideo(asVideo(video), start, cancel)
+      try {
+        visibility(0, false)
+        prepareAttachmentVideo({ querySelectorAll: () => [video] } as unknown as HTMLElement, log as unknown as HTMLElement)
+        for (let i = 0; i < 8; i++) {
+          log.dispatchEvent(new Event('scroll'))
+          vi.advanceTimersByTime(50)
+        }
+        expect(cancel).not.toHaveBeenCalled()
+        if (mode === 'arrived') visibility(0, true)
+        else if (mode === 'manual') {
+          video.paused = false
+          video.dispatchEvent(new Event('play'))
+        } else if (mode === 'unmounted') stop()
+        else if (mode !== 'stopped') {
+          log.dispatchEvent(Object.assign(new Event('keydown'), { key: mode }))
+          expect(cancel).toHaveBeenCalledOnce()
+        }
+        vi.advanceTimersByTime(500)
+        expect(cancel).toHaveBeenCalledTimes(['arrived', 'manual', 'unmounted'].includes(mode) ? 0 : 1)
+        expect(vi.getTimerCount()).toBe(0)
+      } finally {
+        if (mode !== 'unmounted') stop()
+        vi.useRealTimers()
+      }
+    })
   it('pauses only other registered attachments across panes, preserving their position', () => {
     setup()
     const main = new Video(), thread = new Video(), jam = new Video()

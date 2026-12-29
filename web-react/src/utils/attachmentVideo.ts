@@ -5,23 +5,50 @@ type SafariVideo = HTMLVideoElement & {
 }
 
 // Only message attachment videos register here; Jam/call video stays independent.
-const attachments = new Map<HTMLVideoElement, () => void>()
-let pendingJump: { video: HTMLVideoElement; cancel: () => void } | undefined
+const attachments = new Map<HTMLVideoElement, (log?: HTMLElement | null) => void>()
+let pendingJump: { video: HTMLVideoElement; cancel: () => void; dispose: () => void } | undefined
 const fullscreen = (video: SafariVideo) => video.ownerDocument.fullscreenElement === video || !!video.webkitDisplayingFullscreen
+
+// Smooth scrolling emits many scroll events. If it stops before the target
+// intersects, release the speculative load even without a wheel or touch event.
+function trackJump(video: HTMLVideoElement, cancel: () => void, log?: HTMLElement | null) {
+  let timer: ReturnType<typeof setTimeout>
+  const onScroll = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => cancelAttachmentVideoJump(log ?? undefined), 180)
+  }
+  const onKey = (event: KeyboardEvent) => {
+    if (['Tab', 'PageDown', 'PageUp', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(event.key)) {
+      cancelAttachmentVideoJump(log ?? undefined)
+    }
+  }
+  const dispose = () => {
+    clearTimeout(timer)
+    log?.removeEventListener('scroll', onScroll)
+    log?.removeEventListener('keydown', onKey, true)
+    pendingJump = undefined
+  }
+  pendingJump = { video, cancel, dispose }
+  if (log) {
+    log.addEventListener('scroll', onScroll, { passive: true })
+    log.addEventListener('keydown', onKey, true)
+    onScroll()
+  }
+}
 
 // A jump to present or manual scroll supersedes only this log's destination.
 export function cancelAttachmentVideoJump(log?: HTMLElement): void {
   if (!pendingJump || (log && !log.contains(pendingJump.video))) return
   const { cancel } = pendingJump
-  pendingJump = undefined
+  pendingJump.dispose()
   cancel()
 }
 
 // An explicit jump gives the destination a head start before scrolling through other clips.
-export function prepareAttachmentVideo(message: HTMLElement): void {
+export function prepareAttachmentVideo(message: HTMLElement, log?: HTMLElement | null): void {
   const target = Array.from(message.querySelectorAll('video')).find(video => attachments.has(video))
   if (pendingJump?.video !== target) cancelAttachmentVideoJump()
-  if (target) attachments.get(target)?.()
+  if (target) attachments.get(target)?.(log)
 }
 
 export function watchAttachmentVideo(
@@ -36,7 +63,7 @@ export function watchAttachmentVideo(
     load = undefined
   }
   const clearJump = () => {
-    if (pendingJump?.video === video) pendingJump = undefined
+    if (pendingJump?.video === video) pendingJump.dispose()
   }
   const cancel = () => {
     if (video.paused && video.readyState === 0 && !fullscreen(video)
@@ -44,13 +71,14 @@ export function watchAttachmentVideo(
       load = startLoading
     }
   }
-  attachments.set(video, () => {
+  attachments.set(video, log => {
     // A second jump can arrive before React commits src or the observer fires.
-    if (visible !== true && load && cancelPendingLoad) pendingJump = { video, cancel }
+    if (visible !== true && load && cancelPendingLoad) trackJump(video, cancel, log)
     prepare()
   })
   const pauseIfHidden = () => { if (visible === false && !fullscreen(video) && !video.paused) video.pause() }
   const play = () => {
+    clearJump()
     for (const other of attachments.keys()) if (other !== video && !other.paused) other.pause()
     pauseIfHidden()
   }
