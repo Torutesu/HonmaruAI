@@ -21,8 +21,6 @@ const PRECACHE = ['/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/badge
 const SIGN_IN_DOCUMENT = '/__honmaru_sign_in_document__'
 const APP_DOCUMENT = '/__honmaru_cached_document__'
 const DOCUMENT_GRACE_MS = 180
-const REDIRECT_GRACE_MS = 1000
-const REDIRECT_MEMORY_MS = 30000
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -66,10 +64,12 @@ function hasSessionHeaders(req) {
 }
 
 function publicHtml(response) {
-  const headers = response.headers
-  return response.status === 200
-    && /^text\/html(?:;|$)/i.test(headers.get('content-type') || '')
-    && !/\b(?:private|no-store)\b/i.test(headers.get('cache-control') || '')
+  return response.status === 200 && /^text\/html(?:;|$)/i.test(response.headers.get('content-type') || '')
+    && publicCachePolicy(response.headers)
+}
+
+function publicCachePolicy(headers) {
+  return !/\b(?:private|no-store)\b/i.test(headers.get('cache-control') || '')
     && !(headers.get('vary') || '').split(',').some(field => field.trim() && field.trim().toLowerCase() !== 'accept-encoding')
 }
 
@@ -121,6 +121,37 @@ async function fillShellAssets(cache, missing, signal, requestOptions = { cache:
   return fetched.every(asset => asset.status === 'fulfilled')
 }
 
+// The pre-split worker overwrote / on every release, but left /index.html
+// at the first install. If only its entry is gone, a later complete build
+// can still be on disk. Only reuse a single same-origin production entry
+// with the exact static imports of that legacy document. Never publish it.
+async function legacyWorkspace(cache, document, assets, missing) {
+  if (assets.deferred.length || missing.length !== 1 || !/^\/assets\/index-[\w-]+\.js$/.test(missing[0])) return null
+  const pending = await shellAssets(await cache.match(SIGN_IN_DOCUMENT))
+  if (!pending?.deferred.length) return null
+  const candidates = (await cache.keys()).filter(request => !hasSessionHeaders(request))
+    .map(request => new URL(request.url)).filter(url =>
+      url.origin === self.location.origin && /^\/assets\/index-[\w-]{8}\.js$/.test(url.pathname)
+      && url.href === self.location.origin + url.pathname && !pending.startup.includes(url.pathname))
+  if (candidates.length !== 1) return null
+  const [url] = candidates
+  const entry = await cache.match(url.pathname)
+  if (!isShellAsset(url.pathname, entry) || entry.type !== 'basic' || entry.url !== url.href ||
+      !publicCachePolicy(entry.headers)) return null
+  const imports = new Set(assets.startup.filter(path => path.startsWith('/assets/') && path.endsWith('.js') && path !== missing[0]))
+  if (!imports.size) return null
+  const source = await entry.clone().text()
+  if (source.includes('Dashboard-') || /\bimport\s*['"]/.test(source)) return null
+  for (const [, name] of source.matchAll(/\bfrom"([^"]+)"/g)) {
+    if (!name.startsWith('./') || !imports.delete('/assets/' + name.slice(2))) return null
+  }
+  if (imports.size) return null
+  const html = await document.clone().text()
+  const src = 'src="' + missing[0] + '"'
+  if (!html.includes(src) || html.includes(' integrity=')) return null
+  return new Response(html.replace(src, 'src="' + url.pathname + '"'), { headers: document.headers })
+}
+
 async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false) {
   // Older workers kept the document at its public address. Check those
   // entries too, so an upgrade can use a shell already on disk.
@@ -129,8 +160,9 @@ async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false) 
     // The original addAll followed /index.html to the public root. During
     // upgrade that copy can be the only remaining complete workspace. Only
     // recover it offline, never in the warm race or from a live redirect.
-    const legacyIndex = allowLegacyIndex && key === '/index.html' && document?.redirected
-      && document.type === 'basic' && document.url === self.location.origin + '/'
+    const legacyIndex = allowLegacyIndex && key === '/index.html' && document?.type === 'basic'
+      && (document.url === self.location.origin + '/' ||
+          (!document.redirected && document.url === self.location.origin + '/index.html'))
     const assets = await shellAssets(document, legacyIndex)
     if (!assets) continue
     const required = key === SIGN_IN_DOCUMENT ? assets.startup : [...assets.startup, ...assets.deferred]
@@ -138,7 +170,9 @@ async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false) 
     if (legacyIndex) {
       // A navigation cannot replay a response with a redirect chain.
       if (!missing.length) return new Response(document.body, { headers: document.headers })
-      continue
+      const recovered = await legacyWorkspace(cache, document, assets, missing).catch(() => null)
+      if (recovered) return recovered
+      if (document.redirected) continue
     }
     if (!missing.length || (repairSignal && await fillShellAssets(cache, missing, repairSignal))) return document
   }
@@ -149,7 +183,6 @@ let nextNavigation = 0
 let latestOriginResponse = 0
 let publishedShellVersion = 0
 let shellWrite = Promise.resolve()
-const redirectRecheckUntil = new Map()
 
 async function refreshShell(cache, document, assets, version, signal, assetOptions, workspaceLoaded = false) {
   if (!assets || version < latestOriginResponse) return
@@ -275,17 +308,19 @@ function serveNavigation(event, url) {
   let grace
   let selected = response
   if (fastShell) {
-    // A recent redirect says the cached shell may no longer be the right
-    // page. Give that path longer to answer while keeping a stalled launch bounded.
-    const graceMs = (redirectRecheckUntil.get(url.pathname) ?? 0) > Date.now() ? REDIRECT_GRACE_MS : DOCUMENT_GRACE_MS
-    const warm = new Promise(resolve => { grace = setTimeout(resolve, graceMs) })
-      .then(() => cache.then(async store => {
-        const version = publishedShellVersion
-        const hit = await cachedAppDocument(store)
-        // Another tab may publish a ready shell while this lookup checks the old files.
-        return version === publishedShellVersion ? hit : cachedAppDocument(store)
-      })).catch(() => null)
-      .then(document => document || response)
+    // Time alone cannot distinguish a stalled page from a slow login
+    // redirect or denial. Race only the body of a public HTML success.
+    const warm = network.then(document => {
+      if (!canSaveDocument(document)) return response
+      return new Promise(resolve => { grace = setTimeout(resolve, DOCUMENT_GRACE_MS) })
+        .then(() => cache.then(async store => {
+          const version = publishedShellVersion
+          const hit = await cachedAppDocument(store)
+          // Another tab may publish a ready shell while this lookup checks the old files.
+          return version === publishedShellVersion ? hit : cachedAppDocument(store)
+        })).catch(() => null)
+        .then(document => document || response)
+    }, () => response)
     selected = Promise.race([response, warm])
   }
   event.respondWith(selected.then(document => {
@@ -307,11 +342,6 @@ function serveNavigation(event, url) {
       const redirected = document.type === 'opaqueredirect' || document.redirected || [301, 302, 303, 307, 308].includes(document.status)
       // A server error cannot supersede a usable release another tab is staging.
       if (document.status < 500 || redirected) latestOriginResponse = version
-      if (redirected) {
-        redirectRecheckUntil.set(url.pathname, Date.now() + REDIRECT_MEMORY_MS)
-      } else if (cacheable) {
-        redirectRecheckUntil.delete(url.pathname)
-      }
     }
     if (!copy) return
     const store = await cache

@@ -38,6 +38,7 @@ function worker(opts: {
       if (!store.has(name)) store.set(name, new Map())
       const entries = store.get(name)!
       return {
+        keys: async () => [...entries.keys()].map(path => new Request(new URL(path, 'https://app.example'))),
         match: async (key: CacheKey) => {
           const path = keyOf(key)
           if (opts.beforeCacheMatch) await opts.beforeCacheMatch(path)
@@ -487,23 +488,42 @@ describe('the offline shell', () => {
     expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
   })
 
-  it('opens the complete warm shell after a short grace period and keeps refreshing', async () => {
+  it.each([401, 403, 503])('waits for slow HTTP %s before considering the warm shell', async status => {
     vi.useFakeTimers()
     const origin = deferred()
     const w = worker({ cached: warmed(), fetch: () => origin.response })
-    const { response, work } = w.startNavigation('/')
-    const answered = vi.fn()
-    void response.then(answered)
-    await vi.advanceTimersByTimeAsync(179)
-    expect(answered).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(21)
-    expect(answered).toHaveBeenCalledTimes(1)
-    expect(await (await response).text()).toBe(built)
-    const fresh = built.replace('<html', '<html data-new')
-    origin.deliver(page(fresh))
-    await work
-    expect(await (await w.startNavigation('/').response).text()).toBe(fresh)
+    const { response } = w.startNavigation('/')
+    await vi.advanceTimersByTimeAsync(2500)
+    origin.deliver(new Response(null, { status }))
+    expect((await response).status).toBe(status)
   })
+
+  it.each(['session', 'stylesheet', 'no redirect', 'different imports', 'ambiguous', 'private'])(
+    'checks the last complete legacy bundle across successive releases (%s)', async failure => {
+      const cached = warmed(page(built + 'new', '/c/room?org=fixture'))
+      const store = cached['honmaru-shell-v3']
+      store['/index.html'] = legacyRedirect()
+      if (failure === 'no redirect') store['/index.html'] = Object.defineProperty(page(built, '/index.html'), 'type', { value: 'basic' })
+      delete store[entry]
+      const bundle = (path: string) => {
+        const source = 'import{a}from"./' + (failure === 'different imports' ? 'different.js' : preload.slice(8)) + '";'
+        const response = new Response(source, { headers: { 'content-type': 'text/javascript' } })
+        if (failure === 'private') response.headers.set('cache-control', 'private')
+        store[path] = Object.defineProperties(response, { url: { value: 'https://app.example' + path }, type: { value: 'basic' } })
+      }
+      const previous = '/assets/index-previous.js'
+      bundle(previous)
+      if (failure === 'ambiguous') bundle('/assets/index-other123.js')
+      const fresh = built.replace(entry, '/assets/index-current1.js').replace('</head>',
+        '<meta name="offline-workspace" content="/assets/Dashboard-new.js /assets/Dashboard-new.css"></head>')
+      store['/__honmaru_sign_in_document__'] = page(fresh)
+      store['/assets/index-current1.js'] = assets[entry].clone()
+      if (failure === 'stylesheet') store['/assets/Dashboard-new.js'] = assets[entry].clone()
+      const w = worker({ cached })
+      const result = await w.startNavigation('/').response
+      expect(await result.text()).toBe(['session', 'stylesheet', 'no redirect'].includes(failure) ? built.replace(entry, previous) : fresh)
+    },
+  )
 
   it.each([preload, stylesheet, '/startup-v2.js', '/startup-v1.css', entry])('waits for the origin when %s is missing', async path => {
     vi.useFakeTimers()
@@ -557,23 +577,7 @@ describe('the offline shell', () => {
     },
   )
 
-  it('does not extend the grace for a top-level launch after a frame redirect', async () => {
-    vi.useFakeTimers()
-    const fetch = vi.fn().mockResolvedValueOnce(Response.redirect('https://app.example/frame-next'))
-      .mockImplementation(() => new Promise<Response>(() => {}))
-    const w = worker({ cached: warmed(), fetch })
-    const frame = w.startNavigation('/', { destination: 'iframe' })
-    expect((await frame.response).status).toBe(302)
-    await frame.work
-
-    const top = w.startNavigation('/')
-    const answered = vi.fn()
-    void top.response.then(answered)
-    await vi.advanceTimersByTimeAsync(200)
-    expect(answered).toHaveBeenCalledTimes(1)
-  })
-
-  it('lets a recently observed slow redirect win on the next normal launch', async () => {
+  it('honors a slow login redirect on the first and subsequent launches', async () => {
     vi.useFakeTimers()
     const redirect = Object.defineProperties(new Response(), {
       type: { value: 'opaqueredirect' }, status: { value: 0 },
@@ -584,7 +588,7 @@ describe('the offline shell', () => {
     })
     const first = w.startNavigation('/')
     await vi.advanceTimersByTimeAsync(500)
-    expect((await first.response).status).toBe(200)
+    expect(await first.response).toBe(redirect)
     await first.work
 
     const next = w.startNavigation('/')
@@ -593,7 +597,7 @@ describe('the offline shell', () => {
     await next.work
   })
 
-  it('keeps offline launch and bounds the extra wait after a redirect', async () => {
+  it('keeps offline launch and waits for the document deadline without headers', async () => {
     vi.useFakeTimers()
     const fetch = vi.fn()
       .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(Response.redirect('https://app.example/elsewhere')), 500)))
@@ -608,24 +612,25 @@ describe('the offline shell', () => {
     const stalled = w.startNavigation('/')
     const answered = vi.fn()
     void stalled.response.then(answered)
-    await vi.advanceTimersByTimeAsync(999)
+    await vi.advanceTimersByTimeAsync(7999)
     expect(answered).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
     expect((await stalled.response).status).toBe(200)
-
-    await vi.advanceTimersByTimeAsync(30000)
-    const later = w.startNavigation('/')
-    await vi.advanceTimersByTimeAsync(180)
-    expect((await later.response).status).toBe(200)
   })
 
-  it('can open the warm app even when the origin has sent only headers', async () => {
+  it.each([false, true])('races only a stalled public body and keeps refreshing (prior frame redirect: %s)', async frame => {
     vi.useFakeTimers()
     let body!: ReadableStreamDefaultController
     const origin = new Response(new ReadableStream({ start: controller => { body = controller } }), { headers: { 'content-type': 'text/html' } })
-    const w = worker({ cached: warmed(), fetch: async () => origin })
+    const w = worker({ cached: warmed(), fetch: async req =>
+      req.url.endsWith('/frame') ? Response.redirect('https://app.example/login') : origin })
+    if (frame) expect((await w.startNavigation('/frame', { destination: 'iframe' }).response).status).toBe(302)
     const { response, work } = w.startNavigation('/')
-    await vi.advanceTimersByTimeAsync(200)
+    const answered = vi.fn()
+    void response.then(answered)
+    await vi.advanceTimersByTimeAsync(179)
+    expect(answered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(21)
     expect(await (await response).text()).toBe(built)
     body.close()
     await work
@@ -730,7 +735,8 @@ describe('the offline shell', () => {
     const reading = new Promise<void>(resolve => { markReading = resolve })
     const held = new Promise<void>(resolve => { finishOldRead = resolve })
     const fresh = built.replace(entry, '/assets/index-new.js')
-    const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(() => {}))
+    const fetch = vi.fn().mockImplementationOnce(async () =>
+      new Response(new ReadableStream(), { headers: { 'content-type': 'text/html' } }))
       .mockImplementation(async (request: { url: string }) =>
         new URL(request.url).pathname === '/' ? page(fresh) : assets[entry].clone())
     const w = worker({
@@ -784,10 +790,10 @@ describe('the offline shell', () => {
 
   it('is never replaced by the privacy, support or account-deletion page', async () => {
     const info = { '/privacy.html': privacyHtml, '/privacy': privacyHtml, '/support': supportHtml, '/delete-account.html': deleteAccountHtml }
-    const w = worker({ cached: warmed(), fetch: site({ '/': built, ...info }) })
+    const w = worker({ cached: { 'honmaru-shell-v3': assets }, fetch: site({ '/': built, ...info }) })
     await w.navigate('/')
     for (const path of Object.keys(info)) await w.navigate(path)
-    expect(await (await w.cachedResponse('/'))?.clone().text()).toBe(built)
+    expect(await (await w.cachedResponse('/__honmaru_cached_document__'))?.clone().text()).toBe(built)
     const offline = worker({ cached: { 'honmaru-shell-v3': { ...assets, '/': page(built), '/privacy': page(privacyHtml) } } })
     expect(await (await offline.navigate('/')).text()).toBe(built)
     expect(await (await offline.navigate('/privacy')).text()).toBe(privacyHtml)
@@ -795,17 +801,17 @@ describe('the offline shell', () => {
 
   it('is not replaced by an error page or a redirect', async () => {
     const w = worker({
-      cached: { 'honmaru-shell-v3': { '/': page(indexHtml) } },
+      cached: { 'honmaru-shell-v3': { ...assets, '/__honmaru_cached_document__': page(built) } },
       fetch: async (req) => {
-        if (new URL(req.url).pathname === '/broken') return new Response('<div id="root"></div>', { status: 503 })
-        const res = page('<div id="root"></div> elsewhere')
+        if (new URL(req.url).pathname === '/') return new Response('<div id="root"></div>', { status: 503 })
+        const res = page(built + ' elsewhere')
         Object.defineProperty(res, 'redirected', { value: true })
         return res
       },
     })
-    await w.navigate('/broken')
-    await w.navigate('/moved')
-    expect(await (await w.cachedResponse('/'))?.clone().text()).toBe(indexHtml)
+    await w.navigate('/')
+    await w.navigate('/index.html')
+    expect(await (await w.cachedResponse('/__honmaru_cached_document__'))?.clone().text()).toBe(built)
   })
 })
 
