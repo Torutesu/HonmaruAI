@@ -1,10 +1,27 @@
-import React,{useEffect,useState} from 'react'
+import React,{useEffect,useRef,useState} from 'react'
 type Api={httpBase:string;orgId:string;sessionToken:string}
-export function RoomVisual({api,channel,version,fallback}:{api:Api;channel:string;version?:number;fallback:React.ReactNode}){
+export function RoomVisual({api,channel,version,fallback,lazy=false}:{api:Api;channel:string;version?:number;fallback:React.ReactNode;lazy?:boolean}){
+ const anchor=useRef<HTMLSpanElement>(null)
+ const [seen,setSeen]=useState(false)
+ const observe=lazy&&typeof IntersectionObserver!=='undefined'
+ const ready=!observe||seen
+ const waiting=!!version&&!ready
+ useEffect(()=>{
+  const target=anchor.current
+  if(!waiting||!target)return
+  let active=true
+  // Start just ahead of the scroll viewport and keep the visual when the row scrolls away.
+  const observer=new IntersectionObserver(([entry])=>{
+   if(active&&entry?.isIntersecting)setSeen(true)
+  },{root:target.closest('.slk-side'),rootMargin:'48px 0px'})
+  observer.observe(target)
+  return()=>{active=false;observer.disconnect()}
+ },[waiting])
+
  const scope=JSON.stringify([api.httpBase,api.orgId,api.sessionToken,channel,version])
  const [image,setImage]=useState<{scope:string;url:string}|null>(null)
  useEffect(()=>{
-  if(!version)return
+  if(!version||!ready)return
   let active=true,url:string|undefined
   const controller=new AbortController()
   const timer=setTimeout(()=>{active=false;controller.abort()},15000)
@@ -18,6 +35,9 @@ export function RoomVisual({api,channel,version,fallback}:{api:Api;channel:strin
    }catch{}finally{clearTimeout(timer)}
   })()
   return()=>{active=false;clearTimeout(timer);controller.abort();if(url)URL.revokeObjectURL(url)}
- },[scope])
- return image?.scope===scope?<img src={image.url} alt="" className="room-visual" onError={()=>setImage(null)}/>:<>{fallback}</>
+ },[scope,ready])
+ const content=image?.scope===scope?<img src={image.url} alt="" className="room-visual" onError={()=>setImage(null)}/>:fallback
+ return observe&&version
+  ? <span ref={anchor} style={{display:'grid',placeItems:'center',width:'100%',height:'100%',borderRadius:'inherit'}}>{content}</span>
+  : <>{content}</>
 }

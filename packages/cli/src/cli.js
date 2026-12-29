@@ -1390,13 +1390,18 @@ async function exportWorkspaceFile({ options, positional, client, apiUrl, fetche
     throw new Error("No accessible workspace file matches that ID.");
   }
   const version = options.version === undefined ? file.version : integerOption(options, "version", { min: 1, required: true });
-  let source = null, before;
+  // History is descending with an exclusive cursor. The first result can
+  // still be older if the requested version is missing.
+  const exactLookup = version >= 1 && version < Number.MAX_SAFE_INTEGER;
+  const limit = exactLookup ? 1 : 100;
+  let source = null;
+  let before = exactLookup ? version + 1 : undefined;
   for (;;) {
-    const history = await client.callTool("list_file_versions", { fileId, limit: 100, ...(before ? { before } : {}) });
+    const history = await client.callTool("list_file_versions", { fileId, limit, ...(before ? { before } : {}) });
     const versions = history?.structuredContent?.versions;
     if (!Array.isArray(versions)) throw new Error("Honmaru returned invalid file history.");
     source = versions.find(item => item.version === version) || null;
-    if (source || versions.length < 100) break;
+    if (exactLookup || source || versions.length < limit) break;
     const oldest = Math.min(...versions.map(item => item.version));
     if (!Number.isSafeInteger(oldest) || oldest <= 1 || (before !== undefined && oldest >= before)) break;
     before = oldest;
