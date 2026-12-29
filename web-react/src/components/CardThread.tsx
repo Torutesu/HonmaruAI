@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { memo, useEffect, useRef, useState } from 'react'
 import { useT } from '../utils/i18n'
 import { displayName } from '../utils/names'
 import { getLocale } from '../utils/locale'
@@ -79,17 +79,15 @@ export function eventWord(ev: { type: string; action?: string | null }): string 
   return EVENT_WORD[ev.type] || ev.type
 }
 
-function when(iso: string): string {
+function when(iso: string, today: string, locale: string, timeZone: string): string {
   const t = Date.parse(iso)
   if (!Number.isFinite(t)) return ''
   const d = new Date(t)
-  const sameDay = d.toDateString() === new Date().toDateString()
+  const sameDay = d.toDateString() === today
   // The app's own language for the clock, not the browser's: a Japanese
   // interface showed "6:07 AM" between 作成 and 却下.
-  const locale = getLocale()
-  return sameDay
-    ? d.toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' })
-    : d.toLocaleDateString(locale, { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' })
+  const time = d.toLocaleTimeString(locale, { timeZone, hour: 'numeric', minute: '2-digit' })
+  return sameDay ? time : d.toLocaleDateString(locale, { timeZone, month: 'short', day: 'numeric' }) + ' ' + time
 }
 
 /// A comment's text with every @Name that reaches somebody drawn as one;
@@ -103,6 +101,49 @@ export const MentionText: React.FC<{ text: string; members?: Mentionable[] }> = 
 )
 
 type Row = { kind: 'event'; at: string; ev: CardEvent } | { kind: 'comment'; at: string; c: Comment }
+
+// Draft and reaction updates can reuse the timeline. The local day and time
+// zone are read on each parent render so the cached timestamps stay current.
+const ThreadTimeline = memo(function ThreadTimeline({ events, comments, members, userId, today, locale, timeZone }: {
+  events: CardEvent[] | null
+  comments: Comment[] | null
+  members: Mentionable[]
+  userId?: string
+  today: string
+  locale: string
+  timeZone: string
+}) {
+  const t = useT()
+  const mentionable = [{ ref: '__ai', name: 'AI' }, ...members]
+  const rows: Row[] = [
+    ...(events || []).map((ev): Row => ({ kind: 'event', at: ev.createdAt, ev })),
+    ...(comments || []).map((c): Row => ({ kind: 'comment', at: c.createdAt, c })),
+  ].sort((a, b) => a.at.localeCompare(b.at))
+  return (
+    <ol className="thread-list">
+      {rows.map((row) => row.kind === 'event' ? (
+        <li key={row.ev.id} className={`thread-row t-${row.ev.type}`}>
+          <span className="thread-when">{when(row.ev.createdAt, today, locale, timeZone)}</span>
+          <span className="thread-body">
+            <span className="thread-head">
+              {t(eventWord(row.ev))}
+              {row.ev.actorUserId && <span className="thread-who"> · {userId && row.ev.actorUserId === userId ? t('You') : (row.ev.actorName || displayName(row.ev.actorUserId))}</span>}
+            </span>
+            {row.ev.note && <span className="thread-note">{noteWord(row.ev, t)}</span>}
+          </span>
+        </li>
+      ) : (
+        <li key={row.c.id} className={`thread-row t-comment${row.c.mentions.includes(userId || '') ? ' mentions-you' : ''}`}>
+          <span className="thread-when">{when(row.c.createdAt, today, locale, timeZone)}</span>
+          <span className="thread-body">
+            <span className="thread-head">{userId && row.c.author === userId ? t('You') : (row.c.authorName || displayName(row.c.author))}</span>
+            <span className="thread-comment"><MentionText text={row.c.body} members={mentionable} /></span>
+          </span>
+        </li>
+      ))}
+    </ol>
+  )
+})
 
 /// The thread under a card: everything that happened to it and everything
 /// anyone said about it, oldest first, with a box to say the next thing —
@@ -143,15 +184,18 @@ export const CardThread: React.FC<Props> = ({ httpBase, orgId, sessionToken, car
 
   useEffect(() => {
     if (!open) return
+    // Rapid Inbox selections can leave both reads from each previous card in flight.
+    const controller = alwaysOpen ? new AbortController() : undefined
+    const signal = controller?.signal
     let ignore = false
     const org = encodeURIComponent(orgId)
     const id = encodeURIComponent(cardId)
     Promise.all([
-      fetch(`${httpBase}/cards/${id}/events?orgId=${org}`, { headers }).then(async (r) => {
+      fetch(`${httpBase}/cards/${id}/events?orgId=${org}`, { headers, signal }).then(async (r) => {
         if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || t('Could not load what happened.'))
         return r.json()
       }),
-      fetch(`${httpBase}/cards/${id}/comments?orgId=${org}`, { headers }).then((r) => (r.ok ? r.json() : { comments: [], reactions: [], available: [] })),
+      fetch(`${httpBase}/cards/${id}/comments?orgId=${org}`, { headers, signal }).then((r) => (r.ok ? r.json() : { comments: [], reactions: [], available: [] })),
     ])
       .then(([ev, th]) => {
         if (ignore) return
@@ -163,9 +207,12 @@ export const CardThread: React.FC<Props> = ({ httpBase, orgId, sessionToken, car
         setError(null)
       })
       .catch((err) => { if (!ignore) setError(err instanceof Error ? err.message : String(err)) })
-    return () => { ignore = true }
+    return () => {
+      ignore = true
+      controller?.abort()
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, httpBase, orgId, sessionToken, cardId, version, t])
+  }, [open, alwaysOpen, httpBase, orgId, sessionToken, cardId, version, t])
 
   // Somebody else's comment or reaction, as it lands.
   useEffect(() => {
@@ -238,10 +285,7 @@ export const CardThread: React.FC<Props> = ({ httpBase, orgId, sessionToken, car
     )
   }
 
-  const rows: Row[] = [
-    ...(events || []).map((ev): Row => ({ kind: 'event', at: ev.createdAt, ev })),
-    ...(comments || []).map((c): Row => ({ kind: 'comment', at: c.createdAt, c })),
-  ].sort((a, b) => a.at.localeCompare(b.at))
+  const hasRows = Boolean(events?.length || comments?.length)
   const loading = events === null && comments === null && !error
 
   return (
@@ -277,30 +321,11 @@ export const CardThread: React.FC<Props> = ({ httpBase, orgId, sessionToken, car
 
       {error && <p className="thread-empty">{error}</p>}
       {loading && <p className="thread-empty">{t('Loading…')}</p>}
-      {!loading && rows.length === 0 && <p className="thread-empty">{t('Nothing has happened to this card yet.')}</p>}
-      {rows.length > 0 && (
-        <ol className="thread-list">
-          {rows.map((row) => row.kind === 'event' ? (
-            <li key={row.ev.id} className={`thread-row t-${row.ev.type}`}>
-              <span className="thread-when">{when(row.ev.createdAt)}</span>
-              <span className="thread-body">
-                <span className="thread-head">
-                  {t(eventWord(row.ev))}
-                  {row.ev.actorUserId && <span className="thread-who"> · {userId && row.ev.actorUserId === userId ? t('You') : (row.ev.actorName || displayName(row.ev.actorUserId))}</span>}
-                </span>
-                {row.ev.note && <span className="thread-note">{noteWord(row.ev, t)}</span>}
-              </span>
-            </li>
-          ) : (
-            <li key={row.c.id} className={`thread-row t-comment${row.c.mentions.includes(userId || '') ? ' mentions-you' : ''}`}>
-              <span className="thread-when">{when(row.c.createdAt)}</span>
-              <span className="thread-body">
-                <span className="thread-head">{userId && row.c.author === userId ? t('You') : (row.c.authorName || displayName(row.c.author))}</span>
-                <span className="thread-comment"><MentionText text={row.c.body} members={[{ ref: '__ai', name: 'AI' }, ...members]} /></span>
-              </span>
-            </li>
-          ))}
-        </ol>
+      {!loading && !hasRows && <p className="thread-empty">{t('Nothing has happened to this card yet.')}</p>}
+      {hasRows && (
+        <ThreadTimeline events={events} comments={comments} members={members} userId={userId}
+          today={new Date().toDateString()} locale={getLocale()}
+          timeZone={new Intl.DateTimeFormat().resolvedOptions().timeZone} />
       )}
 
       <div className="thread-reply">

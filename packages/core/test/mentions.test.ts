@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { mentionQuery, matchMembers, insertMention, mentionedRefs, splitMentions, mentionKind, mentionTarget, mentionSegments, mentionsEveryone, broadcastOf } from '../src/mentions'
+import { mentionQuery, matchMembers, insertMention, mentionedRefs, splitMentions, mentionKind, mentionTarget, mentionSegments, mentionsEveryone, broadcastOf, createMentionResolver } from '../src/mentions'
 
 const team = [
   { ref: 'r1', name: 'Toru Bando' },
@@ -126,6 +126,44 @@ describe('mentionKind', () => {
     expect(mentionTarget('@sales', list)?.ref).toBe('group:sales')
     expect(mentionTarget('@nobody', list)).toBeNull()
     expect(mentionTarget('@channel', [...list, { ref: 'c', name: 'channel' }])).toBeNull()
+  })
+})
+
+describe('createMentionResolver', () => {
+  it('keeps exact matches, first roster hits and reserved mentions in their original order', () => {
+    const first = { ref: 'first', name: 'Mika Sato', aliases: ['Ｍｉｋａ', '美香'] }
+    const second = { ref: 'second', name: 'Second', handle: 'mika', aliases: ['mikaに', 'all', 'AI'] }
+    const group = { ref: 'group:ops', name: 'Operations', handle: 'ops' }
+    const agent = { ref: 'agent:1', name: 'Hayao Miyazaki', handle: 'hayao' }
+    const resolve = createMentionResolver([first, second, group, agent])
+
+    expect(resolve('@ＭＩＫＡ')).toEqual({ kind: 'person', target: first })
+    expect(resolve('@mikaに')).toEqual({ kind: 'person', target: second })
+    expect(resolve('＠美香へ')).toEqual({ kind: 'person', target: first })
+    expect(resolve('@MikaSato')).toEqual({ kind: 'person', target: first })
+    expect(resolve('@allに')).toEqual({ kind: 'group' })
+    expect(resolve('@ＡＩへ')).toEqual({ kind: 'ai' })
+    expect(resolve('@ops')).toEqual({ kind: 'group', target: group })
+    expect(resolve('@hayaoへ')).toEqual({ kind: 'agent', target: agent })
+    expect(resolve('@missing')).toBeNull()
+  })
+
+  it('reads roster names at most once per snapshot and uses the new roster after replacement', () => {
+    let aliasReads = 0
+    const oldMember = { ref: 'old', name: 'Former', get aliases() { aliasReads++; return ['shared'] } }
+    const resolve = createMentionResolver([oldMember])
+
+    expect(resolve('@here')).toEqual({ kind: 'group' })
+    expect(aliasReads).toBe(0)
+    expect(resolve('@missing')).toBeNull()
+    expect(resolve('@shared')?.target).toBe(oldMember)
+    expect(resolve('＠sharedへ')?.target).toBe(oldMember)
+    expect(aliasReads).toBe(1)
+
+    const newMember = { ref: 'new', name: 'Current', aliases: ['shared'] }
+    const refreshed = createMentionResolver([newMember])
+    expect(refreshed('@shared')?.target).toBe(newMember)
+    expect(refreshed('@Former')).toBeNull()
   })
 })
 

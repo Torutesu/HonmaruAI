@@ -120,11 +120,10 @@ export function missingReplySource(id: string, channel: string): ChannelMessage 
 interface ReferenceRead {
   epoch: number
   sequence: number
-  events: Map<string, number>
 }
 
-/// Socket events and overlapping reads have separate clocks. Only an event
-/// received during a read protects its source from that read's answer.
+/// Reads and live updates share a sequence. A read only needs its start
+/// sequence to tell whether a source received a live update while it waited.
 export class ReferenceReads {
   readonly sources = new Map<string, ChannelMessage>()
   private events = new Map<string, number>()
@@ -142,11 +141,11 @@ export class ReferenceReads {
   receive(source: ChannelMessage): void {
     const key = `${source.channel}:${source.id}`
     this.sources.set(key, reconcileMessage(this.sources.get(key), source))
-    this.events.set(key, (this.events.get(key) || 0) + 1)
+    this.events.set(key, ++this.sequence)
   }
 
   begin(): ReferenceRead {
-    return { epoch: this.epoch, sequence: ++this.sequence, events: new Map(this.events) }
+    return { epoch: this.epoch, sequence: ++this.sequence }
   }
 
   // A deletion can arrive for a row the reader has never loaded. Keep the
@@ -174,7 +173,7 @@ export class ReferenceReads {
         this.applied.set(key, Math.max(this.applied.get(key) || 0, read.sequence))
         continue
       }
-      if ((this.events.get(key) || 0) !== (read.events.get(key) || 0)) continue
+      if ((this.events.get(key) || 0) > read.sequence) continue
       if ((this.applied.get(key) || 0) > read.sequence) continue
       this.sources.set(key, source)
       this.applied.set(key, read.sequence)
