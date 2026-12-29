@@ -60,7 +60,7 @@ it('rechecks an older linked reply after reconnect and closes it on denial', asy
   try {
     await act(async () => { tree = create(room('linked')) })
     await act(async () => { window.dispatchEvent(new CustomEvent('honmaru:open-message-id', { detail: reply.id })) })
-    await act(async () => vi.advanceTimersByTimeAsync(20))
+    await act(async () => { await vi.advanceTimersByTimeAsync(20) })
     expect(references).toHaveBeenCalledTimes(1)
     expect(JSON.stringify(tree!.toJSON())).toContain('"older"')
     await reconnect()
