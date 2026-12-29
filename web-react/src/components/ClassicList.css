@@ -1156,6 +1156,9 @@ body.slk-resizing iframe { pointer-events: none; }
   border: none; background: none; padding: 0; cursor: pointer; font: inherit; font-size: 13px; font-weight: 600; color: var(--slk-accent);
 }
 .classic.slk.slk .slk-link-button:hover { text-decoration: underline; }
+.classic.slk.slk .slk-older .slk-link-button[aria-disabled="true"] {
+  color: inherit; font: inherit; cursor: default; text-decoration: none;
+}
 .classic.slk.slk .slk-describe { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
 .classic.slk.slk .slk-describe textarea { resize: vertical; font: inherit; font-size: 14px; }
 .classic.slk.slk .slk-describe-bar { display: flex; justify-content: flex-end; gap: 6px; }

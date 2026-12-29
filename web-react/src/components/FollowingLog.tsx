@@ -10,9 +10,11 @@ import { countNewBelow, isAtBottom, shouldFollow, type Said } from '../utils/cha
 ///
 /// `openKey` is what is shown (a thread's parent): a new one is opened at
 /// its newest line. `said` is what is in it, oldest first.
-export function FollowingLog({ openKey, said, onHandOn, children, ...div }: {
+export function FollowingLog({ openKey, said, followOwn = true, onHandOn, children, ...div }: {
   openKey: string
   said: ReadonlyArray<Said>
+  // A reply fetched after a reconnect should not act like a local send.
+  followOwn?: boolean
   /// The jump was pressed from the keyboard: hand the focus on to the box.
   onHandOn?: () => void
   children: React.ReactNode
@@ -31,7 +33,7 @@ export function FollowingLog({ openKey, said, onHandOn, children, ...div }: {
     if (!el) return
     const last = followed.current
     const opened = !last || last.key !== openKey
-    const newestIsMine = Boolean(newest?.mine && newest.createdAt > (last?.newestAt || ''))
+    const newestIsMine = Boolean(followOwn && newest?.mine && newest.createdAt > (last?.newestAt || ''))
     followed.current = { key: openKey, newestAt: newest?.createdAt || '' }
     if (opened) setSince(null)
     if (shouldFollow({ opened, atBottom: pinned.current, restoring: false, newestIsMine })) {
@@ -39,7 +41,7 @@ export function FollowingLog({ openKey, said, onHandOn, children, ...div }: {
       pinned.current = true
       if (!opened) setSince(null)
     }
-  }, [openKey, said.length, newest?.id, newest?.createdAt, newest?.mine])
+  }, [openKey, said.length, newest?.id, newest?.createdAt, newest?.mine, followOwn])
 
   // Pictures loading, a translation replacing the words, a preview
   // growing under a link: still at the bottom afterwards.
