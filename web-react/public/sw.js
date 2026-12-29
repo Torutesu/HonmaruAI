@@ -65,18 +65,23 @@ function hasSessionHeaders(req) {
   return req.headers.has('authorization') || req.headers.has('x-session-token')
 }
 
-function canSaveDocument(response) {
+function publicHtml(response) {
   const headers = response.headers
-  return response.status === 200 && !response.redirected
+  return response.status === 200
     && /^text\/html(?:;|$)/i.test(headers.get('content-type') || '')
     && !/\b(?:private|no-store)\b/i.test(headers.get('cache-control') || '')
     && !(headers.get('vary') || '').split(',').some(field => field.trim() && field.trim().toLowerCase() !== 'accept-encoding')
 }
 
+function canSaveDocument(response) {
+  return !response.redirected && publicHtml(response)
+}
+
 // Vite lists the entry, its static imports and its CSS in the built document.
 // The standalone startup panel also has a versioned script and stylesheet.
-async function shellAssets(document) {
-  if (!document?.url || !canSaveDocument(document)) return null
+async function shellAssets(document, legacyIndex = false) {
+  if (!document?.url || !publicHtml(document)) return null
+  if (document.redirected && !legacyIndex) return null
   const url = new URL(document.url)
   if (url.origin !== self.location.origin || !isAppAddress(url)) return null
   const html = await document.clone().text()
@@ -116,15 +121,25 @@ async function fillShellAssets(cache, missing, signal, requestOptions = { cache:
   return fetched.every(asset => asset.status === 'fulfilled')
 }
 
-async function cachedAppDocument(cache, repairSignal) {
+async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false) {
   // Older workers kept the document at its public address. Check those
   // entries too, so an upgrade can use a shell already on disk.
   for (const key of [APP_DOCUMENT, '/', '/index.html', SIGN_IN_DOCUMENT]) {
     const document = await cache.match(key)
-    const assets = await shellAssets(document)
+    // The original addAll followed /index.html to the public root. During
+    // upgrade that copy can be the only remaining complete workspace. Only
+    // recover it offline, never in the warm race or from a live redirect.
+    const legacyIndex = allowLegacyIndex && key === '/index.html' && document?.redirected
+      && document.type === 'basic' && document.url === self.location.origin + '/'
+    const assets = await shellAssets(document, legacyIndex)
     if (!assets) continue
     const required = key === SIGN_IN_DOCUMENT ? assets.startup : [...assets.startup, ...assets.deferred]
     const missing = await missingShellAssets(cache, required)
+    if (legacyIndex) {
+      // A navigation cannot replay a response with a redirect chain.
+      if (!missing.length) return new Response(document.body, { headers: document.headers })
+      continue
+    }
     if (!missing.length || (repairSignal && await fillShellAssets(cache, missing, repairSignal))) return document
   }
   return null
@@ -219,7 +234,7 @@ async function offlineDocument(req, url, cache) {
     // HTML and assets can fail independently. After the document deadline,
     // give the browser a usable shell if an evicted file can still be fetched.
     const repair = requestDeadline(req, 1500)
-    return cachedAppDocument(store, repair.signal).finally(repair.stop)
+    return cachedAppDocument(store, repair.signal, !req.destination || req.destination === 'document').finally(repair.stop)
   }).catch(() => null)
   req.signal?.throwIfAborted()
   return document || new Response(
