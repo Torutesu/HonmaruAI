@@ -23,6 +23,7 @@ const keyOf = (key: CacheKey) => {
 const answer = (value: unknown) => (typeof value === 'string' ? { text: async () => value } : value)
 
 function worker(opts: {
+  upgrading?: boolean
   windows?: Array<Record<string, unknown>>; existing?: Existing[]; cached?: Record<string, Record<string, unknown>>; subscribed?: boolean
   fetch?: (req: { url: string }, options?: { signal: AbortSignal }) => Promise<Response>
   beforeCacheMatch?: (path: string) => Promise<void> | void
@@ -66,6 +67,7 @@ function worker(opts: {
     addEventListener: (name: string, fn: Handler) => { handlers[name] = fn },
     skipWaiting: async () => {},
     registration: {
+      active: opts.upgrading ? {} : null,
       scope: 'https://app.example/',
       showNotification: async (title: string, options: Shown['options']) => { shown.push({ title, options }) },
       getNotifications: async () => opts.existing || [],
@@ -368,6 +370,17 @@ describe('the offline shell', () => {
     } })
     await w.fire('install', {})
     expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+  })
+
+  it('rebuilds the public shell when the previous worker saved a room link over root', async () => {
+    const cached = warmed(page(built + 'private', '/c/b%3Aroom?via=fixture'))
+    delete cached['honmaru-shell-v3'][entry]
+    const fetch = vi.fn(async (req: { url: string }) =>
+      new URL(req.url).pathname === '/' ? page(built) : assets[entry].clone())
+    const w = worker({ cached, fetch, upgrading: true })
+    await w.fire('install', {})
+    fetch.mockRejectedValue(new Error('offline'))
+    expect(await (await w.navigate('/c/b%3Aroom')).text()).toBe(built)
   })
 
   it('keeps a complete app already on disk when installing', async () => {

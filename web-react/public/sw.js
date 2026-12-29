@@ -152,7 +152,7 @@ async function refreshShell(cache, document, assets, version, signal, assetOptio
 async function seedFreshInstallation(cache) {
   // The first page was loaded without a worker. Use the public root even
   // when that page was opened with a query or at a different path.
-  if (self.registration.active || await cachedAppDocument(cache)) return
+  if (await cachedAppDocument(cache)) return
   return refreshPublicRoot(cache, 0)
 }
 
