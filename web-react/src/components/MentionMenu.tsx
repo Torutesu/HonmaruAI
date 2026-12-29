@@ -238,6 +238,7 @@ export function useMentionMenu(
 /// to" bar, files waiting to go — as one value: when it changes the box
 /// has moved without its text or its size changing, and the layer is put
 /// where the box now is before the screen is drawn.
+/// Render `layer` after the textarea so its ref is attached before measuring.
 export function useMentionHighlight(
   box: React.RefObject<HTMLTextAreaElement | null>,
   text: string,
@@ -246,6 +247,21 @@ export function useMentionHighlight(
 ): { layer: React.ReactNode; active: boolean } {
   const parts = useMemo(() => mentionSegments(text, resolveMention), [text, resolveMention])
   const active = parts.some((p) => p.mention && p.kind)
+  return {
+    active,
+    layer: <MentionHighlightLayer box={box} text={text} parts={parts} active={active} layout={layout} />,
+  }
+}
+
+// Layout and scroll can update without any change to the draft. Keep those
+// updates in the overlay so they don't redraw the conversation or thread.
+function MentionHighlightLayer({ box, text, parts, active, layout }: {
+  box: React.RefObject<HTMLTextAreaElement | null>
+  text: string
+  parts: ReturnType<typeof mentionSegments>
+  active: boolean
+  layout: string | number | boolean | null
+}) {
   const layerRef = useRef<HTMLDivElement>(null)
   const [place, setPlace] = useState<React.CSSProperties | null>(null)
   useLayoutEffect(() => {
@@ -280,7 +296,7 @@ export function useMentionHighlight(
   useLayoutEffect(() => {
     if (layerRef.current && box.current) layerRef.current.scrollTop = box.current.scrollTop
   }, [box, place])
-  const layer = active && place ? (
+  return active && place ? (
     <div ref={layerRef} className={`${box.current?.className.replace(/\bhas-mentions\b/, '') || ''} mention-layer`} style={place} aria-hidden="true">
       {parts.map((p, i) => (p.mention && p.kind
         ? <mark key={i} className={`mention-hl m-${p.kind}`}>{p.text}</mark>
@@ -289,5 +305,4 @@ export function useMentionHighlight(
       {text.endsWith('\n') ? ' ' : null}
     </div>
   ) : null
-  return { layer, active }
 }
