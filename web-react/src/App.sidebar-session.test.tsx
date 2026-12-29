@@ -71,6 +71,17 @@ test.each(['offline', 'server', 'invalid'])('does not confirm a failed %s restor
   act(() => ui.tree.unmount())
 })
 
+test.each([true, false])('an interrupted offline restore respects a pending challenge (%s)', async challenged => {
+  vi.stubGlobal('caches', { match: async () => challenged ? new Response(null) : undefined })
+  const ui = await setup(undefined, async () => {
+    Object.defineProperty(navigator, 'onLine', { value: false })
+    return new Response('{"login":"reader",')
+  })
+  expect(ui.tree.root.findAllByProps({ 'data-logout': true })).toHaveLength(challenged ? 0 : 1)
+  expect(ui.postMessage).not.toHaveBeenCalled()
+  act(() => ui.tree.unmount())
+})
+
 test('sign-out ends a pending session restore before the old response arrives', async () => {
   let finish!: (response: Response) => void
   const response = new Promise<Response>(resolve => { finish = resolve })

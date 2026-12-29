@@ -711,8 +711,10 @@ describe('the offline shell', () => {
       await restarted.startNavigation(path, { resultingClientId: 'new' }).work
       await restarted.fire('message', confirmed('old'))
       expect((await restarted.navigate('/')).status).toBe(503)
-      await restarted.fire('message', confirmed('new'))
-      expect(await (await restarted.navigate('/')).text()).toBe(built)
+      cached['honmaru-shell-v3'][key] = (await restarted.cachedResponse(key))!
+      const resumed = worker({ cached, fetch })
+      await resumed.fire('message', confirmed('new'))
+      expect(await (await resumed.navigate('/')).text()).toBe(built)
     },
   )
 
@@ -725,10 +727,23 @@ describe('the offline shell', () => {
     const w = worker({ cached, fetch })
     await w.startNavigation('/', { resultingClientId: 'previous' }).work
     await w.navigate('/')
+    cached['honmaru-shell-v3'][key] = (await w.cachedResponse(key))!
     for (const client of [w, worker({ cached, fetch })]) {
       await client.fire('message', { source: { id: 'previous', type: 'window' }, data: { type: 'session-validated' } })
       expect((await client.navigate('/')).status).toBe(503)
     }
+  })
+
+  it('bounds persisted navigation IDs and omits room URLs and credentials', async () => {
+    const cached = warmed()
+    const key = '/__honmaru_reauth_required__'
+    cached['honmaru-shell-v3'][key] = new Response(null)
+    const w = worker({ cached, fetch: async () => page(built) })
+    for (let i = 0; i < 66; i++) {
+      await w.startNavigation('/c/room?token=private', { resultingClientId: 'client-' + i }).work
+    }
+    const marker = await w.cachedResponse(key)
+    expect(await marker?.clone().json()).toEqual(Array.from({ length: 64 }, (_, i) => 'client-' + (i + 2)))
   })
 
   it('rechecks access when a different tab is denied during an offline cache read', async () => {

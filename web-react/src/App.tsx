@@ -66,6 +66,17 @@ function reportValidatedSession() {
   catch { /* Offline recovery stays blocked until a later validation. */ }
 }
 
+// A launch can reach the network and then lose it during /me. Honor the
+// same sign-in challenge as the worker before displaying saved cards.
+async function offlineRestoreAllowed() {
+  try {
+    if (typeof caches === 'undefined') return !navigator.serviceWorker?.controller
+    return !await caches.match('/__honmaru_reauth_required__', { cacheName: 'honmaru-shell-v3' })
+  } catch {
+    return false
+  }
+}
+
 function App() {
   const [hash,setHash]=useState(()=>location.hash)
   const [sidebarSessionWarning,setSidebarSessionWarning]=useState(false)
@@ -277,9 +288,11 @@ function AccountApp() {
         if (me.login && !response.redirected) reportValidatedSession()
         setRestoring(false)
       })
-      .catch(() => {
+      .catch(async () => {
         if (!requestIsCurrent()) return
-        if (navigator.onLine === false) {
+        const offline = navigator.onLine === false && await offlineRestoreAllowed()
+        if (!requestIsCurrent()) return
+        if (offline) {
           // Preserve this browser's existing offline workspace. Server calls
           // remain authenticated; reconnect revalidates before fetching data.
           warnDiscardedSidebar(bindSidebarSession(httpBase(savedHost), savedToken, savedUser))

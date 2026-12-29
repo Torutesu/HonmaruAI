@@ -260,16 +260,12 @@ function requestDeadline(req, ms) {
 // in flight when the challenge arrived cannot clear it. Neither can an
 // anonymous install, a room-link refresh or a workspace-loaded message.
 const REAUTH_REQUIRED = '/__honmaru_reauth_required__'
-// Only the browser-assigned client of a subsequent network navigation
-// can confirm its session. A worker restart forgets eligibility, never the block.
-const pendingClients = new Set()
 let challengeEpoch = 0
 let blocked = false
 let accessWrite = Promise.resolve()
 
 function requireSignIn(cache) {
   challengeEpoch++
-  pendingClients.clear()
   blocked = true
   accessWrite = accessWrite.then(async () => {
     const store = await cache
@@ -278,18 +274,37 @@ function requireSignIn(cache) {
   return accessWrite
 }
 
+// The marker owns its list of browser-assigned window IDs. Replacing it
+// on each challenge also invalidates every earlier tab across restarts.
+// Empty markers from older workers have no eligible windows.
+async function eligibleClients(store) {
+  const marker = await store.match(REAUTH_REQUIRED)
+  if (!marker) return null
+  const text = await marker.clone().text()
+  return text ? JSON.parse(text) : []
+}
+
+function rememberClient(cache, epoch, id) {
+  accessWrite = accessWrite.then(async () => {
+    const store = await cache
+    const ids = await eligibleClients(store)
+    if (!ids || epoch !== challengeEpoch) return
+    // Bound abandoned launches without retaining URLs or session data.
+    await store.put(REAUTH_REQUIRED, new Response(JSON.stringify([...ids.slice(-63), id])))
+  }).catch(() => {})
+  return accessWrite
+}
+
 function confirmAccess(event) {
   if (event.source?.type !== 'window') return
-  if (!pendingClients.delete(event.source.id)) return
   const epoch = challengeEpoch
+  const id = event.source.id
   accessWrite = accessWrite.then(async () => {
     const store = await caches.open(SHELL)
-    if (epoch !== challengeEpoch) return
+    const ids = await eligibleClients(store)
+    if (!ids?.includes(id) || epoch !== challengeEpoch) return
     await store.delete(REAUTH_REQUIRED)
-    if (epoch === challengeEpoch) {
-      blocked = false
-      pendingClients.clear()
-    }
+    if (epoch === challengeEpoch) blocked = false
   }).catch(() => {})
   event.waitUntil(accessWrite)
 }
@@ -388,11 +403,7 @@ function serveNavigation(event, url) {
       // Reloads and room links can stream while the prefix is checked.
       const marker = hasShellPrefix(document).then(async marked => {
         if (!marked) await requireSignIn(cache)
-        else if (event.resultingClientId && epoch === challengeEpoch) {
-          // Bound abandoned launches. Dropping eligibility only requires a reload.
-          if (pendingClients.size >= 64) pendingClients.delete(pendingClients.values().next().value)
-          pendingClients.add(event.resultingClientId)
-        }
+        else if (event.resultingClientId) await rememberClient(cache, epoch, event.resultingClientId)
         return marked
       }, () => null)
       return { document, marker }
