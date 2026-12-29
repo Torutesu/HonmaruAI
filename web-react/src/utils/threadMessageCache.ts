@@ -26,6 +26,14 @@ function changed(snapshot: ThreadSnapshot, message: ChannelMessage): ThreadSnaps
 export class ThreadMessageCache {
   private entries = new Map<string, { snapshot: ThreadSnapshot; at: number }>()
   private pending = new Map<string, { promise: Promise<ThreadResult>; changes: Map<string, ChannelMessage>; showLatest?: ShowLatestReplies }>()
+  private revoked = new Set<string>()
+  forgetChannel(channel: string) {
+    this.revoked.add(channel)
+    for (const map of [this.entries, this.pending]) {
+      for (const key of map.keys()) if (JSON.parse(key)[0] === channel) map.delete(key)
+    }
+  }
+  authorize(channel: string) { this.revoked.delete(channel) }
   private generation = 0
   private lifetime = 0
   get(channel: string, parentId: string): ThreadSnapshot | undefined { return this.entries.get(keyOf(channel, parentId))?.snapshot }
@@ -35,6 +43,9 @@ export class ThreadMessageCache {
   }
   remember(channel: string, parent: ChannelMessage, replies: ChannelMessage[], read = false) {
     const key = keyOf(channel, parent.id)
+    // A late React effect cannot recreate an evicted pane. Only a successful
+    // thread read can seed a new snapshot before the room itself reloads.
+    if (!read && this.revoked.has(channel) && !this.entries.has(key)) return
     const at = read ? Date.now() : (this.entries.get(key)?.at ?? -Infinity)
     const previous = this.entries.get(key)?.snapshot
     this.entries.delete(key)
@@ -59,6 +70,7 @@ export class ThreadMessageCache {
   clear() {
     this.lifetime++
     this.invalidate()
+    this.revoked.clear()
     this.entries.clear()
     this.pending.clear()
   }
@@ -82,9 +94,9 @@ export class ThreadMessageCache {
     const failed = () => { const entry = this.entries.get(key); if (entry) entry.at = -Infinity; return null }
     const request = { promise: null as unknown as Promise<ThreadResult>, changes: new Map<string, ChannelMessage>(), showLatest }
     request.promise = Promise.resolve().then(async (): Promise<ThreadResult> => {
-      while (lifetime === this.lifetime) {
+      while (lifetime === this.lifetime && this.pending.get(key) === request) {
         const generation = this.generation
-        const current = () => lifetime === this.lifetime && generation === this.generation
+        const current = () => this.pending.get(key) === request && lifetime === this.lifetime && generation === this.generation
         request.changes.clear()
         // Reconnect reads through the oldest displayed row, filling any offline
         // gap and removing deleted rows only inside the range actually reread.

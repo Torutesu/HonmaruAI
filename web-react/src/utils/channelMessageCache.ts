@@ -46,7 +46,17 @@ export class ChannelMessageCache {
     this.pending.clear()
   }
   clear() { this.invalidate(); this.messages = {}; this.more = {}; this.views.clear(); this.threads.clear(); this.lastRead.clear() }
-  forget(channel: string) { delete this.messages[channel]; delete this.more[channel]; this.fetched.delete(channel); this.lastRead.delete(channel) }
+  accessRevision = 0
+  forget(channel: string) {
+    this.accessRevision++
+    this.threads.forgetChannel(channel)
+    this.views.delete('threads')
+    this.views.delete('activity')
+    delete this.messages[channel]
+    delete this.more[channel]
+    this.fetched.delete(channel)
+    this.lastRead.delete(channel)
+  }
   load(channel: string, fetchPage: (isCurrent: () => boolean, signal: AbortSignal) => Promise<boolean>, force = false, freshSince?: number): Promise<void> {
     this.touched.set(channel, ++this.sequence)
     const active = this.pending.get(channel)

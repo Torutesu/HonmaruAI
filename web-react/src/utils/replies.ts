@@ -153,7 +153,7 @@ export class ReferenceReads {
   protectHistory(read: ReferenceRead, list: ChannelMessage[]): ChannelMessage[] {
     return list.map(row => {
       const key = `${row.channel}:${row.id}`
-      if ((this.events.get(key) || 0) === (read.events.get(key) || 0)) return row
+      if ((this.events.get(key) || 0) <= read.sequence) return row
       const live = this.sources.get(key)
       return live?.deleted ? live : reconcileMessage(live, row)
     })

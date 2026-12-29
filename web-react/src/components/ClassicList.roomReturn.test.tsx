@@ -2,7 +2,7 @@ import React from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { expect, it, vi } from 'vitest'
 import { ClassicList } from './ClassicList'
-import { clearMessageCaches } from '../utils/channelMessageCache'
+import { channelMessageCache, clearMessageCaches } from '../utils/channelMessageCache'
 import type { ChannelMessage } from '../types/card'
 
 const channel = 'b:general'
@@ -151,5 +151,25 @@ it('keeps history on a failed return and fences older pagination if access is re
     await act(async () => replyOlder(history(message('no-longer-visible', 1))))
     expect(rows('first')).toHaveLength(0)
     expect(rows('no-longer-visible')).toHaveLength(0)
+  })
+})
+
+it('removes denied replies from Activity and Threads on return, including the remount cache', async () => {
+  const cache = channelMessageCache({ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'room-return' })
+  const parent = message('root', 1)
+  const reply = message('private', 2, { parentId: parent.id })
+  cache.threads.remember(channel, parent, [reply], true)
+  cache.views.set('activity', [{ message: reply, type: 'reply', unread: false }])
+  cache.views.set('threads', [{ parent, replies: [reply], lastReplyAt: reply.createdAt, unread: false }])
+  const historyRead = vi.fn<() => Promise<Response>>()
+    .mockResolvedValueOnce(history(parent))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+  await inRoom(historyRead, async ({ visibility }) => {
+    expect(cache.threads.get(channel, parent.id)?.replies).toEqual([reply])
+    await visibility('hidden', 101_000)
+    await visibility('visible', 122_000)
+    expect(cache.threads.get(channel, parent.id)).toBeUndefined()
+    expect(cache.views.get('activity')).toEqual([])
+    expect(cache.views.get('threads')).toEqual([])
   })
 })

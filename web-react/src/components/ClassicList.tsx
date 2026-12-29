@@ -506,7 +506,8 @@ export const ClassicList: React.FC<Props> = ({
   /// once when a list, a thread or a profile is opened again, and replaced
   /// by what the server says behind it.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const views = useMemo(() => channelMessageCache(api).views, [api.httpBase, api.orgId, api.sessionToken])
+  const messageCache = useMemo(() => channelMessageCache(api), [api.httpBase, api.orgId, api.sessionToken])
+  const views = messageCache.views
   /// What this device has marked read, held against lists fetched before it
   /// (#217): an older answer never brings the unread back.
   const readGuard = useRef(new ReadGuard()).current
@@ -1051,12 +1052,13 @@ export const ClassicList: React.FC<Props> = ({
   const [threadItems, setThreadItems] = useState<ThreadItem[] | null>(() => views.get<ThreadItem[]>('threads') ?? null)
   useEffect(() => { if (threadItems) views.set('threads', threadItems, { read: false }) }, [threadItems, views])
   const loadThreads = useCallback(() => {
+    const revision = messageCache.accessRevision
     const ticket = readGuard.ask('threads')
     const readReferences = referenceRead()
     return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/threads?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!data || !readGuard.fresh('threads', ticket)) return
+        if (!data || revision !== messageCache.accessRevision || !readGuard.fresh('threads', ticket)) return
         const list = readGuard.threadList<ThreadItem>(data.threads || [])
         readReferences(list.flatMap(x => [x.parent, ...x.replies]))
         views.set('threads', list); setThreadItems(list)
@@ -1099,12 +1101,13 @@ export const ClassicList: React.FC<Props> = ({
   const [activityPick, setActivityPick] = useState<string | null>(null)
   const [appActivityUnavailable, setAppActivityUnavailable] = useState(false)
   const loadActivity = useCallback(() => {
+    const revision = messageCache.accessRevision
     const ticket = readGuard.ask('activity')
     const readReferences = referenceRead()
     return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/activity?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!data || !readGuard.fresh('activity', ticket)) return
+        if (!data || revision !== messageCache.accessRevision || !readGuard.fresh('activity', ticket)) return
         setAppActivityUnavailable(data.appActivityUnavailable === true)
         const list = readGuard.activity<ActivityItem>(data.items || [], activityKey)
         readReferences(list.map(x => x.message))
@@ -1810,7 +1813,6 @@ export const ClassicList: React.FC<Props> = ({
     for (const c of [...pending, ...sent, ...decided]) map.set(c.id, c)
     return map
   }, [pending, sent, decided])
-  const messageCache = useMemo(() => channelMessageCache(api), [api.httpBase, api.orgId, api.sessionToken])
   const cacheScope = useRef<typeof messageCache | null>(messageCache)
   cacheScope.current = messageCache
   const [messages, setMessages] = useState<Record<string, ChannelMessage[]>>(() => ({ ...messageCache.messages }))
@@ -1918,8 +1920,10 @@ export const ClassicList: React.FC<Props> = ({
         // The server's own share of the read, apart from the network's (#845).
         const server = r.ok ? serverTotal(r) : null
         if (server !== null) perfSample('read.server', server)
-        if ([401, 403, 404].includes(r.status) && isCurrent() && cacheScope.current === messageCache) {
+        if ([401, 403, 404, 410].includes(r.status) && isCurrent() && cacheScope.current === messageCache) {
           messageCache.forget(channel)
+          setThreadItems(items => items && items.filter(item => item.parent.channel !== channel))
+          setActivityItems(items => items && items.filter(item => item.message.channel !== channel))
           if (loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
           if (shownNow.current.threadChannel === channel) setThread(null)
           readReferences([...referenceUpdates.current.values()].filter(m => m.channel === channel).map(m => missingReplySource(m.id, channel)))
@@ -1940,6 +1944,7 @@ export const ClassicList: React.FC<Props> = ({
         // Keep the loaded pages if the latest page can't join them while
         // the reader is scrolled up or has moved to a different Room.
         if (returnedAt !== undefined && gap && (shownNow.current.view !== channel || !pinned.current)) return false
+        messageCache.threads.authorize(channel)
         const page = readReferences(snapshot, true)
         const hasMore = hasOlder(data, PAGE)
         if (returnedAt !== undefined) {
@@ -3955,8 +3960,10 @@ export const ClassicList: React.FC<Props> = ({
     knowsReply: message => Boolean(threadItems?.some(item => item.parent.id === message.parentId)
       || activityItems?.some(item => item.message.id === message.id)),
     prepareUpdate: parentId => {
+      const revision = messageCache.accessRevision
       const readReferences = referenceRead()
       return ({ thread, items }) => {
+        if (revision !== messageCache.accessRevision) return
         const threadList = thread ? readGuard.threadList([thread]) : []
         const activityList = readGuard.activity(items, activityKey)
         readReferences([...threadList.flatMap(item => [item.parent, ...item.replies]), ...activityList.map(item => item.message)])
