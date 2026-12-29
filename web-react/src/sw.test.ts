@@ -46,6 +46,7 @@ function worker(opts: {
           return entries.has(path) ? answer(entries.get(path)) : undefined
         },
         put: async (key: CacheKey, value: unknown) => { entries.set(keyOf(key), value) },
+        delete: async (key: CacheKey) => entries.delete(keyOf(key)),
         addAll: async () => {},
       }
     },
@@ -679,17 +680,60 @@ describe('the offline shell', () => {
     expect((await w.startNavigation('/').response).status).toBe(503)
   })
 
+  it.each(['private', 'public', 'redirect', '401', '403'])(
+    'blocks replay after %s until a new app navigation succeeds, including across restarts', async kind => {
+      const challenge = kind === 'redirect' ? Response.redirect('https://app.example/login')
+        : kind === '401' || kind === '403' ? new Response('Denied', { status: Number(kind) }) : page('Sign in')
+      if (kind === 'private') challenge.headers.set('cache-control', 'private, no-store')
+      const old = deferred()
+      const fetch = vi.fn().mockReturnValueOnce(old.response).mockResolvedValueOnce(challenge)
+        .mockRejectedValue(new TypeError('connection lost'))
+      const w = worker({ online: true, cached: warmed(), fetch })
+      const stale = w.startNavigation('/')
+      expect(await w.navigate('/')).toBe(challenge)
+      old.deliver(page(built))
+      await stale.work
+      fetch.mockResolvedValueOnce(page(built))
+      await w.fire('message', { data: { type: 'workspace-loaded' } })
+      expect((await w.navigate('/')).status).toBe(503)
+      const cached = warmed()
+      const key = '/__honmaru_reauth_required__'
+      const marker = await w.cachedResponse(key)
+      expect(await marker?.clone().text()).toBe('')
+      cached['honmaru-shell-v3'][key] = marker!
+      const restarted = worker({ cached, fetch })
+      expect((await restarted.navigate('/c/room')).status).toBe(503)
+      fetch.mockResolvedValueOnce(page(built))
+      await restarted.navigate('/')
+      expect(await (await restarted.navigate('/')).text()).toBe(built)
+    },
+  )
+
+  it('rechecks access when a different tab is denied during an offline cache read', async () => {
+    let release!: () => void
+    let started!: () => void
+    const reading = new Promise<void>(resolve => { started = resolve })
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const fetch = vi.fn().mockRejectedValueOnce(new TypeError('connection lost'))
+      .mockResolvedValueOnce(new Response('Denied', { status: 403 }))
+    const w = worker({ online: true, cached: warmed(), fetch, beforeCacheMatch: path => {
+      if (path === entry) {
+        started()
+        return pending
+      }
+    } })
+    const older = w.startNavigation('/')
+    await reading
+    await w.navigate('/c/room')
+    release()
+    expect((await older.response).status).toBe(503)
+  })
+
   it('keeps offline launch and waits for the document deadline without headers', async () => {
     vi.useFakeTimers()
-    const fetch = vi.fn()
-      .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(Response.redirect('https://app.example/elsewhere')), 500)))
-      .mockRejectedValueOnce(new Error('offline'))
+    const fetch = vi.fn().mockRejectedValueOnce(new Error('offline'))
       .mockImplementation(() => new Promise<Response>(() => {}))
     const w = worker({ cached: warmed(), fetch })
-    const first = w.startNavigation('/')
-    await vi.advanceTimersByTimeAsync(500)
-    await first.work
-
     expect((await w.startNavigation('/').response).status).toBe(200)
     const stalled = w.startNavigation('/')
     const answered = vi.fn()
@@ -728,7 +772,7 @@ describe('the offline shell', () => {
       const { response, work } = w.startNavigation('/')
       expect(await response).toBe(personal)
       await work
-      expect(await (await w.startNavigation('/').response).text()).toBe(built)
+      expect((await w.startNavigation('/').response).status).toBe(503)
     },
   )
 
@@ -763,7 +807,7 @@ describe('the offline shell', () => {
 
   it('keeps the newer shell when an older tab finishes later', async () => {
     const old = deferred()
-    const fresh = built.replace('<html', '<html data-new')
+    const fresh = built.replace('<head>', '<head data-new>')
     const fetch = vi.fn().mockImplementationOnce(() => old.response).mockImplementationOnce(async () => page(fresh))
       .mockRejectedValue(new Error('offline'))
     const w = worker({ cached: warmed(), fetch })

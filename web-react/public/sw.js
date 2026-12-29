@@ -255,6 +255,37 @@ function requestDeadline(req, ms) {
   }
 }
 
+// Keep only a denial flag, never the challenge body. A navigation already
+// in flight when the challenge arrived cannot clear it. Neither can an
+// anonymous install, a room-link refresh or a workspace-loaded message.
+const REAUTH_REQUIRED = '/__honmaru_reauth_required__'
+let challengeEpoch = 0
+let blocked = false
+let accessWrite = Promise.resolve()
+
+function requireSignIn(cache) {
+  challengeEpoch++
+  blocked = true
+  accessWrite = accessWrite.then(async () => {
+    const store = await cache
+    await store.put(REAUTH_REQUIRED, new Response(null))
+  }).catch(() => {}) // Stay blocked in memory if storage fails.
+  return accessWrite
+}
+
+function confirmAccess(store, epoch) {
+  accessWrite = accessWrite.then(async () => {
+    if (epoch !== challengeEpoch) return
+    await store.delete(REAUTH_REQUIRED)
+    if (epoch === challengeEpoch) blocked = false
+  }).catch(() => {})
+  return accessWrite
+}
+
+async function mayReplay(store) {
+  return !blocked && !await store.match(REAUTH_REQUIRED) && !blocked
+}
+
 async function offlineDocument(req, url, cache) {
   req.signal?.throwIfAborted()
   const document = await cache.then(async store => {
@@ -263,7 +294,8 @@ async function offlineDocument(req, url, cache) {
     // HTML and assets can fail independently. After the document deadline,
     // give the browser a usable shell if an evicted file can still be fetched.
     const repair = requestDeadline(req, 1500)
-    return cachedAppDocument(store, repair.signal, !req.destination || req.destination === 'document').finally(repair.stop)
+    const hit = await cachedAppDocument(store, repair.signal, true).finally(repair.stop)
+    return hit && await mayReplay(store) ? hit : null
   }).catch(() => null)
   req.signal?.throwIfAborted()
   return document || retryDocument()
@@ -296,6 +328,10 @@ async function hasShellPrefix(document) {
   }
 }
 
+function isRedirect(document) {
+  return document.type === 'opaqueredirect' || document.redirected || [301, 302, 303, 307, 308].includes(document.status)
+}
+
 function serveNavigation(event, url) {
   const req = event.request
   const publicRequest = !hasSessionHeaders(req)
@@ -320,7 +356,8 @@ function serveNavigation(event, url) {
   })
   // Ask the origin on every ordinary launch. A cached success can hide
   // a login challenge, and identical pending cache reads serialize tabs.
-  const options = fastShell ? { signal, cache: 'no-store' } : { signal }
+  const epoch = challengeEpoch
+  const options = app ? { signal, cache: 'no-store' } : { signal }
   const network = Promise.race([fetch(req, options), cancelled])
   // A rejected fetch can signal a lost connection while the browser still
   // reports online. Our own deadline is different: a login or denial may
@@ -333,21 +370,32 @@ function serveNavigation(event, url) {
     }
     return retryDocument()
   }
-  const response = network.then(async document => {
-    if (!fastShell || !canSaveDocument(document)) return document
-    try {
-      if (!await hasShellPrefix(document)) return document
-    } catch {
-      // An interrupted prefix may belong to a login page.
-      return retryDocument()
+  const checked = network.then(async document => {
+    if (!app && !shared) return { document }
+    if (canSaveDocument(document)) {
+      // Reloads and room links can stream while the prefix is checked.
+      const marker = hasShellPrefix(document).then(async marked => {
+        if (!marked) await requireSignIn(cache)
+        return marked
+      }, () => null)
+      return { document, marker }
     }
+    if (isRedirect(document) || [200, 401, 403].includes(document.status)) await requireSignIn(cache)
+    return { document }
+  })
+  const response = checked.then(async ({ document, marker }) => {
+    if (!fastShell || !marker) return document
+    const marked = await marker
+    if (marked === null) return retryDocument()
+    if (!marked) return document
     const full = document.clone().arrayBuffer().then(() => document, () => offlineDocument(req, url, cache))
     let grace
     const warm = new Promise(resolve => { grace = setTimeout(resolve, DOCUMENT_GRACE_MS) })
       .then(() => cache.then(async store => {
         const version = publishedShellVersion
         const hit = await cachedAppDocument(store)
-        return version === publishedShellVersion ? hit : cachedAppDocument(store)
+        const current = version === publishedShellVersion ? hit : await cachedAppDocument(store)
+        return current && await mayReplay(store) ? current : null
       })).catch(() => null)
       .then(hit => hit || full)
     return Promise.race([full, warm]).finally(() => clearTimeout(grace))
@@ -356,27 +404,28 @@ function serveNavigation(event, url) {
     req.signal?.throwIfAborted()
     return document
   }))
-  event.waitUntil(network.then(async document => {
-    if (shared && document.status === 200 && !document.redirected &&
-        /^text\/html(?:;|$)/i.test(document.headers.get('content-type') || '')) {
+  event.waitUntil(checked.then(async ({ document, marker }) => {
+    const cacheable = publicRequest && canSaveDocument(document)
+    const copy = cacheable && (app || isInfoAddress(url)) ? document.clone() : null
+    if (marker && !await marker) return
+    if (shared && marker) {
       const store = await cache
       if (store && !signal.aborted) await refreshPublicRoot(store, version, signal)
       return
     }
-    const cacheable = publicRequest && canSaveDocument(document)
-    const copy = cacheable && (app || isInfoAddress(url)) ? document.clone() : null
     // Wait for the full app document before letting it supersede a pending publication.
     const assets = app && copy ? await shellAssets(copy) : null
     if (app && version >= latestOriginResponse && !signal.aborted) {
-      const redirected = document.type === 'opaqueredirect' || document.redirected || [301, 302, 303, 307, 308].includes(document.status)
       // A server error cannot supersede a usable release another tab is staging.
-      if (document.status < 500 || redirected) latestOriginResponse = version
+      if (document.status < 500 || isRedirect(document)) latestOriginResponse = version
     }
     if (!copy) return
     const store = await cache
     if (!store) return
-    if (app) await refreshShell(store, copy, assets, version, signal)
-    else await store.put(req, copy)
+    if (app) {
+      if (assets && !signal.aborted) await confirmAccess(store, epoch)
+      await refreshShell(store, copy, assets, version, signal)
+    } else await store.put(req, copy)
   }).catch(() => {}).finally(stop))
 }
 
