@@ -55,7 +55,7 @@ test('Room and thread agent progress update without reformatting messages', asyn
   try {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     const commits: string[] = []
-    const concurrent = { unstable_isConcurrent: true } as Parameters<typeof create>[1]
+    const concurrent = { unstable_isConcurrent: true, createNodeMock: () => null }
     await act(async () => {
       tree = create(<React.Profiler id="room" onRender={() => {
         commits.push(JSON.stringify(tree?.toJSON()) || '')
