@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useLayoutEffect, useState } from 'react'
 import { agentProgressLabel, type AgentProgress } from '../utils/agentProgress'
 import { useT } from '../utils/i18n'
 import { AgentAvatar } from './AgentAvatar'
@@ -28,9 +28,9 @@ export function createAgentWritingStore() {
     else rooms.delete(channel)
     for (const listener of listeners) listener()
   }
-  const remove = (channel: string, id?: string | null) => {
+  const remove = (channel: string, id: string | null | undefined, parentId: string | null) => {
     const entries = read(channel)
-    const entry = entries.find((item) => item.id === id)
+    const entry = entries.find((item) => item.id === id && item.parentId === parentId)
     if (!entry) return
     clearTimeout(entry.expiry)
     publish(channel, entries.filter((item) => item !== entry))
@@ -44,10 +44,10 @@ export function createAgentWritingStore() {
     },
     set(channel: string, agent: AgentWriting) {
       const entries = read(channel)
-      const previous = entries.find((item) => item.id === agent.id)
+      const previous = entries.find((item) => item.id === agent.id && item.parentId === agent.parentId)
       if (previous) clearTimeout(previous.expiry)
       // A missing completion leaves the line visible for two minutes after the last update.
-      const expiry = setTimeout(() => remove(channel, agent.id), 120_000)
+      const expiry = setTimeout(() => remove(channel, agent.id, agent.parentId), 120_000)
       publish(channel, [...entries.filter((item) => item !== previous), { ...agent, expiry }])
     },
     remove,
@@ -67,9 +67,21 @@ interface Props {
   except?: string | null
 }
 
-export function AgentWritingLines({ store, channel, parentId, except }: Props) {
+export function AgentWritingLines(props: Props) {
+  return <ChannelWritingLines key={props.channel} {...props} />
+}
+
+function ChannelWritingLines({ store, channel, parentId, except }: Props) {
   const t = useT()
-  const entries = useSyncExternalStore(store.subscribe, () => store.read(channel))
+  // Use the same React update priority as the incoming reply. A synchronous
+  // external-store update can otherwise hide the line a commit too early.
+  const [entries, setEntries] = useState(() => store.read(channel))
+  useLayoutEffect(() => {
+    const sync = () => setEntries(store.read(channel))
+    const unsubscribe = store.subscribe(sync)
+    sync()
+    return unsubscribe
+  }, [store, channel])
   const visible = entries.filter((entry) => parentId ? entry.parentId === parentId : !except || entry.parentId !== except)
   if (!visible.length) return null
 
@@ -79,7 +91,7 @@ export function AgentWritingLines({ store, channel, parentId, except }: Props) {
         const label = agentProgressLabel(agent.activity, agent.name)
         const steps = agent.activity?.kind === 'plan' ? agent.activity.steps : undefined
         return (
-          <div key={agent.id} className="slk-agent-writing" data-agent-writing={agent.id}>
+          <div key={JSON.stringify([agent.id, agent.parentId])} className="slk-agent-writing" data-agent-writing={agent.id}>
             <span className="slk-dots" aria-hidden="true"><i /><i /><i /></span>
             <AgentAvatar agent={agent} /> {t(label.key, label.values)}
             {steps && steps.length > 0 && (

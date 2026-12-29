@@ -2,7 +2,7 @@ import React from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { expect, test, vi } from 'vitest'
 import { ClassicList } from './ClassicList'
-import * as messageParts from './MessageParts'
+import * as appLinks from '../utils/appLinks'
 
 test('Room and thread agent progress update without reformatting messages', async () => {
   const location = { hash: '' }
@@ -21,10 +21,10 @@ test('Room and thread agent progress update without reformatting messages', asyn
 
   const channel = 'b:general'
   const parent = {
-    id: 'parent', channel, body: 'Read **this**', kind: 'message',
+    id: 'parent', channel, body: 'Room text', kind: 'message',
     authorName: 'Mate', authorRef: 'mate', createdAt: '2026-12-18T12:00:00Z', replyCount: 1,
   }
-  const reply = { ...parent, id: 'reply', body: 'Reply with **formatting**', parentId: parent.id, replyCount: 0 }
+  const reply = { ...parent, id: 'reply', body: 'Reply text', parentId: parent.id, replyCount: 0 }
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url.includes('/channels/messages?')) {
       return Response.json({ messages: [parent], more: false })
@@ -33,7 +33,7 @@ test('Room and thread agent progress update without reformatting messages', asyn
     return new Response(null, { status: 404 })
   }))
 
-  const renderRich = vi.spyOn(messageParts, 'renderRich')
+  const parseLink = vi.spyOn(appLinks, 'parseAppLink')
   const noOp = () => {}
   const changeChannel = async () => null
   const room = (key: string) => <ClassicList
@@ -53,30 +53,54 @@ test('Room and thread agent progress update without reformatting messages', asyn
 
   let tree: ReactTestRenderer | undefined
   try {
-    await act(async () => { tree = create(room('first')) })
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const commits: string[] = []
+    const concurrent = { unstable_isConcurrent: true } as Parameters<typeof create>[1]
+    await act(async () => {
+      tree = create(<React.Profiler id="room" onRender={() => {
+        commits.push(JSON.stringify(tree?.toJSON()) || '')
+      }}>{room('first')}</React.Profiler>, concurrent)
+    })
     const lines = () => tree!.root.findAllByProps({ role: 'status' }).filter(node => node.props.className === 'slk-typing slk-agent-typing')
     const labels = () => lines().map(line => line.findAll(node => node.type === 'div' && Boolean(node.props['data-agent-writing']))
       .map(node => node.children.filter(child => typeof child === 'string').join('').trim()))
 
-    expect(renderRich).toHaveBeenCalledWith(parent.body, expect.any(Function))
-    renderRich.mockClear()
+    expect(parseLink).toHaveBeenCalledWith(parent.body)
+    parseLink.mockClear()
     progress('agent')
     expect(labels()).toEqual([['Fixture agent is writing…']])
-    expect(renderRich).not.toHaveBeenCalled()
+    expect(parseLink).not.toHaveBeenCalled()
 
     await act(async () => tree!.root.findByProps({ className: 'slk-thread-link' }).props.onClick())
-    expect(renderRich).toHaveBeenCalledWith(reply.body, expect.any(Function))
-    renderRich.mockClear()
-    progress('agent_progress', parent.id, 'thread-agent')
+    expect(parseLink).toHaveBeenCalledWith(reply.body)
+    parseLink.mockClear()
+    for (let i = 0; i < 8; i++) progress('agent_progress', parent.id)
+    progress('agent_progress', 'other-thread')
+    expect(labels()).toEqual([['Fixture agent is writing…', 'Thinking…'], ['Thinking…']])
+    progress('done', 'other-thread')
     expect(labels()).toEqual([['Fixture agent is writing…'], ['Thinking…']])
-    expect(renderRich).not.toHaveBeenCalled()
+    expect(parseLink).not.toHaveBeenCalled()
 
     act(() => { vi.advanceTimersByTime(90_000) })
-    progress('agent_progress', parent.id, 'thread-agent')
+    progress('agent_progress', parent.id)
     act(() => { vi.advanceTimersByTime(30_000) })
     expect(labels()).toEqual([['Thinking…']])
 
-    progress('done', parent.id, 'thread-agent')
+    commits.length = 0
+    act(() => {
+      events.dispatchEvent(new CustomEvent('honmaru:channel-message', {
+        detail: { ...reply, id: 'answer', kind: 'agent', agent, body: 'Final answer' },
+      }))
+      events.dispatchEvent(new CustomEvent('honmaru:channel-progress', {
+        detail: { channel, step: 'done', parentId: parent.id, agent },
+      }))
+    })
+    expect(commits.length).toBeGreaterThan(0)
+    expect(commits.every(frame => frame.includes('Thinking…') || frame.includes('Final answer'))).toBe(true)
+    expect(commits.at(-1)).toContain('Final answer')
+    expect(labels()).toEqual([])
+    progress('agent_progress', parent.id)
+    progress('done', parent.id)
     expect(labels()).toEqual([])
     progress('agent')
     await act(async () => tree!.update(room('reset')))

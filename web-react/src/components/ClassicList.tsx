@@ -2202,7 +2202,7 @@ export const ClassicList: React.FC<Props> = ({
         // Sent to the conversation too: there as well.
         if (m.alsoChannel) inConversationToo(m.channel, msg)
         if (m.kind === 'ai') setThinking((prev) => ({ ...prev, [m.channel]: false }))
-        if (m.kind === 'agent') agentDone(m.channel, m.agent?.id)
+        if (m.kind === 'agent') agentDone(m.channel, m.agent?.id, m.parentId || null)
         return
       }
       if (m.channel.startsWith('g:') && !groupsRef.current.some((g) => g.view === m.channel)) setChannelsTick((n) => n + 1)
@@ -2224,7 +2224,7 @@ export const ClassicList: React.FC<Props> = ({
         setThinking((prev) => ({ ...prev, [m.channel]: false }))
         void loadMessages(m.channel)
       }
-      if (m.kind === 'agent') agentDone(m.channel, m.agent?.id)
+      if (m.kind === 'agent') agentDone(m.channel, m.agent?.id, m.parentId || null)
     }
     window.addEventListener('honmaru:channel-message', on)
     return () => window.removeEventListener('honmaru:channel-message', on)
@@ -2242,7 +2242,7 @@ export const ClassicList: React.FC<Props> = ({
             id: a.id, name: a.name, emoji: a.emoji || null, avatarUrl: a.avatarUrl || null,
             parentId: p.parentId || null, activity: p.step === 'agent_progress' ? p.activity : undefined,
           })
-        } else agentDone(p.channel, a.id)
+        } else agentDone(p.channel, a.id, p.parentId || null)
         return
       }
       setThinking((prev) => ({ ...prev, [p.channel]: p.step === 'done' || p.step === 'failed' ? false : p.step }))
