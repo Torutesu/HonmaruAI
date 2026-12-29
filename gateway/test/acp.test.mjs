@@ -64,7 +64,7 @@ test('ACP v1 keeps host capabilities disabled, reuses agent-owned auth, and pres
   assert.ok(!JSON.stringify(progress).includes('do not forward'));
 });
 
-async function progressAgent(updates, { outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [], delayMs = 0 } = {}) {
+async function progressAgent(updates, { outcome = { result: { stopReason: 'end_turn' } }, lateUpdates = [], delayMs = 0, watchInput = false } = {}) {
   directory ||= await mkdtemp(join(tmpdir(), 'honmaru-acp-progress-'));
   const agentFile = join(directory, 'agent.cjs');
   await writeFile(agentFile, `
@@ -72,6 +72,7 @@ async function progressAgent(updates, { outcome = { result: { stopReason: 'end_t
     const send = (...messages) => process.stdout.write(messages.map(message =>
       JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n').join(''));
     const notification = update => ({ method: 'session/update', params: { sessionId: 'fixture', update } });
+    if (${watchInput}) input.on('close', () => require('node:fs').writeFileSync('closed', 'yes'));
     input.on('line', line => {
       const { id, method } = JSON.parse(line);
       if (method === 'initialize') send({ id, result: { protocolVersion: 1 } });
@@ -89,7 +90,24 @@ async function progressAgent(updates, { outcome = { result: { stopReason: 'end_t
   return { fixture: { command: process.execPath, args: [agentFile], cwd: directory } };
 }
 
-for (const [delayMs, uploadMs] of [[30, 0], [30, 2000], [275, 420], [275, 0]]) {
+test('ACP closes input promptly after a complete response', async () => {
+  const acpAgents = await progressAgent([
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+  ], { watchInput: true });
+  const result = await runAcp({ agentKey: 'fixture', prompt: 'Run checks' }, { acpAgents, timeoutMs: 5000 });
+  assert.equal(JSON.parse(result.stdout).text, 'done');
+  assert.equal(await readFile(join(directory, 'closed'), 'utf8'), 'yes');
+});
+
+test('ACP accepts the first reply chunk after the prompt response', async () => {
+  const acpAgents = await progressAgent([], {
+    delayMs: 30, lateUpdates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late' } }],
+  });
+  const result = await runAcp({ agentKey: 'fixture', prompt: 'Run checks' }, { acpAgents, timeoutMs: 5000 });
+  assert.equal(JSON.parse(result.stdout).text, 'late');
+});
+
+for (const [delayMs, uploadMs] of [[475, 600], [30, 0], [30, 2000], [275, 420], [275, 0]]) {
   test(`ACP includes a separate trailing read at ${delayMs}ms with ${uploadMs}ms progress`, async t => {
     const chunk = text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
     const acpAgents = await progressAgent([chunk('first')], {

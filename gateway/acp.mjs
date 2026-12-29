@@ -8,8 +8,8 @@ const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const MAX_PROMPT_BYTES = 48 * 1024;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_TEXT_BYTES = 48 * 1024;
-const ACP_REPLY_QUIET_MS = 400;
-const ACP_REPLY_DRAIN_LIMIT_MS = 1000;
+const ACP_REPLY_QUIET_MS = 550;
+const ACP_REPLY_DRAIN_LIMIT_MS = 1500;
 const ACP_CANCEL_GRACE_MS = 3000;
 const ACP_CANCEL_TERM_MS = 750;
 const ACP_PERMISSION_POLICIES = new Set(['default', 'strict']);
@@ -148,7 +148,7 @@ class StdioJsonRpc {
   }
 
   #write(message) {
-    if (!this.child.stdin.destroyed) this.child.stdin.write(`${JSON.stringify(message)}\n`);
+    if (this.child.stdin.writable) this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
   request(method, params, timeoutMs) {
@@ -278,6 +278,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
   let promptRequestId = null;
   let workspaceMcp = null;
   const progressStop = new AbortController();
+  let refreshReplyDrain;
   let progressUpload = null;
   let pendingProgress = [];
   let lastProgress = '';
@@ -320,6 +321,7 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
       if (value && textBytes < MAX_TEXT_BYTES) {
         const allowed = Buffer.from(value).subarray(0, MAX_TEXT_BYTES - textBytes).toString('utf8');
         text.push(allowed); textBytes += Buffer.byteLength(allowed);
+        refreshReplyDrain?.();
       }
     }
     // Reply chunks arriving just after the prompt response still count, but
@@ -422,26 +424,38 @@ async function runAcpOnce(payload, { acpAgents = {}, signal, timeoutMs = 60000, 
     promptBlocks.push({ type: 'text', text: prompt });
     promptSent = true;
     const result = await rpc.request('session/prompt', { sessionId, prompt: promptBlocks }, remaining());
-    // Some adapters write the final reply chunk after the response. Give
-    // stdout a quiet period after each read, capped even for a noisy agent.
-    // Pending summaries can upload concurrently, never extend this wait.
+    // This adapter handles one turn. Closing stdin lets a finished adapter
+    // exit immediately and one with buffered text flush it before stdout EOF.
+    // Only reply text from this session can extend the drain.
     if (result.stopReason !== 'cancelled' && !signal?.aborted && !child.stdout.readableEnded) {
-      await new Promise(resolve => {
+      const drain = new Promise(resolve => {
         const done = () => {
           clearTimeout(quiet);
           clearTimeout(limit);
-          child.stdout.off('data', resetQuiet);
+          refreshReplyDrain = undefined;
           child.stdout.off('end', done);
           signal?.removeEventListener('abort', done);
           resolve();
         };
         const limit = setTimeout(done, Math.min(ACP_REPLY_DRAIN_LIMIT_MS, remaining()));
         const quiet = setTimeout(done, ACP_REPLY_QUIET_MS);
-        const resetQuiet = () => quiet.refresh();
-        child.stdout.on('data', resetQuiet);
+        refreshReplyDrain = () => quiet.refresh();
         child.stdout.once('end', done);
         signal?.addEventListener('abort', done, { once: true });
+        // With no reply yet, keep the channel open for the first chunk.
+        if (textBytes) child.stdin.end();
       });
+      // Give a coalesced burst a short concurrent opportunity to flush.
+      // A stalled transport never holds the result until its network timeout.
+      if (pendingProgress.length && progressUpload) {
+        let timer;
+        const budget = new Promise(resolve => {
+          timer = setTimeout(resolve, Math.min(200, remaining()));
+        });
+        await Promise.race([progressUpload, budget]);
+        clearTimeout(timer);
+      }
+      await drain;
     }
     if (signal?.aborted) throw new Error('ACP run cancelled.');
     const answer = text.join('').trim();
