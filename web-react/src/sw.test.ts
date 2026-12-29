@@ -383,6 +383,31 @@ describe('the offline shell', () => {
     expect(await (await w.navigate('/c/b%3Aroom')).text()).toBe(built)
   })
 
+  it('keeps the working workspace until deferred scripts and styles are both on disk', async () => {
+    const js = '/assets/Dashboard-new.js'
+    const css = '/assets/Dashboard-new.css'
+    const fresh = built.replace('</head>', `<meta name="offline-workspace" content="${js} ${css}"></head>`)
+    let interrupted = true
+    const fetch = vi.fn(async (req: { url: string }) => {
+      const path = new URL(req.url).pathname
+      if (path === '/') return page(fresh)
+      if (path === css && interrupted) throw new Error('download interrupted')
+      return assets[path === js ? entry : stylesheet].clone()
+    })
+    const w = worker({ cached: warmed(), fetch })
+    await w.navigate('/')
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+    await w.fire('message', { data: { type: 'workspace-loaded' } })
+    expect(await w.cachedResponse('/__honmaru_cached_document__')).toBeUndefined()
+    fetch.mockRejectedValueOnce(new Error('offline'))
+    expect(await (await w.navigate('/')).text()).toBe(built)
+    interrupted = false
+    await w.fire('message', { data: { type: 'workspace-loaded' } })
+    fetch.mockRejectedValue(new Error('offline'))
+    expect(await (await w.navigate('/')).text()).toBe(fresh)
+  })
+
   it('keeps a complete app already on disk when installing', async () => {
     const fetch = vi.fn()
     const w = worker({ cached: warmed(), fetch })

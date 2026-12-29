@@ -18,6 +18,7 @@ const SHELL = 'honmaru-shell-v3'
 const PUSH_KEY_CACHE = 'honmaru-push'
 const PUSH_KEY = '/push-key'
 const PRECACHE = ['/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/badge-96.png']
+const SIGN_IN_DOCUMENT = '/__honmaru_sign_in_document__'
 const APP_DOCUMENT = '/__honmaru_cached_document__'
 const DOCUMENT_GRACE_MS = 180
 const REDIRECT_GRACE_MS = 1000
@@ -91,7 +92,10 @@ async function shellAssets(document) {
     if (tag === 'script' && /\stype="module"/.test(attributes) && /^\/assets\/.*\.m?js$/.test(path)) hasEntry = true
     assets.add(path)
   }
-  return hasEntry ? [...assets] : null
+  // Inert build metadata keeps the signed-out page from preloading the workspace.
+  const deferred = html.match(/<meta name="offline-workspace" content="([^"]+)"/)?.[1].split(' ') || []
+  if (deferred.some(path => !/^\/assets\/[\w.-]+-[\w-]+\.(?:js|mjs|css)$/.test(path))) return null
+  return hasEntry ? { startup: [...assets], deferred } : null
 }
 
 function isShellAsset(path, response) {
@@ -115,11 +119,12 @@ async function fillShellAssets(cache, missing, signal, requestOptions = { cache:
 async function cachedAppDocument(cache, repairSignal) {
   // Older workers kept the document at its public address. Check those
   // entries too, so an upgrade can use a shell already on disk.
-  for (const key of [APP_DOCUMENT, '/', '/index.html']) {
+  for (const key of [APP_DOCUMENT, '/', '/index.html', SIGN_IN_DOCUMENT]) {
     const document = await cache.match(key)
     const assets = await shellAssets(document)
     if (!assets) continue
-    const missing = await missingShellAssets(cache, assets)
+    const required = key === SIGN_IN_DOCUMENT ? assets.startup : [...assets.startup, ...assets.deferred]
+    const missing = await missingShellAssets(cache, required)
     if (!missing.length || (repairSignal && await fillShellAssets(cache, missing, repairSignal))) return document
   }
   return null
@@ -131,17 +136,20 @@ let publishedShellVersion = 0
 let shellWrite = Promise.resolve()
 const redirectRecheckUntil = new Map()
 
-async function refreshShell(cache, document, assets, version, signal, assetOptions) {
+async function refreshShell(cache, document, assets, version, signal, assetOptions, workspaceLoaded = false) {
   if (!assets || version < latestOriginResponse) return
-  const missing = await missingShellAssets(cache, assets)
+  const required = workspaceLoaded ? [...assets.startup, ...assets.deferred] : assets.startup
+  const missing = await missingShellAssets(cache, required)
   if (missing.length && !await fillShellAssets(cache, missing, signal, assetOptions)) return
   // Publish only after every startup file is present. A slow request in
   // another tab must not overwrite a document we fetched more recently.
   const write = shellWrite.then(async () => {
     if (signal.aborted || version !== latestOriginResponse) return
-    const missing = await missingShellAssets(cache, assets)
+    const missing = await missingShellAssets(cache, assets.startup)
+    const pending = await missingShellAssets(cache, assets.deferred)
     if (!missing.length && !signal.aborted && version === latestOriginResponse) {
-      await cache.put(APP_DOCUMENT, document)
+      // Keep the last complete workspace first in the offline lookup order.
+      await cache.put(pending.length ? SIGN_IN_DOCUMENT : APP_DOCUMENT, document)
       publishedShellVersion = version
     }
   })
@@ -156,7 +164,16 @@ async function seedFreshInstallation(cache) {
   return refreshPublicRoot(cache, 0)
 }
 
-async function refreshPublicRoot(cache, version, navigation) {
+// Only a completed dynamic import opts into caching deferred files. The
+// document, never a client message, supplies the versioned asset paths.
+self.addEventListener('message', event => {
+  if (event.data?.type !== 'workspace-loaded') return
+  const version = ++nextNavigation
+  event.waitUntil(caches.open(SHELL).then(cache =>
+    refreshPublicRoot(cache, version, undefined, true)).catch(() => {}))
+})
+
+async function refreshPublicRoot(cache, version, navigation, workspaceLoaded = false) {
   const request = new Request(new URL('/', self.location.origin), {
     referrer: '', signal: navigation,
     credentials: 'omit', cache: 'no-store', redirect: 'error', headers: { accept: 'text/html' },
@@ -168,7 +185,7 @@ async function refreshPublicRoot(cache, version, navigation) {
     if (!assets || signal.aborted || version < latestOriginResponse) return
     latestOriginResponse = version
     // The first page may already have downloaded the versioned assets.
-    await refreshShell(cache, document, assets, version, signal, { cache: 'force-cache', credentials: 'omit', referrer: '' })
+    await refreshShell(cache, document, assets, version, signal, { cache: 'force-cache', credentials: 'omit', referrer: '' }, workspaceLoaded)
   } finally {
     stop()
   }
