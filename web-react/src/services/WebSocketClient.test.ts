@@ -293,6 +293,34 @@ describe('WebSocketClient', () => {
     expect(FakeWebSocket.instances.length).toBe(2)
   })
 
+  it.each(['timeout', 'replacement'])('retires heartbeat timers on %s even if close and open stall', async mode => {
+    vi.useFakeTimers()
+    const { client, socket } = await connectedClient()
+    socket.close = vi.fn()
+    client.checkConnection()
+    expect(vi.getTimerCount()).toBe(2)
+    if (mode === 'timeout') {
+      await vi.advanceTimersByTimeAsync(12_000)
+    } else {
+      void client.connect('ws://test', 'user-alice')
+    }
+    const next = FakeWebSocket.instances[1]
+    next.readyState = 0
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(100_000)
+    next.readyState = FakeWebSocket.OPEN
+    next.onopen?.()
+    await vi.advanceTimersByTimeAsync(25_000)
+    expect(next.sent).toContain('ping')
+    socket.onclose?.()
+    socket.onmessage?.({ data: 'pong' })
+    expect(vi.getTimerCount()).toBe(2)
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(FakeWebSocket.instances).toHaveLength(3)
+    client.disconnect()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('drops a socket that stopped answering — asleep, or after a network switch — and dials again', async () => {
     vi.useFakeTimers()
     const { socket } = await connectedClient()
