@@ -349,12 +349,22 @@ test('Data Viewer exports enabled system columns using their displayed values in
  expect(state.api.savePersonalViews).toHaveBeenCalledWith('tasks',expect.objectContaining({layouts:expect.objectContaining({all:expect.objectContaining({hidden:[]})})}))
  const openMenu=()=>act(()=>tree!.root.findAllByType('button').find(node=>node.props['aria-label']==='More data viewer actions'||node.props['aria-label']==='その他のデータビューアー操作')!.props.onClick())
  const menuItem=(index:number)=>tree!.root.findAllByProps({role:'menuitem'})[index]
- openMenu();act(()=>menuItem(0).props.onClick())
+ const exportFromMenu=(index:number)=>{
+  openMenu()
+  const formatter=vi.spyOn(Intl,'DateTimeFormat')
+  try {
+   act(()=>menuItem(index).props.onClick())
+   expect(formatter).toHaveBeenCalledOnce()
+  } finally {
+   formatter.mockRestore()
+  }
+ }
+ exportFromMenu(0)
  const created=systemCellText(row,'$row.createdAt'),updated=systemCellText(row,'$row.updatedAt')
  expect(download).toHaveBeenCalledOnce()
  expect(download.mock.calls[0][1]).toBe(`"Title","ID","作成日時","更新日時"\r\n"Alpha","ID-ABC-123","${created}","${updated}"`)
  expect(download.mock.calls[0][1]).not.toContain(row.createdAt)
- openMenu();act(()=>menuItem(1).props.onClick())
+ exportFromMenu(1)
  const workbook=new TextDecoder().decode(downloadExcel.mock.calls[0][1])
  expect(workbook).toContain('ID-ABC-123');expect(workbook).toContain(created);expect(workbook).toContain(updated)
  expect(workbook).not.toContain(row.createdAt)
