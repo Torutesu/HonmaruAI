@@ -6,14 +6,14 @@ import * as paging from '../src/lib/threadHistory.ts'
 
 // Run the route's actual loader and commit cleanup without mounting native views.
 const source = readFileSync(new URL('../src/app/c/[channel].tsx', import.meta.url), 'utf8')
-const start = source.indexOf('  useLayoutEffect(')
+const start = source.indexOf('  const cancelRead =')
 const end = source.indexOf('  const renderMessage', start)
 assert.ok(start >= 0 && end > start)
 const loaderCode = stripTypeScriptTypes(`
 export default function createLoader(bindings) {
   const {
     api, here, channel, thread, threadId, token, isCurrentToken, selected, generation,
-    focused, pending, history, setMessages, setMore, setCursor, setError, setLoading,
+    focused, pendingRead, pending, history, setMessages, setMore, setCursor, setError, setLoading,
     setAction, setThread, setKeepHistoryPosition, ApiError, coversOldest, threadRows, threadCursor,
     firstReplyLimit, olderReplyLimit, useCallback, useLayoutEffect, useFocusEffect
   } = bindings
@@ -57,7 +57,7 @@ function opened(here = 'workspace-a') {
     } },
     isCurrentToken: token => token === activeToken,
     selected: { current: thread }, generation: { current: 0 }, focused: { current: true },
-    pending: { current: null }, history: { current: { cursor: state.cursor, expanded: false, oldest: recent } },
+    pendingRead: { current: null }, pending: { current: null }, history: { current: { cursor: state.cursor, expanded: false, oldest: recent } },
     setMessages: update => { state.messages = typeof update === 'function' ? update(state.messages) : update },
     setCursor: value => { state.cursor = value },
     setError: value => { state.error = value },
@@ -110,6 +110,7 @@ test('a scope switch invalidates older pages at unmount before focus cleanup', a
   const previous = opened()
   const paging = previous.load({ before: previous.state.cursor })
   previous.dispose()
+  assert.equal(previous.requests[0].options.signal.aborted, true)
   const next = opened('workspace-b')
   const refresh = next.load()
   previous.requests[0].resolve({ parent, replies: [older], more: false })
@@ -121,7 +122,7 @@ test('a scope switch invalidates older pages at unmount before focus cleanup', a
   assert.equal(next.requests[0].options.query.orgId, 'workspace-b')
 })
 
-test('load all retries without the page limit and leaves read receipts alone', async () => {
+test('load all retries without the page limit and acknowledges the complete snapshot', async () => {
   const view = opened()
   const loadAll = view.load({ all: true })
   view.requests[0].reject(Error('Connection dropped'))
@@ -135,7 +136,8 @@ test('load all retries without the page limit and leaves read receipts alone', a
   await retry
   assert.deepEqual(view.state.messages, [parent, older, recent])
   assert.equal(view.state.cursor, null)
-  assert.equal(view.requests.length, 2)
+  assert.equal(view.requests[2].options.body.at, recent.createdAt)
+  assert.equal(view.requests.length, 3)
 })
 
 test('an older page keeps its scroll policy through the data update and a refresh restores following', async () => {
@@ -163,16 +165,16 @@ test('medium thread history finishes with one request and retains the visible re
   await refresh
 
   const paging = view.load({ before: view.state.cursor })
-  assert.equal(view.requests[2].options.query.limit, undefined)
-  assert.equal(view.requests[2].options.query.before, undefined)
-  view.requests[2].resolve({ parent: threadParent, replies: [...earlier, ...recentPage] })
+  assert.equal(view.requests[1].options.query.limit, undefined)
+  assert.equal(view.requests[1].options.query.before, undefined)
+  view.requests[1].resolve({ parent: threadParent, replies: [...earlier, ...recentPage] })
   await paging
 
   assert.equal(view.state.messages.length, 121)
   assert.equal(view.state.messages[99].id, visibleKey)
   assert.equal(view.state.keepHistoryPosition, true)
   assert.equal(view.state.cursor, null)
-  assert.deepEqual(view.requests.map(request => request.path), ['/channels/thread', '/channels/read', '/channels/thread'])
+  assert.deepEqual(view.requests.map(request => request.path), ['/channels/thread', '/channels/thread', '/channels/read'])
 })
 
 test('a refresh racing load all still loads the full history and drops the stale response', async () => {
@@ -188,4 +190,37 @@ test('a refresh racing load all still loads the full history and drops the stale
   assert.equal(view.requests[2].path, '/channels/read')
   assert.equal(view.requests[2].options.body.at, recent.createdAt)
   assert.equal(view.requests.length, 3)
+})
+
+test('the first unread reply stays unread across partial pages until it is loaded', async () => {
+  const view = opened()
+  const replies = Array.from({ length: 180 }, (_, i) => ({ id: String(i), createdAt: String(i).padStart(3, '0') }))
+  replies[150].id = recent.id
+  const root = { ...parent, replyCount: replies.length }
+  for (const [start, end] of [[150,180], [100,150], [50,100], [0,50]]) {
+    const load = view.load(end === 180 ? undefined : { before: view.state.cursor })
+    const request = view.requests.at(-1)
+    assert.equal(request.options.query.limit, end === 180 ? 30 : 50)
+    request.resolve({ parent: root, replies: replies.slice(start,end), more: start > 0, nextCursor: String(start) })
+    await load
+    assert.deepEqual(view.state.messages.slice(1), replies.slice(start))
+    assert.equal(view.requests.filter(r => r.path === '/channels/read').length, start ? 0 : 1)
+  }
+  assert.equal(view.state.messages[1].id, '0')
+  assert.equal(view.requests.at(-1).options.body.at, '179')
+})
+
+test('sending after a full first window refreshes once and retains the oldest reply', async () => {
+  const view = opened()
+  const replies = [recent, ...Array.from({ length: 30 }, (_, i) => ({ id: String(i), createdAt: String(i) }))]
+  const first = view.load()
+  view.requests[0].resolve({ parent, replies: replies.slice(0, 30), more: true, nextCursor: 'c' })
+  await first
+  const sent = view.load({ sent: true })
+  const request = view.requests.at(-1)
+  assert.ok(request.options.query.limit >= 31)
+  request.resolve({ parent, replies, more: true, nextCursor: 'c' })
+  await sent
+  assert.deepEqual(view.state.messages, [parent, ...replies])
+  assert.equal(view.requests.length, 2)
 })
