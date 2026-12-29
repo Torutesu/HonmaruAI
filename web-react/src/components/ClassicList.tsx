@@ -6290,7 +6290,12 @@ export const ClassicList: React.FC<Props> = ({
     if (!phoneRoot) return
     const origin = phoneDmOrigin.current
     phoneDmOrigin.current = null
-    if (origin?.isConnected) origin.focus()
+    if (origin?.isConnected) {
+      // WebKit can focus a skipped button without scrolling after a reorder.
+      // Its containing list item still has a layout box at the new position.
+      origin.parentElement?.scrollIntoView({ block: 'nearest' })
+      origin.focus({ preventScroll: true })
+    }
   }, [showPhoneDms, phoneRoot])
   const tabOn = (which: 'home' | 'dms' | 'activity' | 'later') => (activityOpen ? 'activity' : laterOpen ? 'later' : phoneTab) === which
   const openLater = () => { forgetWanted(); setOpenKey(null); setActivityOpen(false); setThreadsOpen(false); setSentOpen(false); setLaterOpen(true); void loadLater() }
