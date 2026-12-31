@@ -2267,10 +2267,13 @@ export const ClassicList: React.FC<Props> = ({
       const msg = { ...m, mine, reactions }
       // An older linked reply is outside the authorized page. Keep live
       // changes out of both the pane and cache until its own read succeeds.
-      if (messageCache.threads.isRevoked(m.channel)) return
+      // A successful retry can restore this thread before room history.
+      // Denial evicts all thread snapshots, so only reread threads qualify.
+      if (messageCache.threads.isRevoked(m.channel) && !(m.parentId && messageCache.threads.get(m.channel, m.parentId))) return
       const key = JSON.stringify([m.channel, m.id])
       if (unverifiedReplies.has(key)) {
         if (threadOwner.current === messageCache && shownNow.current.thread === m.parentId) {
+          messageCache.threads.holdForPage(msg)
           unverifiedReplies.set(key, reconcileMessage(unverifiedReplies.get(key), msg))
         }
         return
@@ -3180,11 +3183,13 @@ export const ClassicList: React.FC<Props> = ({
       if (!current()) return
       const data = res?.ok ? await res.json().catch(() => null) : null
       if (!current()) return
-      const missing: unknown[] = Array.isArray(data?.missingIds) ? data.missingIds : ([401, 403, 404].includes(res?.status || 0) ? batch : [])
+      const denied = [401, 403, 404, 410].includes(res?.status || 0)
+      const missing: unknown[] = denied ? batch : Array.isArray(data?.missingIds) ? data.missingIds : []
       if (!data && !missing.length) continue
       const sources: ChannelMessage[] = [
         ...(Array.isArray(data?.messages) ? data.messages : []),
-        ...missing.filter((id): id is string => typeof id === 'string' && batch.includes(id)).map((id) => missingReplySource(id, channel)),
+        ...missing.filter((id): id is string => typeof id === 'string' && batch.includes(id)).map((id) =>
+          denied ? referenceReads.current.hiddenSource(id, channel) : missingReplySource(id, channel)),
       ]
       readReferences(sources)
       void translate(channel, sources)

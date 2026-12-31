@@ -36,6 +36,18 @@ export class ThreadMessageCache {
     const entry = this.entries.get(keyOf(channel, parentId))
     return Boolean(entry && Date.now() - entry.at < FRESH_MS)
   }
+  // A live update for an unverified reference may only modify a row
+  // returned by a read already in progress. Never insert it into a page.
+  private held = new WeakSet<ChannelMessage>()
+  holdForPage(message: ChannelMessage) {
+    if (!message.parentId) return
+    for (const read of this.pending.get(keyOf(message.channel, message.parentId)) || []) {
+      if (read.superseded) continue
+      const update = reconcileMessage(read.changes.get(message.id), message)
+      this.held.add(update)
+      read.changes.set(message.id, update)
+    }
+  }
   isRevoked(channel: string) { return this.revoked.has(channel) }
   // A link needs a fresh permission-checked page. A prior hover or reconnect
   // may have started before the link and may read much more than its first page.
@@ -178,6 +190,9 @@ export class ThreadMessageCache {
         // A refresh through what was on screen (a reconnect): how many pages it took (#845).
         if (oldest) perfSample('thread.pages', pages.length)
         let snapshot: ThreadSnapshot | undefined = { ...lastPage, replies: pages.reverse().flat() }
+        for (const [id, update] of request.changes) {
+          if (this.held.has(update) && !snapshot.replies.some(row => row.id === id)) request.changes.delete(id)
+        }
         if (older && baseline) {
           const known = new Set(baseline.replies.map(row => row.id))
           snapshot.replies = [...snapshot.replies.filter(row => !known.has(row.id)), ...baseline.replies]

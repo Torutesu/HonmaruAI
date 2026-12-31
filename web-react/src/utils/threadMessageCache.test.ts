@@ -99,6 +99,20 @@ it.each([
   expect(await cache.load('b:a', 'root', reopen)).toEqual(expected)
   expect(reopen).not.toHaveBeenCalled()
 })
+it('applies held updates only to replies verified by the pending page', async () => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(4, 5, 'older')))
+  const older = deferred<ReturnType<typeof ok>>()
+  const pending = cache.loadOlder('b:a', 'root', () => older.promise)
+  await Promise.resolve()
+  cache.holdForPage({ ...message('1', 'root', 'blocked'), contentVersion: 2 })
+  cache.holdForPage({ ...message('2', 'root', 'edited'), contentVersion: 2 })
+  cache.holdForPage({ ...message('3', 'root', ''), deleted: true })
+  expect(cache.get('b:a', 'root')?.replies.map(row => row.id)).toEqual(['4', '5'])
+  older.resolve(ok(page(2, 3)))
+  await pending
+  expect(cache.get('b:a', 'root')?.replies.map(row => row.body)).toEqual(['edited', '4', '5'])
+})
 it.each([false, true])('discards an older page if its starting snapshot was replaced (older started second: %s)', async olderStartedSecond => {
   const cache = new ThreadMessageCache()
   await cache.load('b:a', 'root', async () => ok(page(51, 100, 'old-51')))
