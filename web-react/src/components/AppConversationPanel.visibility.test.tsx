@@ -194,3 +194,19 @@ test('denied pagination clears history and fences an outstanding refresh',async(
  await act(async()=>finish(result('Stale')))
  expect(panel!.root.findAllByType('article')).toHaveLength(0)
 })
+
+test('a failed wake keeps a delayed live reply',async()=>{
+ const {conversation,visibility,activity}=await mount()
+ visibility('hidden')
+ await advance(100)
+ let finish!:(value:AppConversation)=>void
+ conversation.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  .mockRejectedValueOnce(Object.assign(new Error('Unavailable'),{status:503}))
+ act(()=>{activity()})
+ await advance(300)
+ visibility('visible')
+ await advance(50)
+ expect(conversation).toHaveBeenCalledTimes(3)
+ await act(async()=>finish(result('Live reply',2)))
+ expect(visibleText()).toContain('Live reply')
+})

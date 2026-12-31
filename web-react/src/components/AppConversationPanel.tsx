@@ -25,6 +25,8 @@ export function mergeMessages(previous:AppMessage[], incoming:AppMessage[]) {
 // Record conversations have their own permissions and never share this state.
 export interface AppConversationAccess {
  version:number
+ nextRead:number
+ appliedRead:number
  invalidatePins:()=>void
  denyPanel?:()=>void
 }
@@ -52,7 +54,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  const sourceRead=useRef('')
  useEffect(()=>{const last=source?.messages.at(-1);if(!source||!last||!api.markSourceRead||document.visibilityState!=='visible')return;const key=source.threadId+':'+last.id;if(sourceRead.current===key)return;sourceRead.current=key;void api.markSourceRead(source.channel,source.threadId,last.createdAt).catch(()=>{if(sourceRead.current===key)sourceRead.current=''})},[api,source])
  const stickToBottom=useRef(true),scrollAnchor=useRef<{height:number;top:number}|null>(null)
- const historyLoaded=useRef(false),readVersion=useRef(0),epoch=useRef(0),pending=useRef(false),request=useRef<{body:string;id:string}|null>(null),list=useRef<HTMLDivElement>(null)
+ const historyLoaded=useRef(false),readVersion=useRef(0),appliedRead=useRef(0),epoch=useRef(0),pending=useRef(false),request=useRef<{body:string;id:string}|null>(null),list=useRef<HTMLDivElement>(null)
  const historyVersion=useRef(0)
  const [denied,setDenied]=useState(false)
  useLayoutEffect(()=>{const element=list.current;if(!element)return;if(scrollAnchor.current){element.scrollTop=scrollAnchor.current.top+element.scrollHeight-scrollAnchor.current.height;scrollAnchor.current=null}else if(stickToBottom.current)element.scrollTop=element.scrollHeight},[messages,source])
@@ -82,21 +84,37 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   access.denyPanel=()=>readFailed(new Error(t('Unavailable')))
   return()=>{delete access.denyPanel}
  },[access,readFailed,t])
+ // Closing the panel leaves app pins mounted. A denial still belongs to
+ // this app until the app, account or access version changes.
+ const denyAfterClose=useCallback((error:unknown,version:number|undefined)=>{
+  if(!access||access.version!==version||isTransientConversationError(error))return
+  if(access.denyPanel)access.denyPanel()
+  else access.invalidatePins()
+ },[access])
  const refresh=useCallback(async(generation:number)=>{
   const read=++readVersion.current,version=historyVersion.current
+  const accessVersion=access?.version,pinRead=access?++access.nextRead:0
   try {
    const data=await api.conversation(appId,{tableId,rowId})
-   if(generation!==epoch.current||read!==readVersion.current)return
+   // A transient failure of a newer read must not discard a live reply.
+   if(generation!==epoch.current||version!==historyVersion.current||read<=appliedRead.current)return
+   appliedRead.current=read
    setDenied(false)
    setMessages(previous=>mergeMessages(previous,data.messages))
    setSource(data.source||null);setAIReplies(data.aiReplies||[]);setProposals(data.proposals||[])
    setCanEditRecord(Boolean(data.canEditRecord))
-   if(!rowId&&!tableId)annotationsChanged.current?.(data.annotations||[])
+   if(!rowId&&!tableId&&(!access||pinRead>access.appliedRead)){
+    if(access)access.appliedRead=pinRead
+    annotationsChanged.current?.(data.annotations||[])
+   }
    if(!historyLoaded.current)setHasMore(data.hasMore)
    setError('')
-  }catch(e){if(generation===epoch.current&&version===historyVersion.current)readFailed(e,read!==readVersion.current)}
+  }catch(e){
+   if(generation!==epoch.current)denyAfterClose(e,accessVersion)
+   else if(version===historyVersion.current)readFailed(e,read!==readVersion.current)
+  }
   finally {if(generation===epoch.current)setLoading(false)}
- },[api,appId,tableId,rowId,readFailed])
+ },[api,appId,tableId,rowId,readFailed,access,denyAfterClose])
  const chooseSource=async(messageId:string)=>{
   const generation=epoch.current,version=historyVersion.current
   const current=()=>generation===epoch.current&&version===historyVersion.current
@@ -122,7 +140,22 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   if(typeof error==='object'&&error!==null&&'status' in error&&[401,403,404,410].includes(Number(error.status)))readFailed(error)
   else setError(error instanceof Error?error.message:String(error))
  }
- const reviewProposal=async(id:string,action:'approve'|'reject'|'undo')=>{if(!api.reviewRecordProposal)return;const generation=epoch.current;setReviewing(id);setError('');try{await api.reviewRecordProposal(appId,id,action);if(generation===epoch.current)await refresh(generation)}catch(e){if(generation===epoch.current)actionFailed(e)}finally{if(generation===epoch.current)setReviewing('')}}
+ const reviewProposal=async(id:string,action:'approve'|'reject'|'undo')=>{
+  if(!api.reviewRecordProposal)return
+  const generation=epoch.current
+  setReviewing(id);setError('')
+  try{
+   await api.reviewRecordProposal(appId,id,action)
+   if(generation===epoch.current)await refresh(generation)
+  }catch(e){
+   if(generation!==epoch.current)return
+   // The proposal endpoint checks read access before this specific write denial.
+   if(e instanceof Error&&'status' in e&&e.status===403&&e.message==='You cannot edit this record.'){
+    setCanEditRecord(false)
+    setError(e.message)
+   }else actionFailed(e)
+  }finally{if(generation===epoch.current)setReviewing('')}
+ }
  useEffect(()=>{
   const generation=++epoch.current
   sourceRead.current='';setMessages([]);setSource(null);setSources(null);setLinking(false);setAIReplies([]);setProposals([]);setCanEditRecord(false)
@@ -212,6 +245,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  const loadOlder=async()=>{
   if(older||!messages.length)return
   const generation=epoch.current,version=historyVersion.current
+  const accessVersion=access?.version
   // A denied refresh clears the visible history, including pages requested before it.
   const isCurrent=()=>generation===epoch.current&&version===historyVersion.current
   setOlder(true)
@@ -220,7 +254,10 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
    if(!isCurrent())return
    if(list.current)scrollAnchor.current={height:list.current.scrollHeight,top:list.current.scrollTop}
    stickToBottom.current=false;setMessages(previous=>mergeMessages(previous,data.messages));historyLoaded.current=true;setHasMore(data.hasMore);setError('')
-  }catch(e){if(isCurrent())readFailed(e)}
+  }catch(e){
+   if(generation!==epoch.current)denyAfterClose(e,accessVersion)
+   else if(isCurrent())readFailed(e)
+  }
   finally{if(isCurrent())setOlder(false)}
  }
  return <section className="hx-object-chat" aria-label={rowId?t('Record conversation'):t('App conversation')}>

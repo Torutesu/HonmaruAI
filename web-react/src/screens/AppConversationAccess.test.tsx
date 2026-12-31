@@ -1,3 +1,4 @@
+import {AppConversationPanel} from '../components/AppConversationPanel'
 import React from 'react'
 import {act,create} from 'react-test-renderer'
 import {afterEach,expect,test,vi} from 'vitest'
@@ -97,4 +98,46 @@ test('independent temporary failures preserve app pins and source history',async
  await act(async()=>{activity()})
  expect(rows()).toHaveLength(2)
  expect(pins()).toHaveLength(1)
+})
+
+test('close chat while its 403 is in flight and independent pin refresh returns 503',async()=>{
+ const request=await mount(true)
+ act(()=>pins()[0].props.onClick())
+ let deny!:(v:Response)=>void
+ request.mockImplementationOnce(()=>new Promise(r=>deny=r))
+ act(()=>refresh())
+ expect(request).toHaveBeenCalledTimes(3)
+ act(()=>tree!.root.findByProps({'aria-label':'Close chat'}).props.onClick())
+ expect(rows()).toHaveLength(0)
+ request.mockResolvedValueOnce(status(503))
+ await act(async()=>{activity()})
+ expect(request).toHaveBeenCalledTimes(4)
+ await act(async()=>deny(status(403)))
+ expect(pins()).toHaveLength(0)
+})
+test('slow annotation snapshot must not restore a pin removed by a newer successful read',async()=>{
+ const request=await mount()
+ let finish!:(v:Response)=>void
+ request.mockImplementationOnce(()=>new Promise(r=>finish=r)).mockResolvedValueOnce(Response.json({messages:[],annotations:[]}))
+ await act(async()=>{activity()})
+ expect(pins()).toHaveLength(0)
+ await act(async()=>finish(ok()))
+ expect(pins()).toHaveLength(0)
+})
+test('403 editing a record still allows reading its history',async()=>{
+ vi.stubGlobal('document',{visibilityState:'visible'})
+ const client=harnessApi('https://fixture.invalid','team:one','one')
+ const api={conversation:client.conversation,reviewRecordProposal:client.reviewRecordProposal}
+ const page=(id:number)=>Response.json({messages:[{id,body:'text',authorName:'Test',authorId:'1',createdAt:'2026-01-01T00:00:00Z'}],hasMore:id>1,proposals:[{id:'p',status:'pending',fields:[]}],canEditRecord:true})
+ const request=vi.fn<typeof fetch>().mockResolvedValueOnce(page(2)).mockResolvedValueOnce(page(1))
+ .mockResolvedValueOnce(Response.json({message:'You cannot edit this record.'},{status:403})).mockResolvedValueOnce(page(2))
+ vi.stubGlobal('fetch',request)
+ await act(async()=>{tree=create(<AppConversationPanel api={api as ReturnType<typeof harnessApi>} appId="tasks" tableId="t" rowId="r" title="Record"/>)})
+ const click=(text:string)=>tree!.root.findAllByType('button').find(b=>b.children.includes(text))!.props.onClick()
+ await act(async()=>click('Earlier messages'))
+ expect(rows()).toHaveLength(2)
+ await act(async()=>click('Review and apply'))
+ expect(rows()).toHaveLength(2)
+ await act(async()=>refresh())
+ expect(rows()).toHaveLength(2)
 })

@@ -437,7 +437,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   const [annotationDraft,setAnnotationDraft]=useState<{id:string;text:string;marker:AppAnnotationMeta}|null>(null)
   const [annotations,setAnnotations]=useState<AppAnnotation[]>([])
   const conversationAccess=React.useMemo<AppConversationAccess>(()=>({
-    version:0,
+    version:0,nextRead:0,appliedRead:0,
     invalidatePins(){
       this.version++
       setAnnotations(previous=>previous.length?[]:previous)
@@ -445,7 +445,10 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
       setAnnotationListOpen(false)
     },
   }),[api,appId])
-  useLayoutEffect(()=>{conversationAccess.invalidatePins()},[conversationAccess])
+  useLayoutEffect(()=>{
+    conversationAccess.invalidatePins()
+    return()=>{conversationAccess.version++}
+  },[conversationAccess])
   const coveredMain=floating&&chatOpen&&((floatingCompact&&!fullscreen)||(typeof innerWidth==='number'&&innerWidth<720))
   const mainRoot=useRef<HTMLDivElement|null>(null)
   const mainInteraction=useCallback((node:HTMLDivElement|null)=>{mainRoot.current=node;node?.toggleAttribute('inert',coveredMain)},[coveredMain])
@@ -474,9 +477,11 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
       if(active)setAnnotations(previous=>previous.length===0&&next.length===0?previous:next)
     }
     const refreshAnnotations=()=>{
-      const version=conversationAccess.version
+      const version=conversationAccess.version,read=++conversationAccess.nextRead
       void api.conversation(appId).then(result=>{
-        if(version===conversationAccess.version)commitAnnotations(result.annotations||[])
+        if(!active||version!==conversationAccess.version||read<=conversationAccess.appliedRead)return
+        conversationAccess.appliedRead=read
+        commitAnnotations(result.annotations||[])
       },error=>{
         if(!active||version!==conversationAccess.version||isTransientConversationError(error))return
         if(conversationAccess.denyPanel)conversationAccess.denyPanel()
