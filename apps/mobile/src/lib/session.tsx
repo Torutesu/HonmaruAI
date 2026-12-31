@@ -49,17 +49,17 @@ function profileFromResponse(who: Me): Me {
 function checkProfile(api: Api, onOriginalFailure: () => void, onLateDenial: () => void) {
   let wakeTimer: ReturnType<typeof setTimeout> | undefined
   let deadline: ReturnType<typeof setTimeout>
-  let cancel!: () => void
+  let cancel!: (signingOut: boolean) => void
   let resume!: () => void
   const result = new Promise<Me>((resolve, reject) => {
     let pending = 1
-    let succeeded = false
+    let observeDenials = false
     const send = (original: boolean) => {
       api.me().then(profileFromResponse).then(who => {
-        succeeded = true
+        observeDenials = true
         resolve(who)
       }, error => {
-        if (succeeded) {
+        if (observeDenials) {
           if (sessionEnded(error)) onLateDenial()
           return
         }
@@ -68,7 +68,10 @@ function checkProfile(api: Api, onOriginalFailure: () => void, onLateDenial: () 
         else if (original) onOriginalFailure()
       })
     }
-    cancel = () => reject(new Error('Session changed'))
+    cancel = signingOut => {
+      observeDenials = signingOut
+      reject(new Error('Session changed'))
+    }
     resume = () => {
       // Most near-complete requests finish without a second network call.
       if (wakeTimer !== undefined) return
@@ -123,12 +126,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const retries = useRef(0)
   const generation = useRef(0)
-  const confirmed = useRef<{ signingOut: boolean; denied: boolean } | null>(null)
+  const manualCleanup = useRef<Promise<void> | 'retry' | null>(null)
+  // A logout invalidates successful responses immediately. Denials remain
+  // applicable to this account through failed logout and recovery retries.
+  const activeSession = useRef<{ signingOut: boolean; denied: boolean } | null>(null)
   const check = useRef<ReturnType<typeof checkProfile> | null>(null)
-  const stopRetrying = useCallback(() => {
+  const stopRetrying = useCallback((session: typeof activeSession.current = null) => {
     generation.current++
-    confirmed.current = null
-    check.current?.cancel()
+    activeSession.current = session
+    check.current?.cancel(!!session?.signingOut)
     check.current = null
     if (retryTimer.current) clearTimeout(retryTimer.current)
     retryTimer.current = null
@@ -155,6 +161,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const finishDeniedSession = useCallback(async () => {
     stopRetrying()
+    manualCleanup.current = null
     client.setToken(null)
     setReady(false)
     setToken(null)
@@ -171,8 +178,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [client, stopRetrying, clearDeniedDrafts])
 
-  const load = useCallback(async function loadSession(next: string | null) {
-    const scope = stopRetrying()
+  const load = useCallback(async function loadSession(
+    next: string | null, session = { signingOut: false, denied: false },
+  ) {
+    const scope = stopRetrying(next ? session : null)
     client.setToken(next)
     setToken(next)
     if (!next) { setMe(null); return }
@@ -186,21 +195,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setOrgId((value) => value || stored)
       const wait = RETRY_MS[Math.min(retries.current, RETRY_MS.length - 1)]
       retries.current += 1
-      retryTimer.current = setTimeout(() => { if (current()) void loadSession(next) }, wait)
+      retryTimer.current = setTimeout(() => { if (current()) void loadSession(next, session) }, wait)
     }
     const deny = async () => {
-      if (!current()) return
-      // Let manual logout own cleanup unless credential removal fails.
-      if (confirmed.current?.signingOut) confirmed.current.denied = true
+      if (activeSession.current !== session || client.getToken() !== next) return
+      if (session.signingOut) session.denied = true
       else await finishDeniedSession()
     }
     try {
       check.current = checkProfile(api, scheduleRetry, () => { void deny().catch(() => {}) })
       const who = await check.current.result
       if (!current()) return
-      // Keep the generation valid for a pending denial until the next
-      // session operation. Do not issue another foreground request.
-      confirmed.current = { signingOut: false, denied: false }
       check.current = null
       if (retryTimer.current !== null) clearTimeout(retryTimer.current)
       retryTimer.current = null
@@ -212,12 +217,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       // pushes for them. Not awaited — the channels need not wait on a prompt.
       void registerForPush(api)
     } catch (err) {
+      if (sessionEnded(err)) return deny()
       if (!current()) return
       check.current = null
-      if (sessionEnded(err)) {
-        await deny()
-        return
-      }
       scheduleRetry()
     }
   }, [api, client, finishDeniedSession, stopRetrying])
@@ -232,7 +234,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const saved = client.getToken()
       if (saved && retryTimer.current) {
         retries.current = 0
-        void load(saved)
+        void load(saved, activeSession.current ?? undefined)
       } else if (saved && background) check.current?.resume()
       background = false
     })
@@ -258,16 +260,22 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   // Manual logout keeps the current account on screen until its drafts
   // are gone. A queued sign-in must observe the same cleanup failure.
-  const manualCleanup = useRef<Promise<void> | 'retry' | null>(null)
   const finishManualLogout = () => {
     if (manualCleanup.current && manualCleanup.current !== 'retry') return manualCleanup.current
-    stopRetrying()
+    const session = activeSession.current
+    if (session) session.signingOut = true
+    stopRetrying(session)
     manualCleanup.current = clearDrafts().then(() => {
+      activeSession.current = null
       manualCleanup.current = null
       client.setToken(null)
       setToken(null); setMe(null); setOrgId(null)
     }, error => {
       manualCleanup.current = 'retry'
+      if (session) {
+        session.signingOut = false
+        if (session.denied) void finishDeniedSession().catch(() => {})
+      }
       throw error
     })
     return manualCleanup.current
@@ -312,11 +320,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     },
     signOut: async () => {
       const saved = client.getToken()
-      // Cancel unfinished checks, but keep the confirmed generation eligible
-      // for a late denial until the saved credential is actually removed.
-      const session = confirmed.current
-      const scope = session ? generation.current : stopRetrying()
+      const session = activeSession.current
       if (session) session.signingOut = true
+      const scope = stopRetrying(session)
       if (deniedCleanup.current) return clearDeniedDrafts()
       try {
         // First, while the session can still say whose phone this was.
@@ -325,10 +331,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       } catch (error) {
         // A failed logout must not strand a cancelled confirmation.
         if (saved && generation.current === scope && client.getToken() === saved) {
-          if (session) {
-            session.signingOut = false
-            if (session.denied) void finishDeniedSession().catch(() => {})
-          } else if (!me) void load(saved)
+          if (session) session.signingOut = false
+          if (session?.denied) void finishDeniedSession().catch(() => {})
+          else if (!me) void load(saved, session ?? undefined)
         }
         throw error
       }

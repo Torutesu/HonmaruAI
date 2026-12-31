@@ -641,3 +641,88 @@ for (const status of [401, 409]) {
     })
   }
 }
+
+for (const status of [401, 409]) {
+  for (const timing of ['during', 'after']) {
+    test('unconfirmed ' + status + ' ' + timing + ' failed credential removal', async t => {
+      const original = Promise.withResolvers()
+      const removal = Promise.withResolvers()
+      let deletes = 0
+      const app = mount(t, n => n === 1 ? original.promise : denied(503), {
+        remove: key => { if (key === tokenKey && ++deletes === 1) return removal.promise },
+      })
+      await flush()
+      const leaving = assert.rejects(app.value.signOut(), /locked/)
+      await flush()
+      if (timing === 'during') {
+        original.resolve(denied(status))
+        await flush()
+      }
+      removal.reject(Error('locked'))
+      await leaving
+      await flush()
+      if (timing === 'after') {
+        await app.advance(3000)
+        original.resolve(denied(status))
+        await flush()
+      }
+      assert.equal(app.value.token, null)
+      assert.equal(app.store.has(tokenKey), false)
+      assert.deepEqual(app.push, [])
+    })
+
+    test('original ' + status + ' ' + timing + ' failed manual draft cleanup', async t => {
+      const original = Promise.withResolvers()
+      const cleanup = Promise.withResolvers()
+      let damaged = true
+      const app = mount(t, n => n === 1 ? original.promise : ok(n === 2 ? 'A' : 'B'), {
+        clear: () => { if (damaged) return cleanup.promise },
+      })
+      await flush()
+      app.emit('background', 'active')
+      await app.advance(100)
+      assert.equal(app.value.me.userId, 'A')
+      const leaving = assert.rejects(app.value.signOut(), /damaged/)
+      await flush()
+      if (timing === 'during') {
+        original.resolve(denied(status))
+        await flush()
+      }
+      cleanup.reject(Error('damaged'))
+      await leaving
+      if (timing === 'after') original.resolve(denied(status))
+      await flush()
+      assert.equal(app.value.me, null)
+      assert.equal(app.value.token, null)
+      await assert.rejects(app.value.signIn('B'), /damaged/)
+      assert.equal(app.store.get(tokenKey), '')
+      damaged = false
+      await app.value.signIn('B')
+      assert.equal(app.value.me.userId, 'B')
+    })
+  }
+}
+
+test('failed logout cannot publish the cancelled success or deny a new login with the same token', async t => {
+  const original = Promise.withResolvers()
+  const backup = Promise.withResolvers()
+  const app = mount(t, n => {
+    if (n === 1) return original.promise
+    if (n === 2) return backup.promise
+    return n === 3 ? denied(503) : ok('A')
+  }, { remove: key => { if (key === tokenKey) throw Error('locked') } })
+  await flush()
+  app.emit('background', 'active')
+  await app.advance(100)
+  await assert.rejects(app.value.signOut(), /locked/)
+  original.resolve(ok('A'))
+  await flush()
+  assert.equal(app.value.me, null)
+  assert.deepEqual(app.push, [])
+  await app.value.signIn('A')
+  backup.resolve(denied(401))
+  await flush()
+  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.store.get(tokenKey), 'A')
+  assert.deepEqual(app.push, ['A'])
+})
