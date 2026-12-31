@@ -1905,6 +1905,7 @@ export const ClassicList: React.FC<Props> = ({
     }
   }, [messageCache])
   useEffect(() => { messageCache.remember(messages, more) }, [messageCache, messages, more])
+  const onRoomDenied = useRef<((channel: string) => void) | null>(null)
   const denyRoom = useCallback((channel: string) => {
     if (cacheScope.current !== messageCache) return
     messageCache.forget(channel)
@@ -1917,6 +1918,7 @@ export const ClassicList: React.FC<Props> = ({
     setReplyingTo(prev => prev?.view === channel ? null : prev)
     setThreadReplying(prev => prev?.quote.source?.channel === channel ? null : prev)
     setMessages(prev => { const next = { ...prev }; delete next[channel]; return next })
+    onRoomDenied.current?.(channel)
     setMore(prev => ({ ...prev, [channel]: false }))
   }, [messageCache])
   const PAGE = 150
@@ -1947,7 +1949,6 @@ export const ClassicList: React.FC<Props> = ({
         // Keep the loaded pages if the latest page can't join them while
         // the reader is scrolled up or has moved to a different Room.
         if (returnedAt !== undefined && gap && (shownNow.current.view !== channel || !pinned.current)) return false
-        messageCache.threads.authorize(channel)
         const page = readReferences(snapshot, true)
         const hasMore = hasOlder(data, PAGE)
         if (returnedAt !== undefined) {
@@ -1963,6 +1964,7 @@ export const ClassicList: React.FC<Props> = ({
         }))
         if (!hasMore || gap || !reachesPast(had, snapshot)) setMore((prev) => ({ ...prev, [channel]: hasMore }))
         maybeNewEmoji(page.map((m) => `${m.body || ''} ${(m.reactions || []).map((r) => r.emoji).join(' ')}`).join(' '))
+        messageCache.threads.authorize(channel)
         return true
       })
       .catch(() => false) // Keep cached messages visible offline; failed loads may retry.
