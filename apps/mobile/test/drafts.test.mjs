@@ -31,10 +31,11 @@ function setup() {
 const burst = draft => Promise.all(Array.from({ length: 30 }, (_, i) =>
   draft.saveDraft('org', 'room', String(i))))
 
-test('new keys keep their first write and the last two queued edits', async () => {
+test('queued edits share confirmed index reads and preserve every write', async () => {
   const { draft, fresh, calls } = setup()
   await burst(draft)
-  assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value), ['0', '28', '29'])
+  assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value), Array.from({ length: 30 }, (_, i) => String(i)))
+  assert.equal(calls.filter(c => c.operation === 'get').length, 2)
   assert.equal(await fresh().loadDraft('org', 'room'), '29')
   calls.length = 0
   for (let i = 0; i < 30; i++) await draft.saveDraft('org', 'room', String(i))
@@ -57,7 +58,7 @@ test('an active save, another box, send and logout each end a batch', async () =
   assert.equal(await fresh().loadDraft('org', 'room'), '')
   await draft.saveDraft('org', 'room', 'after logout')
   assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value),
-    ['started', '28', '29', 'other', 'sent', 'before logout', 'during logout', 'after logout'])
+    ['started', ...Array.from({ length: 30 }, (_, i) => String(i)), 'other', 'sent', 'before logout', 'during logout', 'after logout'])
   assert.equal(await fresh().loadDraft('org', 'room'), 'after logout')
   assert.equal(await fresh().loadDraft('org', 'room', 'v2'), '')
 })
@@ -74,7 +75,7 @@ test('read outages cannot prevent a first edit or a queued save from reaching st
   }
 })
 
-test('rejected and silently dropped writes cost at most one speculative write beyond the original queue', async () => {
+test('rejected and silently dropped writes preserve the original write count', async () => {
   for (const fault of ['reject', 'drop']) for (const target of ['text', 'index']) {
     const { draft, fresh, calls, intercept } = setup()
     let faults = 0
@@ -85,7 +86,7 @@ test('rejected and silently dropped writes cost at most one speculative write be
     })
     await burst(draft)
     assert.ok(calls.filter(c => c.operation === 'get').length <= 30)
-    assert.ok(calls.filter(c => c.operation === 'set' && c.key !== indexKey).length <= 31)
+    assert.equal(calls.filter(c => c.operation === 'set' && c.key !== indexKey).length, 30)
     assert.equal(await fresh().loadDraft('org', 'room'), '29')
     await fresh().clearDrafts()
     assert.equal(await fresh().loadDraft('org', 'room'), '')
@@ -246,5 +247,39 @@ test('a read failure after the latest write never causes an older write', async 
     intercept(undefined)
     assert.equal(await fresh().loadDraft('org', 'room'), drop ? '28' : '29')
     assert.ok(later.every(value => value === '29'))
+  }
+})
+
+test('two silent drops and a failed read preserve the last accepted edit', async () => {
+  for (const store of ['chat', 'v2']) {
+    const { draft, fresh, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'seed', store)
+    let dropped = false
+    intercept((op, key, value) => {
+      if (key === indexKey) return
+      if (op === 'set' && value.length > 2) {
+        dropped = true
+        return 'drop'
+      }
+      if (op === 'get' && dropped) {
+        dropped = false
+        throw Error('busy')
+      }
+    })
+    await Promise.all(['a', 'ab', 'abc', 'abcd'].map(value => draft.saveDraft('org', 'room', value, store)))
+    intercept(undefined)
+    assert.equal(await fresh().loadDraft('org', 'room', store), 'ab')
+  }
+})
+
+test('saves during logout recheck registration so a second clear removes them', async () => {
+  for (const store of ['chat', 'v2']) for (const count of [4, 30]) {
+    const { draft, fresh, intercept } = setup()
+    intercept(() => new Promise(resolve => setImmediate(resolve)))
+    await draft.saveDraft('org', 'room', 'seed', store)
+    await Promise.all([draft.clearDrafts(), ...Array.from({ length: count },
+      (_, i) => draft.saveDraft('org', 'room', String(i), store))])
+    await draft.clearDrafts()
+    assert.equal(await fresh().loadDraft('org', 'room', store), '')
   }
 })

@@ -30,73 +30,36 @@ export async function loadDraft(orgId: string, channel: string, store: Store = '
 // One write after another, in the order they were asked for: the last
 // words typed are the ones kept.
 let line: Promise<void> = Promise.resolve()
-let pending: { key: string, edits: string[] } | undefined
-
-// Leave potentially oversized drafts in their original order so a rejected
-// edit cannot displace the last text that fit in SecureStore.
-function canCombine(text: string) {
-  if (!text || text.length > 2048) return false
-  if (text.length * 3 <= 2048) return true
-  try { return encodeURIComponent(text).replace(/%../g, 'x').length <= 2048 } catch { return false }
-}
+type Burst = { key: string, indexed: boolean }
+let pending: Burst | undefined
+let cleanups = 0
 
 export function saveDraft(orgId: string, channel: string, text: string, store: Store = 'chat'): Promise<void> {
   const key = keyOf(orgId, channel, store)
   current.set(key, text)
-  const combine = canCombine(text)
-  if (combine && pending?.key === key) {
-    pending.edits.push(text)
-    return line
-  }
-  const batch = { key, edits: [text] }
-  pending = combine ? batch : undefined
+  // Share only a confirmed index entry among consecutive waiting saves.
+  // Cleanup can remove that entry independently of the write queue.
+  if (!text || cleanups) pending = undefined
+  else if (pending?.key !== key) pending = { key, indexed: false }
+  const burst = pending
   line = line.then(() => {
-    if (pending === batch) pending = undefined
-    return write(key, batch.edits)
+    if (pending === burst) pending = undefined
+    return write(key, text, burst)
   })
   return line
 }
 
-async function write(key: string, edits: string[]): Promise<void> {
-  for (let i = 0; i < edits.length; i++) {
-    const kept = await index()
-    const text = edits[i]
-    if (!text) {
-      await SecureStore.deleteItemAsync(key).catch(() => {})
-      if (kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key))).catch(() => {})
-      return
-    }
-    // Preserve main's text-then-index ordering until a later save actually
-    // sees the key. A dropped registration leaves the next edit independent.
-    if (!kept.includes(key)) {
-      await SecureStore.setItemAsync(key, text).catch(() => {})
-      await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...kept, key])).catch(() => {})
-      continue
-    }
-    const last = edits.length - 1
-    if (edits.length - i >= 4) {
-      // Without readable storage we cannot detect a silent drop. Keep
-      // the original order instead of guessing which edit was accepted.
-      const read = () => SecureStore.getItemAsync(key).catch(() => undefined)
-      const save = async (value: string) => {
-        try { await SecureStore.setItemAsync(key, value) } catch { return false }
-        const stored = await read()
-        return stored === undefined ? undefined : stored === value
-      }
-      if (await read() !== undefined && await save(edits[last - 1]) !== false) {
-        // The predecessor is the fallback. Once the latest write starts,
-        // an uncertain result must never cause a rollback to older text.
-        if (await save(edits[last]) === false) {
-          await SecureStore.setItemAsync(key, edits[last]).catch(() => {})
-        }
-      } else {
-        for (let j = i; j <= last; j++) {
-          await SecureStore.setItemAsync(key, edits[j]).catch(() => {})
-        }
-      }
-      return
-    }
+async function write(key: string, text: string, burst?: Burst): Promise<void> {
+  if (burst?.indexed) return SecureStore.setItemAsync(key, text).catch(() => {})
+  const kept = await index()
+  if (text) {
     await SecureStore.setItemAsync(key, text).catch(() => {})
+    // A registration write can silently fail. Only trust a subsequent read.
+    if (!kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...kept, key])).catch(() => {})
+    else if (burst) burst.indexed = true
+  } else {
+    await SecureStore.deleteItemAsync(key).catch(() => {})
+    if (kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key))).catch(() => {})
   }
 }
 
@@ -104,8 +67,12 @@ async function write(key: string, edits: string[]): Promise<void> {
 export async function clearDrafts(): Promise<void> {
   current.clear()
   pending = undefined
-  // Wait for prior saves without deferring new autosaves until after logout.
-  await line
-  for (const key of await index()) await SecureStore.deleteItemAsync(key).catch(() => {})
-  await SecureStore.deleteItemAsync(INDEX_KEY).catch(() => {})
+  cleanups++
+  try {
+    await line
+    for (const key of await index()) await SecureStore.deleteItemAsync(key).catch(() => {})
+    await SecureStore.deleteItemAsync(INDEX_KEY).catch(() => {})
+  } finally {
+    cleanups--
+  }
 }
