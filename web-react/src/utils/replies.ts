@@ -143,13 +143,17 @@ export class ReferenceReads {
 
   // Losing access hides a source, but doesn't mean the author deleted it.
   // Only an authenticated read begun after denial can replace the mask.
+  hiddenSource(id: string, channel: string): ChannelMessage {
+    const mask = missingReplySource(id, channel)
+    this.hidden.add(mask)
+    return mask
+  }
+
   deny(channel: string): void {
     this.deniedAt.set(channel, ++this.sequence)
     for (const [key, source] of this.sources) {
       if (source.channel !== channel || source.deleted) continue
-      const mask = missingReplySource(source.id, channel)
-      this.hidden.add(mask)
-      this.sources.set(key, mask)
+      this.sources.set(key, this.hiddenSource(source.id, channel))
     }
   }
 
@@ -172,7 +176,11 @@ export class ReferenceReads {
       const key = `${row.channel}:${row.id}`
       const live = this.sources.get(key)
       // A refreshed quote can confirm deletion outside the newest page.
-      if (live?.deleted && !this.hidden.has(live)) return live
+      if (live?.deleted && (!this.hidden.has(live) || (this.applied.get(key) || 0) > read.sequence)) {
+        // A deleted quote has no thread metadata. The deleted starter still
+        // carries the count and timestamp needed to reach surviving replies.
+        return row.deleted && !row.parentId && row.replyCount ? row : live
+      }
       if ((this.events.get(key) || 0) <= read.sequence) return row
       return live?.deleted ? live : reconcileMessage(live, row)
     })

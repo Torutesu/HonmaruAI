@@ -270,3 +270,16 @@ it('restores authorized quotes without reviving deleted or pre-denial sources', 
   expect(reads.sources.get('b:cafe:m1')).toEqual(row)
   expect(reads.sources.get('b:cafe:deleted')?.deleted).toBe(true)
 })
+
+it('keeps surviving replies accessible and distinguishes source denial from deletion', () => {
+  const reads = new ReferenceReads()
+  const row = msg()
+  const older = reads.begin()
+  reads.apply(reads.begin(), [reads.hiddenSource(row.id, row.channel)])
+  expect(reads.protectHistory(older, [row])[0].deleted).toBe(true)
+  expect(reads.protectHistory(reads.begin(), [row])).toEqual([row])
+  reads.apply(reads.begin(), [missingReplySource(row.id, row.channel)])
+  const kept = msg({ deleted: true, body: '', replyCount: 2 })
+  expect(reads.protectHistory(reads.begin(), [kept])).toEqual([kept])
+  expect(reads.protectHistory(reads.begin(), [row])[0].deleted).toBe(true)
+})

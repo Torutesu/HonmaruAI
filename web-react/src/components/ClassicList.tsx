@@ -3151,11 +3151,13 @@ export const ClassicList: React.FC<Props> = ({
       if (!current()) return
       const data = res?.ok ? await res.json().catch(() => null) : null
       if (!current()) return
-      const missing: unknown[] = Array.isArray(data?.missingIds) ? data.missingIds : ([401, 403, 404].includes(res?.status || 0) ? batch : [])
+      const denied = [401, 403, 404, 410].includes(res?.status || 0)
+      const missing: unknown[] = denied ? batch : Array.isArray(data?.missingIds) ? data.missingIds : []
       if (!data && !missing.length) continue
       const sources: ChannelMessage[] = [
         ...(Array.isArray(data?.messages) ? data.messages : []),
-        ...missing.filter((id): id is string => typeof id === 'string' && batch.includes(id)).map((id) => missingReplySource(id, channel)),
+        ...missing.filter((id): id is string => typeof id === 'string' && batch.includes(id)).map((id) =>
+          denied ? referenceReads.current.hiddenSource(id, channel) : missingReplySource(id, channel)),
       ]
       readReferences(sources)
       void translate(channel, sources)
