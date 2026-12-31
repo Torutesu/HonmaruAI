@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import type { ChannelMessage } from '../types/card'
-import { arrive, drawUnder, echoOf, forgetOwnOutbox, isDoubleSend, isTemp, keepTemps, keptAsYours, keptUnsent, markFailed, markPending, outboxKey, provenYours, readUnsent, reconcile, refreshedReplies, refusedOutright, sendDeadline, sendTime, sharedOutboxKey, tempMessage, tempState, unsentAgain, wentAfterAll, withHeld } from './pendingSend'
+import { arrive, drawUnder, echoOf, forgetOwnOutbox, isDoubleSend, isTemp, keepTemps, keptAsYours, keptUnsent, markFailed, markPending, outboxKey, provenYours, readUnsent, reconcile, refreshedReplies, refusedOutright, readTime, sendDeadline, sendTime, sharedOutboxKey, tempMessage, tempState, unsentAgain, wentAfterAll, withHeld } from './pendingSend'
 
 const you = { name: 'Aiko', ref: 'm-aiko', avatar: null }
 const at = new Date('2026-09-30T09:00:00.000Z')
@@ -40,6 +40,14 @@ describe('a message on its way', () => {
     expect(sendTime(undefined, now)).toEqual(now)
     const ahead = [said('a', 'x', { createdAt: '2026-09-30T09:02:00.000Z' }), said('b', 'y', { createdAt: '2026-09-30T09:01:00.000Z' })]
     expect(sendTime(ahead, now).toISOString()).toBe('2026-09-30T09:02:00.001Z')
+  })
+
+  it('reads up to the newest message shown, even when this clock is behind the server’s', () => {
+    const now = new Date('2026-09-30T09:00:00.000Z')
+    expect(readTime([said('a', 'earlier', { createdAt: '2026-09-30T08:59:00.000Z' })], now)).toBe(now.toISOString())
+    expect(readTime(undefined, now)).toBe(now.toISOString())
+    const ahead = [said('a', 'x', { createdAt: '2026-09-30T09:00:03.000Z' })]
+    expect(readTime(ahead, now)).toBe('2026-09-30T09:00:03.000Z')
   })
 
   it('is sent once for a second Enter or a double tap, and again when said again on purpose', () => {

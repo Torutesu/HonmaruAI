@@ -128,7 +128,7 @@ const quietFields = (user) => ({
 });
 import { CONNECTORS, connectorById, authConfigFor, availableConnectors } from "./connectors/index.js";
 import { createConnectLink, listConnectedAccounts, executeTool } from "./composio.js";
-import { syncAll } from "./sync.js";
+import { syncAll, claimItem, releaseItem } from "./sync.js";
 import { checkAIAllowance, allowanceFor } from "./gate.js";
 import { billingStatus } from "./plans.js";
 import { complimentaryAvailable, limitRedemption, readRedemptionCode, redeemComplimentaryAccess, prepareComplimentaryDeletion } from "./complimentary.js";
@@ -3100,54 +3100,65 @@ async function handle(request, env, url, ctx) {
       if (await isIngested(env.DB, "email", message.id, githubId)) {
         return json({ status: "duplicate" });
       }
+      // Mailgun sends again when it does not hear back in time, and triage
+      // takes seconds: a second delivery arriving meanwhile passed the check
+      // above too, and the same mail became two cards, two notifications and
+      // two model calls. Only the delivery that claims it judges it.
+      const claimed = await claimItem(env.DB, "email", message.id, githubId, orgId);
+      if (!claimed) return json({ status: "duplicate" });
+      try {
+        if (await isIngested(env.DB, "email", message.id, githubId)) return json({ status: "duplicate" });
 
-      const allowance = await allowanceFor(env, orgId, { githubId: String(githubId) });
-      const provider = allowance.allowed ? await providerFor(env, orgId) : undefined;
-      const result = provider
-        ? await triageMessage(message, { provider, readerLanguage: user.locale || "en", sourceLabel: "Email" })
-        : { called: false, card: null };
-      if (result.called && allowance.metered) await allowance.consume();
-      // No call made: its place in the day goes back (gate.js).
-      await allowance.release();
-      await settleUsage(env.DB, provider, { orgId, githubId });
+        const allowance = await allowanceFor(env, orgId, { githubId: String(githubId) });
+        const provider = allowance.allowed ? await providerFor(env, orgId) : undefined;
+        const result = provider
+          ? await triageMessage(message, { provider, readerLanguage: user.locale || "en", sourceLabel: "Email" })
+          : { called: false, card: null };
+        if (result.called && allowance.metered) await allowance.consume();
+        // No call made: its place in the day goes back (gate.js).
+        await allowance.release();
+        await settleUsage(env.DB, provider, { orgId, githubId });
 
-      let cardId = null;
-      if (result.card) {
-        cardId = crypto.randomUUID();
-        const filing = await allowanceFor(env, orgId, { githubId: String(githubId) });
-        const business = await fileCardUnderBusiness(env, {
-          orgId, provider, githubId,
-          card: { ...result.card, sourceDetail: `${message.from} · ${message.subject}` },
-          allowance: filing,
+        let cardId = null;
+        if (result.card) {
+          cardId = crypto.randomUUID();
+          const filing = await allowanceFor(env, orgId, { githubId: String(githubId) });
+          const business = await fileCardUnderBusiness(env, {
+            orgId, provider, githubId,
+            card: { ...result.card, sourceDetail: `${message.from} · ${message.subject}` },
+            allowance: filing,
+          });
+          await filing.release();
+          const card = {
+            id: cardId,
+            ...(business ? { business } : {}),
+            recipientUserID: user.login,
+            senderUserID: user.login,
+            type: result.card.cardType,
+            format: "approve",
+            title: result.card.title,
+            summary: result.card.summary,
+            context: result.card.context,
+            priority: result.card.priority,
+            status: "pending",
+            createdAt: new Date().toISOString(),
+            sourceApp: "Email",
+            sourceDetail: `${message.from} · ${message.subject}`,
+          };
+          await saveCard(env.DB, orgId, card);
+          const shown = await localizeForRecipient(env, orgId, card, { payerGithubId: githubId });
+          await announceCards(env, orgId, [shown]);
+          // notifyCard never throws, and this handler has no ctx to defer with.
+          await notifyCard(env, { card: shown, kind: "created", excludeLogin: null });
+        }
+
+        await markIngested(env.DB, {
+          connector: "email", externalId: message.id, githubId, orgId, cardId,
         });
-        await filing.release();
-        const card = {
-          id: cardId,
-          ...(business ? { business } : {}),
-          recipientUserID: user.login,
-          senderUserID: user.login,
-          type: result.card.cardType,
-          format: "approve",
-          title: result.card.title,
-          summary: result.card.summary,
-          context: result.card.context,
-          priority: result.card.priority,
-          status: "pending",
-          createdAt: new Date().toISOString(),
-          sourceApp: "Email",
-          sourceDetail: `${message.from} · ${message.subject}`,
-        };
-        await saveCard(env.DB, orgId, card);
-        const shown = await localizeForRecipient(env, orgId, card, { payerGithubId: githubId });
-        await announceCards(env, orgId, [shown]);
-        // notifyCard never throws, and this handler has no ctx to defer with.
-        await notifyCard(env, { card: shown, kind: "created", excludeLogin: null });
+        return json({ status: cardId ? "card created" : "no decision needed" });
+      } finally {
+        await releaseItem(env.DB, "email", message.id, githubId, orgId);
       }
-
-      await markIngested(env.DB, {
-        connector: "email", externalId: message.id, githubId, orgId, cardId,
-      });
-      return json({ status: cardId ? "card created" : "no decision needed" });
     }
 
     // Where to send mail so it reaches you. The address carries a secret only
