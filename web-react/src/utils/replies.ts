@@ -127,6 +127,8 @@ interface ReferenceRead {
 export class ReferenceReads {
   readonly sources = new Map<string, ChannelMessage>()
   private events = new Map<string, number>()
+  private deniedAt = new Map<string, number>()
+  private hidden = new WeakSet<ChannelMessage>()
   private applied = new Map<string, number>()
   private sequence = 0
   private epoch = 0
@@ -135,12 +137,27 @@ export class ReferenceReads {
     this.sources.clear()
     this.events.clear()
     this.applied.clear()
+    this.deniedAt.clear()
     this.epoch += 1
+  }
+
+  // Losing access hides a source, but doesn't mean the author deleted it.
+  // Only an authenticated read begun after denial can replace the mask.
+  deny(channel: string): void {
+    this.deniedAt.set(channel, ++this.sequence)
+    for (const [key, source] of this.sources) {
+      if (source.channel !== channel || source.deleted) continue
+      const mask = missingReplySource(source.id, channel)
+      this.hidden.add(mask)
+      this.sources.set(key, mask)
+    }
   }
 
   receive(source: ChannelMessage): void {
     const key = `${source.channel}:${source.id}`
-    this.sources.set(key, reconcileMessage(this.sources.get(key), source))
+    const previous = this.sources.get(key)
+    if (previous && this.hidden.has(previous) && !source.deleted) return
+    this.sources.set(key, reconcileMessage(previous, source))
     this.events.set(key, ++this.sequence)
   }
 
@@ -167,7 +184,9 @@ export class ReferenceReads {
     }
     const unique = new Map(sources.map(source => [`${source.channel}:${source.id}`, source]))
     for (const [key, source] of unique) {
-      if (this.sources.get(key)?.deleted) continue
+      if ((this.deniedAt.get(source.channel) || 0) > read.sequence) continue
+      const previous = this.sources.get(key)
+      if (previous?.deleted && !this.hidden.has(previous)) continue
       if (source.deleted) {
         this.sources.set(key, source)
         this.applied.set(key, Math.max(this.applied.get(key) || 0, read.sequence))

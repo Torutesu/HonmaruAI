@@ -25,7 +25,7 @@ const room = (sessionToken: string) => <ClassicList
 
 vi.mock('./Dialog', () => ({ Dialog: ({ children }: React.PropsWithChildren) => <>{children}</> }))
 
-it.each([false, true])('rechecks an older linked reply and clears late Activity on denial (live edit %s)', async live => {
+it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second reconnect'])('rechecks an older linked reply after reconnect (%s)', async mode => {
   vi.useFakeTimers()
   const parent = message('root', 1)
   const reply = message('older', 2, { parentId: parent.id })
@@ -51,9 +51,10 @@ it.each([false, true])('rechecks an older linked reply and clears late Activity 
   const references = vi.fn().mockResolvedValueOnce(Response.json({ reference: reply }))
     .mockResolvedValueOnce(Response.json({ reference: { ...reply, body: 'updated' } }))
     .mockReturnValueOnce(pending)
+    .mockImplementation(() => new Promise<Response>(() => {}))
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.includes('/channels/activity?')) return ++activityReads < 3 ? Response.json({ items: [] }) : activity
-    if (url.includes('/channels/messages?')) return Response.json({ messages: [parent] })
+    if (url.includes('/channels/messages?')) return Response.json({ messages: [parent, message('unrelated', 3)] })
     if (url.includes('/channels/locate?')) return Response.json({ view: channel, parentId: parent.id, id: reply.id })
     if (url.includes('reference=')) return references()
     if (url.includes('/channels/thread?')) return Response.json({ parent, replies: [], more: true, nextCursor: 'earlier' })
@@ -76,10 +77,32 @@ it.each([false, true])('rechecks an older linked reply and clears late Activity 
     await reconnect()
     expect(references).toHaveBeenCalledTimes(3)
     expect(activityReads).toBe(3)
-    if (live) await act(async () => {
+    if (mode === 'second reconnect') {
+      await reconnect()
+      expect(references).toHaveBeenCalledTimes(4)
+    }
+    if (mode === 'edited' || mode === 'allowed') await act(async () => {
       window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: { ...reply, body: 'private edit', contentVersion: 2 } }))
     })
-    await act(async () => deny(new Response(null, { status: 403 })))
+    expect(JSON.stringify(tree!.toJSON())).not.toContain('private edit')
+    if (mode === 'deleted') {
+      await act(async () => deny(Response.json({ message: 'No such message.' }, { status: 404 })))
+      expect(tree!.root.findAllByProps({ id: 'msg-unrelated' })).toHaveLength(1)
+      expect(tree!.root.findByType(ThreadReferenceDialog).props.failed).toBe(true)
+      return
+    }
+    if (mode === 'allowed') {
+      await act(async () => deny(Response.json({ reference: reply })))
+      expect(tree!.root.findByType(ThreadReferenceDialog).props.message.body).toBe('private edit')
+      return
+    }
+    await act(async () => deny(mode === 'missing room'
+      ? Response.json({ message: 'No such channel.' }, { status: 404 })
+      : new Response(null, { status: 403 })))
+    if (mode === 'second reconnect') await act(async () => {
+      window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: { ...reply, body: 'private edit', contentVersion: 2 } }))
+    })
+    expect(tree!.root.findAllByProps({ id: 'msg-unrelated' })).toHaveLength(0)
     await act(async () => finishActivity(Response.json({ items: [{ type: 'reply', unread: false, message: reply }] })))
     const cache = channelMessageCache({ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'linked' })
     expect(cache.threads.get(channel, parent.id)).toBeUndefined()

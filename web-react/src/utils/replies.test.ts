@@ -253,3 +253,18 @@ describe('authoritative reference refresh ordering', () => {
     expect(reads.sources.size).toBe(0)
   })
 })
+
+it('restores authorized quotes without reviving deleted or pre-denial sources', () => {
+  const reads = new ReferenceReads()
+  const row = msg()
+  const deleted = msg({ id: 'deleted', deleted: true })
+  reads.apply(reads.begin(), [row, deleted])
+  const stale = reads.begin()
+  reads.deny(row.channel)
+  reads.receive(msg({ body: 'late edit' }))
+  reads.apply(stale, [row])
+  expect(reads.sources.get('b:cafe:m1')?.deleted).toBe(true)
+  reads.apply(reads.begin(), [row, msg({ id: deleted.id })])
+  expect(reads.sources.get('b:cafe:m1')).toEqual(row)
+  expect(reads.sources.get('b:cafe:deleted')?.deleted).toBe(true)
+})
