@@ -14,7 +14,7 @@ import * as Device from 'expo-device'
 import * as Notifications from 'expo-notifications'
 import * as SecureStore from 'expo-secure-store'
 import { Platform } from 'react-native'
-import { pushTarget, type AnyPushTarget, type Api } from '@honmaru/core'
+import { sessionEnded, pushTarget, type AnyPushTarget, type Api } from '@honmaru/core'
 import * as Application from 'expo-application'
 
 const PUSH_TOKEN_KEY = 'honmaru.pushToken'
@@ -34,11 +34,24 @@ Notifications.setNotificationHandler({
   }),
 })
 
+// Device ownership is shared by all sessions on this installation. Serialize
+// network mutations even when a caller stops waiting for the response.
+let writes = Promise.resolve()
+let generation = 0
+let closing = false
+function enqueue(write: () => Promise<void>) {
+  const result = writes.then(write)
+  writes = result.catch(() => {})
+  return result
+}
+
 /// Ask (once; after that the system remembers), fetch this phone's token and
 /// hand it to the Worker for whoever is signed in. Called on every sign-in and
 /// every launch, because Apple and Google reissue tokens. Returns the token,
 /// or null when there is none to be had.
 export async function registerForPush(api: Api): Promise<string | null> {
+  const current = ++generation
+  closing = false
   if (!Device.isDevice || (Platform.OS !== 'ios' && Platform.OS !== 'android')) return null
   try {
     if (Platform.OS === 'android') {
@@ -54,7 +67,7 @@ export async function registerForPush(api: Api): Promise<string | null> {
     if (status !== 'granted') return null
     const { data } = await Notifications.getDevicePushTokenAsync()
     if (typeof data !== 'string' || !data) return null
-    await sendToken(api, data)
+    await sendToken(api, data, current)
     return data
   } catch (err) {
     // No Firebase config in this build (google-services.json), no APNs
@@ -64,13 +77,19 @@ export async function registerForPush(api: Api): Promise<string | null> {
   }
 }
 
-async function sendToken(api: Api, deviceToken: string) {
-  await api.registerDevice({
-    deviceToken,
-    platform: Platform.OS === 'android' ? 'android' : 'ios',
-    ...(Platform.OS === 'ios' ? await iosTarget() : {}),
+async function sendToken(api: Api, deviceToken: string, current: number) {
+  const target = Platform.OS === 'ios' ? await iosTarget() : {}
+  await enqueue(async () => {
+    if (closing || generation !== current) return
+    // Never create a registration that logout cannot find.
+    await SecureStore.setItemAsync(PUSH_TOKEN_KEY, deviceToken)
+    if (closing || generation !== current) return
+    await api.registerDevice({
+      deviceToken,
+      platform: Platform.OS === 'android' ? 'android' : 'ios',
+      ...target,
+    })
   })
-  await SecureStore.setItemAsync(PUSH_TOKEN_KEY, deviceToken)
 }
 
 /// Which app this is and which APNs gateway issued its token, as the phone
@@ -86,7 +105,7 @@ async function iosTarget(): Promise<{ appId?: string; environment: 'sandbox' | '
 /// A token reissued while the app is open goes to the Worker at once.
 export function watchPushToken(api: Api): () => void {
   const sub = Notifications.addPushTokenListener(({ data }) => {
-    if (typeof data === 'string' && data) void sendToken(api, data).catch(() => {})
+    if (!closing && typeof data === 'string' && data) void sendToken(api, data, generation).catch(() => {})
   })
   return () => sub.remove()
 }
@@ -102,21 +121,36 @@ async function bounded<T>(work: Promise<T>, ms: number): Promise<T | undefined> 
 
 /// Forget this phone on the Worker, before the session that owns it ends, so
 /// the next person to sign in here is not sent the last one's messages.
-export async function unregisterPush(api: Api, onLateRemoval: () => void): Promise<void> {
+export async function unregisterPush(api: Api): Promise<void> {
+  closing = true
+  generation++
+  if (!await bounded(writes.then(() => true), 5000)) {
+    throw new Error('Push registration is still pending. Please retry sign-out.')
+  }
   // Reading the device identifier gets its own deadline. A locked store is
   // not evidence that there is no device to remove.
-  const token = await bounded(SecureStore.getItemAsync(PUSH_TOKEN_KEY), 10000)
+  const lookup = SecureStore.getItemAsync(PUSH_TOKEN_KEY).catch(async () => {
+    // A damaged local entry need not strand the user. Ask the OS directly
+    // without requesting notification permission or registering again.
+    const { data } = await Notifications.getDevicePushTokenAsync()
+    return typeof data === 'string' && data ? data : undefined
+  })
+  const token = await bounded(lookup, 10000)
   if (token === undefined) throw new Error('Could not read push registration. Please try again.')
   if (!token) return
 
-  // Aborting fetch cannot retract a DELETE already received by the Worker.
-  // Keep observing it so a late completion can repair a fresh registration.
-  const removal = api.unregisterDevice(token).then(() => true, () => false)
-  const removed = await bounded(removal, 5000)
-  if (removed === undefined) {
-    void removal.then(onLateRemoval)
-  } else if (removed) {
+  const removal = enqueue(async () => {
+    try {
+      await api.unregisterDevice(token)
+    } catch (error) {
+      // An expired credential cannot be used to remove a device.
+      if (sessionEnded(error)) return
+      throw error
+    }
     await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY).catch(() => {})
+  })
+  if (!await bounded(removal.then(() => true), 5000)) {
+    throw new Error('Push removal is still pending. Please retry sign-out.')
   }
 }
 

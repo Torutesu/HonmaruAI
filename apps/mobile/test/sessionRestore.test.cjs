@@ -31,7 +31,7 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, { fetchPlan, revision, beforeStoreRead, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
+function mount(t, { fetchPlan, revision, post, beforeStoreRead, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
   const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, 'old-device']])
   const calls = []
   const removals = []
@@ -48,9 +48,10 @@ function mount(t, { fetchPlan, revision, beforeStoreRead, readDelay = 0, initial
     '../../protocol/src/v2': compile('packages/protocol/src/v2.ts', {}, revision),
   }, revision)
   t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.endsWith('/devices') && init.method === 'POST') return post(init.headers['x-session-token'])
     if (url === 'https://synthetic.invalid/devices' && init.method === 'DELETE') {
       removals.push({ token: init.headers['x-session-token'], signal: init.signal })
-      return unregisterDevice()
+      return unregisterDevice(init.headers['x-session-token'])
     }
     assert.equal(url, 'https://synthetic.invalid/me')
     calls.push({ token: init.headers['x-session-token'], signal: init.signal })
@@ -71,12 +72,14 @@ function mount(t, { fetchPlan, revision, beforeStoreRead, readDelay = 0, initial
       store.delete(key)
     },
   }
-  const { unregisterPush } = compile('apps/mobile/src/lib/push.ts', {
+  const realPush = compile('apps/mobile/src/lib/push.ts', {
     '@honmaru/core': core,
-    'expo-device': {},
-    'expo-notifications': { setNotificationHandler() {} },
+    'expo-device': { isDevice: Boolean(post) },
+    'expo-notifications': { setNotificationHandler() {}, getPermissionsAsync: async () => ({ status: 'granted' }),
+      getDevicePushTokenAsync: async () => ({ data: 'phone' }), setNotificationChannelAsync: async () => {},
+      AndroidImportance: { HIGH: 5 } },
     'expo-secure-store': secureStore,
-    'react-native': {},
+    'react-native': { Platform: { OS: 'android' } },
     'expo-application': {},
   }, revision)
   const { SessionProvider } = compile('apps/mobile/src/lib/session.tsx', {
@@ -104,12 +107,12 @@ function mount(t, { fetchPlan, revision, beforeStoreRead, readDelay = 0, initial
     },
     'expo-constants': { default: { expoConfig: { extra: { apiBase: 'https://synthetic.invalid' } } } },
     'expo-secure-store': secureStore,
-    './push': {
+    './push': post ? realPush : {
       registerForPush: async () => {
         push.push(value.me.userId)
         store.set(pushKey, 'device-' + value.me.userId)
       },
-      unregisterPush,
+      unregisterPush: realPush.unregisterPush,
       watchPushToken: () => {},
     },
     './drafts': { clearDrafts: async () => { draftClears += 1 } },
@@ -486,26 +489,36 @@ test('Channels can retry a stalled restore without exposing the saved workspace'
   assert.equal(app.calls.length, 2)
 })
 
-test('stalled push removal cannot freeze sign-out or erase the next account registration', async t => {
+test('a stuck removal leaves logout visibly incomplete and keeps the device record', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  let finish
+  const app = mount(t, { fetchPlan: () => ok('A'), unregisterDevice: () => new Promise(() => {}) })
+  await app.confirmation
+  const leaving = assert.rejects(app.value.signOut(), /push/i)
+  await flush()
+  t.mock.timers.tick(5000)
+  await leaving
+  assert.equal(app.value.token, 'A')
+  assert.equal(app.store.get(pushKey), 'device-A')
+})
+
+test('logout waits for a dispatched registration before removing the device', async t => {
+  const posted = Promise.withResolvers()
+  let owner = null
   const app = mount(t, {
-    fetchPlan: n => n === 1 ? new Promise(() => {}) : ok('B'),
-    unregisterDevice: () => new Promise(resolve => { finish = resolve }),
+    fetchPlan: () => ok('A'),
+    post: async token => { await posted.promise; owner = token; return Response.json({ ok: true }) },
+    unregisterDevice: async () => { owner = null; return Response.json({ ok: true }) },
   })
+  app.store.delete(pushKey)
+  await app.confirmation
   await flush()
   const leaving = app.value.signOut()
   await flush()
-  t.mock.timers.tick(5000)
-  await flush()
-  assert.equal(app.value.token, null)
-  assert.equal(app.store.get(pushKey), 'old-device')
+  posted.resolve()
   await leaving
-  await app.value.signIn('B')
-  finish(Response.json({ ok: true }))
   await flush()
-  assert.equal(app.store.get(pushKey), 'device-B')
-  assert.equal(app.value.me.userId, 'B')
+  assert.equal(owner, null)
+  assert.equal(app.value.token, null)
 })
 
 test('a slow device lookup still removes the old registration before logout', async t => {
@@ -526,23 +539,32 @@ test('a slow device lookup still removes the old registration before logout', as
   assert.equal(app.value.token, null)
 })
 
-test('same-account sign-in repairs a late server deletion after the network deadline', async t => {
+test('a late deletion cannot schedule a repair after another logout and login', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  let finish
+  const delayed = Promise.withResolvers()
+  const posts = []
+  let owner
   const app = mount(t, {
-    fetchPlan: () => ok('A'),
-    unregisterDevice: () => new Promise(resolve => { finish = resolve }),
+    fetchPlan: (_, init) => ok(init.headers['x-session-token'][0]),
+    post: async token => { posts.push(token); owner = token; return Response.json({ ok: true }) },
+    unregisterDevice: async () => { await delayed.promise; owner = null; return Response.json({ ok: true }) },
   })
   await app.confirmation
-  const leaving = app.value.signOut()
+  await flush()
+  const leaving = assert.rejects(app.value.signOut(), /push/i)
   await flush()
   t.mock.timers.tick(5000)
   await leaving
-  await app.value.signIn('new-session')
-  assert.deepEqual(app.push, ['A', 'A'])
-  finish(Response.json({ ok: true }))
+  delayed.resolve()
   await flush()
-  assert.deepEqual(app.push, ['A', 'A', 'A'])
+  await app.value.signOut()
+  await app.value.signIn('A2')
+  await flush()
+  await app.value.signOut()
+  await app.value.signIn('B')
+  await flush()
+  assert.deepEqual(posts, ['A', 'A2', 'B'])
+  assert.equal(owner, 'B')
 })
 
 test('a hung push lookup keeps the token and restores confirmation on timeout', async t => {
@@ -616,4 +638,18 @@ test('failed credential rollback clears the superseded account before the next f
   assert.equal(app.value.token, null)
   assert.equal(app.value.me, null)
   assert.equal(app.store.has(tokenKey), false)
+})
+
+test('a corrupt device entry still allows removal using the native device token', async t => {
+  const app = mount(t, {
+    fetchPlan: () => ok('A'),
+    post: async () => Response.json({ ok: true }),
+    beforeStoreRead: key => { if (key === pushKey) throw Error('corrupt entry') },
+  })
+  await app.confirmation
+  await flush()
+  await app.value.signOut()
+  assert.equal(app.removals.length, 1)
+  assert.equal(app.value.token, null)
+  assert.equal(app.draftClears, 1)
 })
