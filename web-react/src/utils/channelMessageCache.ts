@@ -69,7 +69,8 @@ export class ChannelMessageCache {
   load(channel: string, fetchPage: (isCurrent: () => boolean, signal: AbortSignal) => Promise<boolean>, force = false, freshSince?: number): Promise<void> {
     this.touched.set(channel, ++this.sequence)
     const active = this.pending.get(channel)
-    if (active && (freshSince === undefined || active.started >= freshSince)) return active.task
+    // A wake can replace a refresh, but the first page has no fallback if the replacement stalls.
+    if (active && (freshSince === undefined || active.started >= freshSince || !this.messages[channel])) return active.task
     const at = this.fetched.get(channel)
     if (!force && freshSince === undefined && at !== undefined && Date.now() - at < FRESH_MS) { perfSample('open.fresh', 1); return Promise.resolve() }
     active?.controller.abort()

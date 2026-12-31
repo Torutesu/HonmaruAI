@@ -2026,7 +2026,15 @@ export const ClassicList: React.FC<Props> = ({
   /// Threads, Activity or its "replies" line.
   const readThreadPage = useCallback(async (channel: string, parentId: string, before?: string, signal?: AbortSignal) => {
     if (cacheScope.current !== messageCache) return { status: 0, data: null }
-    const readReferences = referenceRead()
+    const applyReferences = referenceRead()
+    const readReferences = (rows: ChannelMessage[]) => {
+      applyReferences(rows)
+      // Only committed pages verify replies after a failed or dismissed lookup.
+      // Drop any edits held before verification and resume live updates.
+      for (const row of rows) {
+        if (row.parentId === parentId) unverifiedReplies.delete(JSON.stringify([channel, row.id]))
+      }
+    }
     const query = new URLSearchParams({ orgId: api.orgId, channel, messageId: parentId, limit: '50' })
     if (before) query.set('before', before)
     const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders, signal })
@@ -4037,6 +4045,8 @@ export const ClassicList: React.FC<Props> = ({
       if (link) {
         // The directory picked the room. Its history can load independently
         // while the thread endpoint checks access and reads the first page.
+        // Retrying in the same room does not rerun the view effect.
+        if (messageCache.threads.isRevoked(j.view)) void loadMessages(j.view)
         const signal = link.controller.signal
         void messageCache.threads.loadForLink(j.view, parentId, before => readThreadPage(j.view, parentId, before, signal), signal).then(result => {
           if (signal.aborted || cacheScope.current !== messageCache || ask !== threadAsk.current + 1 || shownNow.current.view !== j.view) return

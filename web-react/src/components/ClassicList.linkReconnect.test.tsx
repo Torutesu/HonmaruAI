@@ -59,6 +59,7 @@ it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second recon
     if (url.includes('/channels/locate?')) return Response.json({ view: channel, parentId: parent.id, id: reply.id })
     if (url.includes('reference=')) return references()
     if (url.includes('/channels/thread?')) {
+      if (url.includes('before=')) return Response.json({ parent, replies: [reply], more: false })
       pages++
       if (pages === 3 && mode === 'deleted thread') return Response.json({ message: 'No such thread.' }, { status: 404 })
       if (pages === 3 && mode === 'thread denied') return pending
@@ -101,6 +102,18 @@ it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second recon
     if (mode === 'unavailable' || mode === 'dismissed') {
       const cache = channelMessageCache({ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'linked' })
       expect(cache.threads.get(channel, parent.id)?.replies).toEqual([])
+      if (mode === 'unavailable') act(() => tree!.root.findByType(ThreadReferenceDialog).props.onClose())
+      await act(async () => tree!.root.findAllByType('button').find(b => b.children.includes('Load older replies'))!.props.onClick())
+      expect(tree!.root.findAllByProps({ id: 'msg-older' })).toHaveLength(1)
+      expect(JSON.stringify(tree!.toJSON())).not.toContain('private edit')
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: { ...reply, body: 'verified edit', contentVersion: 3 } }))
+      })
+      expect(JSON.stringify(tree!.toJSON())).toContain('verified edit')
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: { ...reply, deleted: true, body: '', contentVersion: 4 } }))
+      })
+      expect(tree!.root.findAllByProps({ id: 'msg-older' })).toHaveLength(0)
       return
     }
     if (mode === 'deleted') {
@@ -129,6 +142,17 @@ it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second recon
     expect(JSON.stringify(tree!.toJSON())).not.toContain('private edit')
     expect(JSON.stringify(tree!.toJSON())).not.toContain('"updated"')
     expect(tree!.root.findAllByProps({ id: 'msg-thread-root' })).toHaveLength(0)
+    if (mode === 'denied') {
+      references.mockReset().mockResolvedValueOnce(Response.json({ reference: reply }))
+      await act(async () => { window.dispatchEvent(new CustomEvent('honmaru:open-message-id', { detail: reply.id })) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+      expect(tree!.root.findAllByProps({ id: 'msg-unrelated' })).toHaveLength(1)
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: message('next', 4, { parentId: parent.id }) }))
+      })
+      expect(tree!.root.findAllByProps({ id: 'msg-next' })).toHaveLength(1)
+      return
+    }
     await act(async () => { tree!.root.findByProps({ 'data-activity': '1' }).props.onClick() })
     expect(tree!.root.findAllByProps({ 'data-kind': 'reply' })).toHaveLength(0)
   } finally {
