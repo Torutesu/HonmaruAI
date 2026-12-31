@@ -24,38 +24,44 @@ export function EarlierConversation({ here, channel, name }: { here: string; cha
   // The box's draft: the conversation's, or the open thread's.
   const box = JSON.stringify([channel, threadId])
   const owner = me?.userId
-  // What was half-written here is back in the box, and kept as it changes.
-  // An edit made while storage is loading takes precedence over restoration.
-  const draftFor = useRef<{ at: string, initial: boolean, ready: boolean } | null>(null)
+  // Never let a previous channel's text become the start of a thread reply.
+  // Buffer keystrokes until this box's own saved text is available.
+  const draftFor = useRef<{ at: string, initial: boolean, ready: boolean, typed: string, saved: string } | null>(null)
   useEffect(() => {
     draftFor.current = null
+    setDraft('')
+    setAlsoChannel(false)
     if (!here || !owner) return
-    const entry = { at: JSON.stringify([owner, here, box]), initial: true, ready: false }
+    const entry = { at: JSON.stringify([owner, here, box]), initial: true, ready: false, typed: '', saved: '' }
     draftFor.current = entry
-    let live = true
     const restore = (kept: string) => {
-      if (!live || entry.ready) return
+      if (draftFor.current !== entry) return
       entry.ready = true
-      setDraft(kept)
-      setAlsoChannel(false)
+      entry.saved = kept + entry.typed
+      setDraft(entry.saved)
+      if (entry.typed) void saveDraft(here, box, entry.saved, 'v2', owner)
     }
-    // On read failure the store suppresses the initial blank save, but
-    // the box must still accept and persist the next edit.
     void loadDraft(here, box, 'v2', owner).then(restore, () => restore(''))
-    return () => { live = false }
+    return () => { draftFor.current = null }
   }, [here, box, owner])
   useEffect(() => {
     const entry = draftFor.current
     if (!here || !owner || !entry || entry.at !== JSON.stringify([owner, here, box])) return
     if (entry.initial) {
       entry.initial = false
-      if (!entry.ready) return
+      return
     }
-    entry.ready = true
+    if (!entry.ready) {
+      entry.typed = draft
+      return
+    }
+    if (entry.saved === draft) return
+    entry.saved = draft
     void saveDraft(here, box, draft, 'v2', owner)
   }, [draft, here, box, owner])
   const editDraft = (value: string) => {
-    if (draftFor.current) draftFor.current.ready = true
+    const entry = draftFor.current
+    if (entry && !entry.ready) entry.typed = value
     setDraft(value)
   }
   const shown = useMemo(() => inConversation(state.messages), [state.messages])
@@ -72,7 +78,7 @@ export function EarlierConversation({ here, channel, name }: { here: string; cha
 
   const send = () => {
     const text = draft.trim()
-    if (!text || !active.current) return
+    if (!text || !active.current || !draftFor.current?.ready) return
     const both = Boolean(threadId) && alsoChannel
     setDraft('')
     setAlsoChannel(false)

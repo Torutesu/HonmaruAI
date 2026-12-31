@@ -876,7 +876,8 @@ for (const failure of ['initial reads', 'queued reads', 'overflow lookup', 'pare
         if (failure === 'queued reads' && !i) await Promise.resolve()
       }
       await Promise.all(saves)
-      assert.ok(faults > 0)
+      if (failure === 'queued reads') assert.equal(faults, 0, 'reuse successful registration')
+      else assert.ok(faults > 0)
       intercept(undefined)
       assert.equal(await fresh().loadDraft('org', box), '29')
       assert.equal(await fresh().loadDraft('org', JSON.stringify(['bob', 'new', null])), '')
@@ -992,4 +993,75 @@ test('logout still deletes indexed text when the independent directory cannot be
   assert.ok(!disk.get(chatKey('org', box)))
   intercept(undefined)
   assert.equal(await fresh().loadDraft('org', box), '')
+})
+
+test('a cold burst keeps its ordered saves through a read outage', async () => {
+  for (const outage of [4, 6]) {
+    const { draft, fresh, intercept } = setup()
+    await draft.clearDrafts()
+    const cold = fresh()
+    const box = JSON.stringify(['alice', 'room', null])
+    let failures = 0
+    intercept(op => {
+      if (op === 'get' && failures < outage) {
+        failures++
+        throw Error('locked')
+      }
+    })
+    await Promise.all(Array.from({ length: 30 }, (_, i) => cold.saveDraft('org', box, String(i))))
+    intercept(undefined)
+    assert.equal(await fresh().loadDraft('org', box), '29')
+  }
+})
+
+test('a single edit to a restored chat survives unavailable reads', async () => {
+  const { draft, fresh, intercept } = setup()
+  const box = JSON.stringify(['alice', 'room', null])
+  await draft.saveDraft('org', box, 'old')
+  const cold = fresh()
+  assert.equal(await cold.loadDraft('org', box), 'old')
+  intercept(op => { if (op === 'get') throw Error('locked') })
+  await cold.saveDraft('org', box, 'mine')
+  intercept(undefined)
+  assert.equal(await fresh().loadDraft('org', box), 'mine')
+})
+
+test('30 spaced edits to an overflow draft use at most 30 reads', async () => {
+  const { draft, fresh, calls } = setup()
+  await draft.clearDrafts()
+  const boxes = Array.from({ length: 22 }, (_, i) => JSON.stringify(['alice', 'room-rrrrr' + i, null]))
+  for (const box of boxes) await draft.saveDraft('org', box, 'old')
+  const cold = fresh()
+  calls.length = 0
+  for (let i = 0; i < 30; i++) await cold.saveDraft('org', boxes[21], String(i))
+  assert.ok(calls.filter(call => call.operation === 'get').length <= 30)
+  assert.equal(await fresh().loadDraft('org', boxes[21]), '29')
+})
+
+test('thread typing during restore never copies the previous channel into a reply', async () => {
+  const { draft, fresh, intercept } = setup()
+  const box = JSON.stringify(['room', 'T'])
+  await draft.saveDraft('org', box, 'existing reply', 'v2', 'alice')
+  const api = fresh()
+  const hold = Promise.withResolvers()
+  intercept((op, key) => op === 'get' && key === indexKey ? hold.promise : undefined)
+  const component = readFileSync(new URL('../src/components/EarlierConversation.tsx', import.meta.url), 'utf8')
+  const code = stripTypeScriptTypes(component.slice(component.indexOf('  const draftFor'), component.indexOf('  const shown')))
+  const render = new Function('useRef', 'useEffect', 'loadDraft', 'saveDraft', 'setDraft', 'setAlsoChannel', 'here', 'box', 'owner', 'draft', code + '\nreturn editDraft')
+  const effects = []
+  const ref = { current: null }
+  let text = 'channel text'
+  const draw = () => render(() => ref, effect => effects.push(effect), api.loadDraft, api.saveDraft,
+    value => { text = value }, () => {}, 'org', box, 'alice', text)
+  const edit = draw()
+  effects[0]()
+  effects[1]()
+  assert.equal(text, '')
+  edit(text + '!')
+  draw()
+  effects.at(-1)()
+  hold.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(text, 'existing reply!')
+  assert.equal(await fresh().loadDraft('org', box, 'v2', 'alice'), text)
 })

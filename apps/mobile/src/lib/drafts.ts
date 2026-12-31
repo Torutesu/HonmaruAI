@@ -6,6 +6,9 @@ import * as SecureStore from 'expo-secure-store'
 // Some Keychain implementations reject larger drafts. Keep the latest
 // value in this session as well, including a clear following a send.
 const current = new Map<string, string>()
+// Only this serialized writer changes membership. A send or logout
+// invalidates it before later saves can reuse the same key.
+const registered = new Set<string>()
 const unreadableEarlierDrafts = new Set<string>()
 const INDEX_KEY = 'honmaru.drafts'
 // Chat boxes already include the user ID. Old v2 keys have no owner,
@@ -190,11 +193,13 @@ export async function loadDraft(orgId: string, channel: string, ...store: Store)
   }
   // A damaged index can leave items from an earlier account behind.
   const readItem = () => SecureStore.getItemAsync(key).catch(() => undefined)
+  let listedKey = false
   const readable = async () => {
     const pages = await readPages()
-    return pages.some(page => page.keys.includes(key))
-      || (!pages[0].strict && !store.length && ownedChat(channel))
-      || (await recoveryKeys()).includes(key)
+    listedKey = pages.some(page => page.keys.includes(key))
+    if (listedKey || (!pages[0].strict && !store.length && ownedChat(channel))) return true
+    listedKey = (await recoveryKeys()).includes(key)
+    return listedKey
   }
   const [listed, item] = await Promise.all([readable().catch(() => null), readItem()])
   const needsRestore = () => signOut === cleanup && !current.has(key)
@@ -210,6 +215,7 @@ export async function loadDraft(orgId: string, channel: string, ...store: Store)
     if (verified === null || (saved === undefined && retryItem)) unreadableEarlierDrafts.add(key)
     else unreadableEarlierDrafts.delete(key)
   }
+  if (listedKey) registered.add(key)
   if (!saved) return ''
   // An empty result can be saved back by the composer when it restores a draft.
   if (verified === null) throw new Error('Cannot read draft index')
@@ -217,46 +223,50 @@ export async function loadDraft(orgId: string, channel: string, ...store: Store)
 }
 
 let line: Promise<void> = Promise.resolve()
-type Snapshot = { edits: string[], done: Promise<void> }
-const pending = new Map<string, Snapshot>()
+const pending = new Map<string, string[]>()
 export function saveDraft(orgId: string, channel: string, text: string, ...store: Store): Promise<void> {
   const key = keyOf(orgId, channel, store)
   // The earlier composer can autosave its empty box after a failed restore.
   if (!text && unreadableEarlierDrafts.has(key)) return Promise.resolve()
   unreadableEarlierDrafts.delete(key)
   current.set(key, text)
-  const waiting = pending.get(key)
-  if (waiting) {
-    if (!text) waiting.edits.length = 0
-    waiting.edits.push(text)
-    // A later edit must not undo a queued clear if that edit fails to save.
-    if (!text) pending.delete(key)
-    return waiting.done
+  const edits = pending.get(key) ?? []
+  if (!text) {
+    // Sending closes the batch. Later edits cannot supersede this clear.
+    edits.length = 0
+    pending.delete(key)
+  } else {
+    pending.set(key, edits)
   }
+  const position = edits.push(text)
   const signOut = cleanup
-  const entry: Snapshot = {
-    edits: [text],
-    done: line.then(async () => {
-      if (pending.get(key) === entry) pending.delete(key)
-      // Retry before persisting new text. A later retry could erase that text.
-      if (entry.edits[0] && signOut?.retry) {
-        const retry = signOut.retry
-        signOut.retry = undefined
-        signOut.done = retry()
-        await signOut.done
-      }
-      if (!entry.edits[0]) return write(key, entry.edits, false)
-      // Coalesce only once registration succeeds. A failed first request
-      // must not consume a newer queued save. Each gets one index read.
-      const accountChat = !store.length && ownedChat(channel)
-      const prepared = await register(key, accountChat).catch(() => null)
-      if (prepared === null && entry.edits.length === 1) return
-      const indexed = prepared ?? await register(key, accountChat)
-      return write(key, entry.edits, indexed)
-    }).catch(() => {}),
-  }
-  if (text) pending.set(key, entry)
-  line = entry.done
+  // Keep main's ordered job per save. Skip a job only when an earlier
+  // one has already taken responsibility for its text.
+  line = line.then(async () => {
+    if (!edits.length) return
+    if (pending.get(key) === edits) pending.delete(key)
+    if (!edits[0]) {
+      edits.length = 0
+      registered.delete(key)
+      return write(key, [''], false)
+    }
+    if (signOut?.retry) {
+      const retry = signOut.retry
+      signOut.retry = undefined
+      signOut.done = retry()
+      await signOut.done
+    }
+    const accountChat = !store.length && ownedChat(channel)
+    const indexed = registered.has(key) || await register(key, accountChat).catch(() => null)
+    if (indexed === null) {
+      // Leave later jobs in place. The final chat save can still update
+      // the original item when directory reads are unavailable.
+      if (position === edits.length && accountChat) await write(key, edits, true)
+      return
+    }
+    registered.add(key)
+    return write(key, edits.splice(0), indexed)
+  }).catch(() => {})
   return line
 }
 
@@ -331,7 +341,10 @@ export function clearDrafts(): Promise<void> {
   current.clear()
   unreadableEarlierDrafts.clear()
   pending.clear()
-  const clear = () => clearStoredDrafts(knownKeys).catch(() => false)
+  const clear = () => {
+    registered.clear()
+    return clearStoredDrafts(knownKeys).catch(() => false)
+  }
   const signOut: DraftCleanup = {
     done: line.then(async () => {
       const revoked = await clear()
