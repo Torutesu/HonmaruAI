@@ -28,7 +28,7 @@ import {
   loadContexts, saveContext, cleanName, checkHandle, setUserName, setUserHandle, MAX_NAME_CHARS,
 } from "./db.js";
 import { enforce } from "./ratelimit.js";
-import { announceCards, evictMember, evictRoomJam, announceEvents, announceTo } from "./announce.js";
+import { announceCards, evictMember, evictRoomJam, announceEvents, announceTo, announceCardEvents } from "./announce.js";
 import { custom as customEvent } from "./agui/events.js";
 import { contextEvents } from "./agui/adapter.js";
 import { verifyMailgunWebhook, parseMailgunWebhook, inboundTokenFromAddress, userForInboundAddress, inboundAddressFor } from "./connectors/email.js";
@@ -109,7 +109,7 @@ import { connectedSources, lookupsFor, searchNotion, searchGithubIssues } from "
 import { ingestedItemForCard } from "./db.js";
 import { alert } from "./alert.js";
 import { serverText } from "./serverCopy.js";
-import { listCardEvents, listOrgEvents, appendCardEvent, withActorNames } from "./events.js";
+import { listCardEvents, listOrgEvents, appendCardEvent, withActorNames, readableEvents, cardsByIdForEvents } from "./events.js";
 import { listComments, addComment, listReactions, toggleReaction, REACTIONS, MAX_COMMENT_CHARS } from "./threads.js";
 import { useSecretKey } from "./secrets.js";
 import { useMirrorEnv } from "./store/mirror.js";
@@ -128,7 +128,7 @@ const quietFields = (user) => ({
 });
 import { CONNECTORS, connectorById, authConfigFor, availableConnectors } from "./connectors/index.js";
 import { createConnectLink, listConnectedAccounts, executeTool } from "./composio.js";
-import { syncAll } from "./sync.js";
+import { syncAll, claimItem, releaseItem } from "./sync.js";
 import { checkAIAllowance, allowanceFor } from "./gate.js";
 import { billingStatus } from "./plans.js";
 import { complimentaryAvailable, limitRedemption, readRedemptionCode, redeemComplimentaryAccess, prepareComplimentaryDeletion } from "./complimentary.js";
@@ -594,7 +594,7 @@ async function handle(request, env, url, ctx) {
     }
 
         if (url.pathname === "/auth/signup" && request.method === "POST") {
-      const limited = await enforce(env, request, "oauth/token");
+      const limited = await enforce(env, request, "oauth/token", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       // Named fields only. Spreading the body let a caller send
@@ -614,7 +614,7 @@ async function handle(request, env, url, ctx) {
     // one mails a code, one trades it for a session. Together they are the
     // only way in that needs nothing you had to have set up beforehand.
     if (url.pathname === "/auth/otp/request" && request.method === "POST") {
-      const limited = await enforce(env, request, "otp/request");
+      const limited = await enforce(env, request, "otp/request", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       const result = await requestCode(env, {
@@ -633,7 +633,7 @@ async function handle(request, env, url, ctx) {
     }
 
     if (url.pathname === "/auth/otp/verify" && request.method === "POST") {
-      const limited = await enforce(env, request, "oauth/token");
+      const limited = await enforce(env, request, "oauth/token", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       const result = await verifyCode(env, {
@@ -651,7 +651,7 @@ async function handle(request, env, url, ctx) {
     // Sign in with Apple, from the phone app (src/apple.js). Same budget as
     // the other ways of trading a credential for a session.
     if (url.pathname === "/auth/apple" && request.method === "POST") {
-      const limited = await enforce(env, request, "oauth/token");
+      const limited = await enforce(env, request, "oauth/token", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       const { signInWithApple } = await import("./apple.js");
@@ -669,7 +669,7 @@ async function handle(request, env, url, ctx) {
     }
 
     if (url.pathname === "/auth/login" && request.method === "POST") {
-      const limited = await enforce(env, request, "oauth/token");
+      const limited = await enforce(env, request, "oauth/token", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       const result = await login(env, { email: body.email, password: body.password, inviteCode: body.inviteCode });
@@ -704,7 +704,7 @@ async function handle(request, env, url, ctx) {
     // member" and not a hex string. The code is the credential, so an
     // unknown, expired or spent one is answered exactly like a guess.
     if (url.pathname === "/invites/peek" && request.method === "GET") {
-      const limited = await enforce(env, request, "invites/peek");
+      const limited = await enforce(env, request, "invites/peek", { byAddress: true });
       if (limited) return limited;
       const peek = await peekInvite(env, url.searchParams.get("code") || "");
       if (!peek) return json({ message: "That invite code is not valid." }, 404);
@@ -1881,8 +1881,9 @@ async function handle(request, env, url, ctx) {
         const isNew = !(user.login in existing);
         const context = { ...(existing[user.login] || {}), text: body.text };
         await saveContext(env.DB, orgId, user.login, context);
-        // Tell the workspace's open sockets, as the relay would have.
-        await announceEvents(env, orgId, contextEvents(user.login, context, { isNew }));
+        // Tell this person's own open sockets, as the relay does: "How I
+        // work" is theirs, never the workspace's.
+        await announceTo(env, orgId, contextEvents(user.login, context, { isNew }).map((event) => ({ to: user.login, event })));
         return json({ orgId, text: body.text });
       }
       const contexts = await loadContexts(env.DB, orgId);
@@ -2230,9 +2231,13 @@ async function handle(request, env, url, ctx) {
       const orgId = `${owner}/${repo}`;
       const denied = await requireMember(env, request, orgId);
       if (denied) return denied;
-      // A card gone leaves its history to the members, not to a guest.
-      { const card = await getCard(env.DB, orgId, cardId);
-        if (card ? await hiddenCard(env, request, orgId, card) : (await cardAccess(env, request, orgId)).guest) return json({ message: "no such card" }, 404); }
+      // A card gone is judged by its last snapshot: its history stays its
+      // readers', not every member's.
+      { const card = (await cardsByIdForEvents(env.DB, orgId, [cardId])).get(cardId);
+        if (card && await hiddenCard(env, request, orgId, card)) return json({ message: "no such card" }, 404);
+        if (!card && (await cardAccess(env, request, orgId)).guest) return json({ message: "no such card" }, 404);
+        // Nothing to judge it by: nothing of it is shown.
+        if (!card) return json({ events: [] }); }
       return json({ events: await withActorNames(env.DB, await listCardEvents(env.DB, orgId, cardId)) });
     }
     if (url.pathname === "/connectors" && request.method === "GET") {
@@ -2855,7 +2860,7 @@ async function handle(request, env, url, ctx) {
       // Everyone with the workspace open sees the comment now and the
       // card's count with it; everyone it concerns hears about it.
       after(ctx, async () => {
-        await announceEvents(env, orgId, [customEvent("comment", { cardId, comment })]);
+        await announceCardEvents(env, orgId, card, [customEvent("comment", { cardId, comment })]);
         await announceCards(env, orgId, [card], { isNew: false });
         if (!anyChannelConfigured(env)) return;
         const who = { author: user.login, name: user.name || null, text: comment.body };
@@ -2891,7 +2896,7 @@ async function handle(request, env, url, ctx) {
       const result = await toggleReaction(env.DB, { orgId, cardId, login: user.login, emoji: String(body.emoji || "") });
       if (result.error) return json({ message: result.error }, result.status || 400);
       after(ctx, async () => {
-        await announceEvents(env, orgId, [customEvent("reaction", { cardId, emoji: body.emoji, on: result.on, by: user.login, reactions: result.card.reactions })]);
+        await announceCardEvents(env, orgId, result.card, [customEvent("reaction", { cardId, emoji: body.emoji, on: result.on, by: user.login, reactions: result.card.reactions })]);
         await announceCards(env, orgId, [result.card], { isNew: false });
       });
       return json({ on: result.on, reactions: result.reactions, card: result.card });
@@ -2950,9 +2955,13 @@ async function handle(request, env, url, ctx) {
       if (!orgId) return json({ message: "orgId is required" }, 400);
       const denied = await requireMember(env, request, orgId);
       if (denied) return denied;
-      // A card gone leaves its history to the members, not to a guest.
-      { const card = await getCard(env.DB, orgId, cardId);
-        if (card ? await hiddenCard(env, request, orgId, card) : (await cardAccess(env, request, orgId)).guest) return json({ message: "no such card" }, 404); }
+      // A card gone is judged by its last snapshot: its history stays its
+      // readers', not every member's.
+      { const card = (await cardsByIdForEvents(env.DB, orgId, [cardId])).get(cardId);
+        if (card && await hiddenCard(env, request, orgId, card)) return json({ message: "no such card" }, 404);
+        if (!card && (await cardAccess(env, request, orgId)).guest) return json({ message: "no such card" }, 404);
+        // Nothing to judge it by: nothing of it is shown.
+        if (!card) return json({ events: [] }); }
       return json({ events: await withActorNames(env.DB, await listCardEvents(env.DB, orgId, cardId)) });
     }
 
@@ -3026,7 +3035,10 @@ async function handle(request, env, url, ctx) {
       // logged, each with a full card snapshot, in one response.
       const asked = Number.parseInt(url.searchParams.get("limit") || "", 10);
       const limit = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 200) : 50;
-      return json({ events: await listOrgEvents(env.DB, orgId, limit) });
+      // The workspace's log, as this person may read it: another person's
+      // mail card or a private room's card is not theirs to see here either.
+      const access = await cardAccess(env, request, orgId);
+      return json({ events: await readableEvents(env.DB, orgId, await listOrgEvents(env.DB, orgId, limit), access) });
     }
     // GitHub, reached through us. The app used to hold the access token and
     // call GitHub directly; it now holds a session and calls this, which
@@ -3088,54 +3100,65 @@ async function handle(request, env, url, ctx) {
       if (await isIngested(env.DB, "email", message.id, githubId)) {
         return json({ status: "duplicate" });
       }
+      // Mailgun sends again when it does not hear back in time, and triage
+      // takes seconds: a second delivery arriving meanwhile passed the check
+      // above too, and the same mail became two cards, two notifications and
+      // two model calls. Only the delivery that claims it judges it.
+      const claimed = await claimItem(env.DB, "email", message.id, githubId, orgId);
+      if (!claimed) return json({ status: "duplicate" });
+      try {
+        if (await isIngested(env.DB, "email", message.id, githubId)) return json({ status: "duplicate" });
 
-      const allowance = await allowanceFor(env, orgId, { githubId: String(githubId) });
-      const provider = allowance.allowed ? await providerFor(env, orgId) : undefined;
-      const result = provider
-        ? await triageMessage(message, { provider, readerLanguage: user.locale || "en", sourceLabel: "Email" })
-        : { called: false, card: null };
-      if (result.called && allowance.metered) await allowance.consume();
-      // No call made: its place in the day goes back (gate.js).
-      await allowance.release();
-      await settleUsage(env.DB, provider, { orgId, githubId });
+        const allowance = await allowanceFor(env, orgId, { githubId: String(githubId) });
+        const provider = allowance.allowed ? await providerFor(env, orgId) : undefined;
+        const result = provider
+          ? await triageMessage(message, { provider, readerLanguage: user.locale || "en", sourceLabel: "Email" })
+          : { called: false, card: null };
+        if (result.called && allowance.metered) await allowance.consume();
+        // No call made: its place in the day goes back (gate.js).
+        await allowance.release();
+        await settleUsage(env.DB, provider, { orgId, githubId });
 
-      let cardId = null;
-      if (result.card) {
-        cardId = crypto.randomUUID();
-        const filing = await allowanceFor(env, orgId, { githubId: String(githubId) });
-        const business = await fileCardUnderBusiness(env, {
-          orgId, provider, githubId,
-          card: { ...result.card, sourceDetail: `${message.from} · ${message.subject}` },
-          allowance: filing,
+        let cardId = null;
+        if (result.card) {
+          cardId = crypto.randomUUID();
+          const filing = await allowanceFor(env, orgId, { githubId: String(githubId) });
+          const business = await fileCardUnderBusiness(env, {
+            orgId, provider, githubId,
+            card: { ...result.card, sourceDetail: `${message.from} · ${message.subject}` },
+            allowance: filing,
+          });
+          await filing.release();
+          const card = {
+            id: cardId,
+            ...(business ? { business } : {}),
+            recipientUserID: user.login,
+            senderUserID: user.login,
+            type: result.card.cardType,
+            format: "approve",
+            title: result.card.title,
+            summary: result.card.summary,
+            context: result.card.context,
+            priority: result.card.priority,
+            status: "pending",
+            createdAt: new Date().toISOString(),
+            sourceApp: "Email",
+            sourceDetail: `${message.from} · ${message.subject}`,
+          };
+          await saveCard(env.DB, orgId, card);
+          const shown = await localizeForRecipient(env, orgId, card, { payerGithubId: githubId });
+          await announceCards(env, orgId, [shown]);
+          // notifyCard never throws, and this handler has no ctx to defer with.
+          await notifyCard(env, { card: shown, kind: "created", excludeLogin: null });
+        }
+
+        await markIngested(env.DB, {
+          connector: "email", externalId: message.id, githubId, orgId, cardId,
         });
-        await filing.release();
-        const card = {
-          id: cardId,
-          ...(business ? { business } : {}),
-          recipientUserID: user.login,
-          senderUserID: user.login,
-          type: result.card.cardType,
-          format: "approve",
-          title: result.card.title,
-          summary: result.card.summary,
-          context: result.card.context,
-          priority: result.card.priority,
-          status: "pending",
-          createdAt: new Date().toISOString(),
-          sourceApp: "Email",
-          sourceDetail: `${message.from} · ${message.subject}`,
-        };
-        await saveCard(env.DB, orgId, card);
-        const shown = await localizeForRecipient(env, orgId, card, { payerGithubId: githubId });
-        await announceCards(env, orgId, [shown]);
-        // notifyCard never throws, and this handler has no ctx to defer with.
-        await notifyCard(env, { card: shown, kind: "created", excludeLogin: null });
+        return json({ status: cardId ? "card created" : "no decision needed" });
+      } finally {
+        await releaseItem(env.DB, "email", message.id, githubId, orgId);
       }
-
-      await markIngested(env.DB, {
-        connector: "email", externalId: message.id, githubId, orgId, cardId,
-      });
-      return json({ status: cardId ? "card created" : "no decision needed" });
     }
 
     // Where to send mail so it reaches you. The address carries a secret only

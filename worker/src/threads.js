@@ -8,7 +8,7 @@
 // members — the routes that call this check membership first.
 
 import { listMembers } from "./team.js";
-import { getCard, saveCard } from "./db.js";
+import { getCard } from "./db.js";
 import { appendCardEvent } from "./events.js";
 
 export const MAX_COMMENT_CHARS = 2000;
@@ -147,29 +147,26 @@ export async function listReactions(db, orgId, cardId, viewerLogin) {
 
 /// The card's own summary of its thread, kept on the card so every list —
 /// the feed, the inbox, the classic list, the phone — shows "3 replies"
-/// without a second query. Written back through saveCard, so the relay's
-/// next snapshot carries it.
+/// without a second query.
+///
+/// Only those three fields, in one statement, in the database: reading the
+/// card, counting, and writing the whole card back put the copy read before
+/// a decision made meanwhile over that decision, and the card went back to
+/// pending on every device.
 async function refreshThreadSummary(db, orgId, cardId) {
-  const card = await getCard(db, orgId, cardId);
-  if (!card) return null;
-  const counts = await db
-    .prepare("SELECT COUNT(*) AS n, MAX(created_at) AS last FROM card_comments WHERE org_id = ?1 AND card_id = ?2")
-    .bind(orgId, cardId)
-    .first();
-  const { results } = await db
-    .prepare("SELECT emoji, COUNT(*) AS n FROM card_reactions WHERE org_id = ?1 AND card_id = ?2 GROUP BY emoji")
-    .bind(orgId, cardId)
-    .all();
-  const reactions = {};
-  for (const r of results || []) reactions[r.emoji] = Number(r.n);
-  const updated = {
-    ...card,
-    commentCount: Number(counts?.n || 0),
-    lastCommentAt: counts?.last || null,
-    reactions,
-  };
-  await saveCard(db, orgId, updated);
-  return updated;
+  await db
+    .prepare(
+      `UPDATE cards SET data = json_set(data,
+          '$.commentCount', (SELECT COUNT(*) FROM card_comments WHERE org_id = ?1 AND card_id = ?2),
+          '$.lastCommentAt', (SELECT MAX(created_at) FROM card_comments WHERE org_id = ?1 AND card_id = ?2),
+          '$.reactions', json((SELECT COALESCE(json_group_object(emoji, n), '{}')
+                                 FROM (SELECT emoji, COUNT(*) AS n FROM card_reactions WHERE org_id = ?1 AND card_id = ?2 GROUP BY emoji)))),
+          updated_at = ?3
+        WHERE org_id = ?1 AND card_id = ?2`
+    )
+    .bind(orgId, cardId, new Date().toISOString())
+    .run();
+  return getCard(db, orgId, cardId);
 }
 
 /// Say something under a card. Returns the comment and the card it now

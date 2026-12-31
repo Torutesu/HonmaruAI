@@ -202,6 +202,16 @@ export async function applyPolicyNow(env, orgId) {
 }
 
 /// GET/PUT /orgs/session-policy · POST /orgs/session-policy/apply ·
+/// Whether a code sent to the account's address proves it is them: the
+/// address they sign in with, or one they proved. A notification address
+/// typed into settings proves nothing — with a stolen session, it would be
+/// the thief's own inbox (PUT /me sets it, unproved).
+function codeProves(githubId, row) {
+  if (!row?.email) return false;
+  const id = String(githubId);
+  return id.startsWith("email:") || id.startsWith("sso:") || id.startsWith("scim:") || Boolean(row.email_verified_at);
+}
+
 /// POST /auth/reauth/start · POST /auth/reauth
 export async function handlePolicy(request, env, url) {
   const path = url.pathname;
@@ -214,9 +224,9 @@ export async function handlePolicy(request, env, url) {
   // Proving it is you again, without signing out: a code to your email, or
   // your password. An account with neither signs in again instead.
   if (path === "/auth/reauth/start" && request.method === "POST") {
-    const row = await env.DB.prepare("SELECT email, password_hash FROM users WHERE github_id = ?1").bind(String(session.github_id)).first();
+    const row = await env.DB.prepare("SELECT email, email_verified_at, password_hash FROM users WHERE github_id = ?1").bind(String(session.github_id)).first();
     const { isMailConfigured } = await import("./mailer.js");
-    if (row?.email && isMailConfigured(env)) {
+    if (codeProves(session.github_id, row) && isMailConfigured(env)) {
       const { requestCode } = await import("./otp.js");
       const sent = await requestCode(env, { email: row.email, locale: user?.locale });
       if (sent.error && sent.status !== 429) return json({ message: sent.error }, sent.status || 400);
@@ -227,9 +237,9 @@ export async function handlePolicy(request, env, url) {
   }
   if (path === "/auth/reauth" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
-    const row = await env.DB.prepare("SELECT email, password_hash, password_salt FROM users WHERE github_id = ?1").bind(String(session.github_id)).first();
+    const row = await env.DB.prepare("SELECT email, email_verified_at, password_hash, password_salt FROM users WHERE github_id = ?1").bind(String(session.github_id)).first();
     let ok = false;
-    if (typeof body.code === "string" && row?.email) {
+    if (typeof body.code === "string" && codeProves(session.github_id, row)) {
       const { consumeCode } = await import("./otp.js");
       const spent = await consumeCode(env, row.email.trim().toLowerCase(), body.code);
       if (spent.error) return json({ message: spent.error }, spent.status || 400);

@@ -199,3 +199,38 @@ test("one @mention names the recipient of an instruction", async () => {
   const bad = await post("/ai/route", toru, { text: "@Nobody approve it", orgId: ORG, mentions: ["not-a-ref"] });
   expect(bad.status).toBe(400);
 });
+
+test("a comment or a reaction made while the card is decided does not put it back to pending", async () => {
+  const { saveCard, getCard } = await import("../src/db.js");
+  const { addComment, toggleReaction } = await import("../src/threads.js");
+  // The decision lands between the thread's read and its write, as it does
+  // when the recipient approves while a comment is being saved.
+  const racing = (when) => {
+    let fired = false;
+    return new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "prepare") return (sql) => {
+          if (!fired && when(sql)) {
+            fired = true;
+            const decideFirst = (method) => async function () {
+              const card = await getCard(env.DB, ORG, "c1");
+              await saveCard(env.DB, ORG, { ...card, status: "approved", decision: { action: "approve", decidedAt: "2026-09-21T00:00:00Z" } });
+              return target.prepare(sql).bind(...this.args)[method]();
+            };
+            return { bind: (...args) => ({ args, run: decideFirst("run"), first: decideFirst("first"), all: decideFirst("all") }) };
+          }
+          return target.prepare(sql);
+        };
+        const value = target[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+  const out = await addComment(racing((sql) => sql.includes("card_reactions")), { orgId: ORG, cardId: "c1", authorLogin: "u:toru@x.jp", body: "Looks fine" });
+  expect(out.card).toMatchObject({ status: "approved", commentCount: 1 });
+  expect((await getCard(env.DB, ORG, "c1")).status).toBe("approved");
+
+  await saveCard(env.DB, ORG, { ...(await getCard(env.DB, ORG, "c1")), status: "pending", decision: undefined });
+  const liked = await toggleReaction(racing((sql) => sql.includes("card_reactions") && /COUNT|json_group_object/.test(sql)), { orgId: ORG, cardId: "c1", login: "u:mika@x.jp", emoji: "👍" });
+  expect(liked.card).toMatchObject({ status: "approved", commentCount: 1, reactions: { "👍": 1 } });
+});

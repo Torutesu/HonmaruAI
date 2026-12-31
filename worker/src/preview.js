@@ -4,7 +4,7 @@
 /// from their oEmbed; a post on X from FxTwitter. Kept a day in the cache,
 /// so a link said in a busy channel is read once.
 
-import { isPublicUrl, classifyLink, publicFetch } from "./links.js";
+import { isPublicUrl, classifyLink, publicFetch, readTextPrefix } from "./links.js";
 
 const TIMEOUT_MS = 6000;
 const MAX_HTML = 400_000;
@@ -48,7 +48,9 @@ const absolute = (value, base) => {
   if (!value) return null;
   try {
     const u = new URL(value, base);
-    return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : null;
+    // Every viewer's browser fetches the picture: an address inside
+    // someone's network is not one to send them to.
+    return isPublicUrl(u.toString()) ? u.toString() : null;
   } catch { return null; }
 };
 
@@ -59,7 +61,7 @@ async function pageCard(url) {
     ({ res, url: finalUrl } = await publicFetch(url, { headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml" }, signal: AbortSignal.timeout(TIMEOUT_MS) }));
   } catch { return null; }
   if (!res.ok || !/html/i.test(res.headers.get("content-type") || "")) return null;
-  const html = (await res.text()).slice(0, MAX_HTML);
+  const html = await readTextPrefix(res, MAX_HTML);
   const m = metaOf(html);
   const title = m["og:title"] || m["twitter:title"] || m.__title;
   if (!title) return null;

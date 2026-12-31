@@ -181,3 +181,18 @@ test("GET /connectors/email/address tells a signed-in user where to send mail", 
   expect(res.status).toBe(200);
   expect((await res.json()).address).toBe(INBOUND_ADDR);
 });
+
+test("the same message delivered again while the first is still being read makes one card", async () => {
+  fetchMock.get("https://api.openai.com").intercept({ path: "/v1/chat/completions", method: "POST" })
+    .reply(200, () => {
+      return { choices: [{ message: { content: JSON.stringify({ needsDecision: true, cardType: "approval", title: "Approve invoice 42", summary: "s", context: "c", priority: "high" }) } }] };
+    }).delay(50).persist();
+  const id = "<overlap@acme.com>";
+  const [a, b] = await Promise.all([post({ "Message-Id": id }), post({ "Message-Id": id })]);
+  const statuses = [(await a.json()).status, (await b.json()).status].sort();
+  expect(statuses).toEqual(["card created", "duplicate"]);
+  const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM cards WHERE org_id = 'acme/web'").first();
+  expect(n).toBe(1);
+  fetchMock.deactivate();
+  fetchMock.activate();
+});

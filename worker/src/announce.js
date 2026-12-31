@@ -37,6 +37,26 @@ export async function announceEvents(env, orgId, events, { strict = false } = {}
   }
 }
 
+/// Events about one card, for the people who may read that card: its two
+/// people for a personal card, a private room's members for one filed
+/// there, everyone otherwise (relay.js broadcastCard). A comment or a
+/// reaction says as much as the card does.
+export async function announceCardEvents(env, orgId, card, events) {
+  if (!card?.id || !events?.length || !env.ORG_RELAY) return { announced: 0 };
+  try {
+    const stub = env.ORG_RELAY.get(env.ORG_RELAY.idFromName(orgId));
+    await stub.fetch(`https://relay.internal${EVENTS_PATH}?orgId=${encodeURIComponent(orgId)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cardEvents: [{ card, events }] }),
+    });
+    return { announced: events.length };
+  } catch (err) {
+    console.error("card event announce failed", err?.message || err);
+    return { announced: 0, error: err?.message || String(err) };
+  }
+}
+
 /// Events for named people in one workspace, each their own: `[{ to: login, event }]`.
 export async function announceTo(env, orgId, deliveries, { strict = false, timeoutMs = strict ? 10000 : null } = {}) {
   if (!deliveries?.length || !env.ORG_RELAY) return { announced: 0 };

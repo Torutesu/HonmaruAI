@@ -655,11 +655,11 @@ export async function referenceMessages(db, orgId, key, ids) {
     FROM channel_messages m
     LEFT JOIN users u ON u.login = m.author_login
     LEFT JOIN channel_thread_details td ON td.org_id = m.org_id AND td.message_id = m.id
-    WHERE m.org_id = ?1 AND m.channel = ?2 AND m.id IN (${ids.map((_, i) => `?${i + 3}`).join(",")})
+    WHERE m.org_id = ?1 AND m.channel = ?2 AND m.id IN (SELECT value FROM json_each(?3))
       AND (m.deleted_at IS NOT NULL OR m.parent_id IS NULL OR EXISTS (
         SELECT 1 FROM channel_messages root WHERE root.org_id = m.org_id AND root.channel = m.channel
           AND root.id = m.parent_id AND root.parent_id IS NULL AND (root.deleted_at IS NULL OR root.keep_replies = 1)))`)
-    .bind(orgId, key, ...ids).all();
+    .bind(orgId, key, JSON.stringify(ids)).all();
   return results;
 }
 
@@ -1001,11 +1001,10 @@ export async function readThreadsSeenInActivity(db, orgId, login, keys) {
   const ids = [...new Set(keys.filter((k) => k.startsWith("m:")).map((k) => k.slice(2)))];
   if (!ids.length) return [];
   // Only replies this person can read: a name sent here moves nothing else.
-  const marks = ids.map((_, i) => `?${i + 3}`).join(", ");
   const { results } = await db.prepare(
     `SELECT m.parent_id AS parent_id, MAX(m.created_at) AS at FROM channel_messages m
-      WHERE m.org_id = ?1 AND ${VISIBLE} AND m.id IN (${marks}) AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL GROUP BY m.parent_id`
-  ).bind(orgId, login, ...ids).all();
+      WHERE m.org_id = ?1 AND ${VISIBLE} AND m.id IN (SELECT value FROM json_each(?3)) AND m.parent_id IS NOT NULL AND m.deleted_at IS NULL GROUP BY m.parent_id`
+  ).bind(orgId, login, JSON.stringify(ids)).all();
   const out = [];
   for (const r of results || []) {
     const state = await markRead(db, orgId, login, `t:${r.parent_id}`, r.at, true);

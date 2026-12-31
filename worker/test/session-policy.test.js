@@ -141,3 +141,28 @@ test("a workspace can ask it of its admins too", async () => {
   const again = await call("/members/role", fresh, { method: "PUT", body: { orgId: ORG, ref: await memberRef(ORG, "7503"), role: "guest", channels: [] } });
   expect(again.status).not.toBe(401);
 });
+
+test("a notification address typed into settings is not a way to prove it is you", async () => {
+  const { fetchMock } = await import("./helpers/fetch-mock.js");
+  fetchMock.activate();
+  const mailed = [];
+  fetchMock.get("https://api.resend.com").intercept({ path: "/emails", method: "POST" })
+    .reply(200, (opts) => { mailed.push(JSON.parse(opts.body)); return { id: "queued" }; }).persist();
+  const mail = { ...env, RESEND_API_KEY: "re_test", NOTIFY_EMAIL_FROM: "Honmaru <no-reply@x.jp>" };
+  const as = (path, body, method = "POST") => worker.fetch(new Request(`https://example.com${path}`, {
+    method, headers: { "content-type": "application/json", "x-session-token": owner }, body: JSON.stringify(body),
+  }), mail, ctx);
+  try {
+    // Someone holding this GitHub account's session points its email at their own inbox…
+    expect((await as("/me", { email: "thief@evil.example" }, "PUT")).status).toBe(200);
+    // …and is not mailed a code that would count as the owner proving it is them.
+    expect((await (await as("/auth/reauth/start", {})).json()).method).toBe("sign_in_again");
+    expect(mailed).toEqual([]);
+    expect((await as("/auth/reauth", { code: "123456" })).status).toBe(400);
+    // A proved address still works.
+    await env.DB.prepare("UPDATE users SET email_verified_at = '2026-01-01' WHERE github_id = '7501'").run();
+    expect((await (await as("/auth/reauth/start", {})).json()).method).toBe("email_code");
+  } finally {
+    fetchMock.deactivate();
+  }
+});

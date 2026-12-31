@@ -121,8 +121,13 @@ export class WebSocketClient {
         this.stopHeartbeat()
         this.ws = ws
 
+        // Every handler answers only for the socket that is current. One that
+        // was given up on (the heartbeat dropped it, or connect() was called
+        // again) can still open, speak or close long after: its late close
+        // used to stop the live socket's heartbeat and dial a third, leaving
+        // two open and every event handled twice.
         ws.onopen = () => {
-          if (this.ws !== ws) return
+          if (this.ws !== ws) { try { ws.close() } catch { /* gone */ } resolve(); return }
           this.startHeartbeat(ws)
           try {
             const joinPayload = {
@@ -266,10 +271,15 @@ export class WebSocketClient {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
-    const ws = this.ws
-    this.ws = null
-    this.joined = false
-    ws?.close()
+    if (this.ws) {
+      // Let go first: its close, whenever the browser delivers it, is no
+      // longer this client's to act on.
+      const ws = this.ws
+      this.ws = null
+      this.joined = false
+      try { ws.close() } catch { /* already gone */ }
+      this.onConnectionChange?.(false)
+    }
   }
 
   /// Now, by the relay's clock.

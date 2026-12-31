@@ -1,6 +1,6 @@
 import { fetchMock } from "./helpers/fetch-mock.js";
 import { beforeEach, afterEach, expect, test } from "vitest";
-import { linksIn, isPublicUrl, classifyLink, pickTrack, transcriptText, readLink, readLinks, linksBlock, supadataTranscript } from "../src/links.js";
+import { linksIn, isPublicUrl, classifyLink, pickTrack, transcriptText, readLink, readLinks, linksBlock, supadataTranscript, readTextPrefix, sendableToReader } from "../src/links.js";
 
 beforeEach(() => fetchMock.activate());
 afterEach(() => fetchMock.assertNoPendingInterceptors());
@@ -192,4 +192,22 @@ test("public fetch strips credentials when a redirect changes origin", async () 
   });
   expect(res.status).toBe(200);
   expect(url).toBe("https://target.example.net/final");
+});
+
+test("a page that never stops sending is read only up to the limit", async () => {
+  let pulled = 0;
+  const endless = new ReadableStream({ pull(c) { pulled += 1; c.enqueue(new TextEncoder().encode("a".repeat(64 * 1024))); } });
+  const text = await readTextPrefix(new Response(endless, { headers: { "content-type": "text/html" } }), 200_000);
+  expect(text.length).toBe(200_000);
+  expect(pulled).toBeLessThan(10);
+});
+
+test("a link that is its own key is not handed to an outside reader", () => {
+  expect(sendableToReader("https://example.com/post?id=3")).toBe(true);
+  for (const url of [
+    "https://app.honmaruai.com/#/join?code=abc",
+    "https://tiktokforwork.torubj0904.workers.dev/files/f_1?e=1&s=abc",
+    "https://bucket.s3.amazonaws.com/x?X-Amz-Signature=abc",
+    "https://example.com/reset?token=abc",
+  ]) expect(sendableToReader(url)).toBe(false);
 });

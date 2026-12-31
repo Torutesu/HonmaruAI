@@ -55,14 +55,23 @@ function offsetMinutes(date, tz) {
   return Math.round((asUtc - Math.floor(date.getTime() / 60000) * 60000) / 60000);
 }
 
-/// The instant a wall-clock time in `tz` names. Resolved twice, because the
-/// offset at the guess can differ from the offset at the answer across a
-/// daylight-saving change.
+/// The instant a wall-clock time in `tz` names. Tried with the offset in
+/// force the day before and the day after, so a daylight-saving change in
+/// between is answered either way:
+/// - a time that happens twice (the hour clocks go back) is its first;
+/// - a time that never happens (the hour clocks skip) is as far past the
+///   skip as it was meant to be past the hour before: 02:30 on the day New
+///   York springs forward is 03:30, not 01:30, an hour early.
 export function zonedTime({ year, month, day, hour, minute }, tz) {
   const naive = Date.UTC(year, month - 1, day, hour, minute);
-  let guess = naive - offsetMinutes(new Date(naive), tz) * 60000;
-  guess = naive - offsetMinutes(new Date(guess), tz) * 60000;
-  return new Date(guess);
+  const before = naive - offsetMinutes(new Date(naive - 86400000), tz) * 60000;
+  const after = naive - offsetMinutes(new Date(naive + 86400000), tz) * 60000;
+  const names = (t) => {
+    const p = zonedParts(new Date(t), tz);
+    return p.year === year && p.month === month && p.day === day && p.hour === hour && p.minute === minute;
+  };
+  const real = [before, after].filter(names);
+  return new Date(real.length ? Math.min(...real) : before);
 }
 
 function daysInMonth(year, month) {
