@@ -962,6 +962,9 @@ export const ClassicList: React.FC<Props> = ({
   const linkedRoute = useRef<string|null>(null)
   const localThreadRoute = useRef<{hash:string;client:unknown}|null>(null)
   const pendingLinkedThread = useRef<{view:string;id:string}|null>(null)
+  // Dialog lifetime and access are independent. Closing a dialog, retrying
+  // or getting a transient error cannot authorize an unseen reply.
+  const unverifiedReplies = useMemo(() => new Map<string, ChannelMessage | undefined>(), [messageCache])
   const messageLink = useRef<MessageLink | null>(null)
   const cancelMessageLink = () => {
     const link = messageLink.current
@@ -2021,9 +2024,6 @@ export const ClassicList: React.FC<Props> = ({
   }, [view, loadMessages])
   /// A thread's replies, the same way: kept for when it is opened, from
   /// Threads, Activity or its "replies" line.
-  // Dialog lifetime and access are independent. Closing a dialog, retrying
-  // or getting a transient error cannot authorize an unseen reply.
-  const unverifiedReplies = useMemo(() => new Map<string, ChannelMessage | undefined>(), [messageCache])
   const readThreadPage = useCallback(async (channel: string, parentId: string, before?: string, signal?: AbortSignal) => {
     if (cacheScope.current !== messageCache) return { status: 0, data: null }
     const readReferences = referenceRead()
