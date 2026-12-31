@@ -30,6 +30,7 @@ type Page = { id: string, keys: string[], next?: string, strict?: boolean }
 let recovery: Promise<boolean> | undefined
 let checkedCleanup = false
 const legacyKeys = new Set<string>()
+const isUnowned = (key: string) => key.startsWith('honmaru.draft.') && key.includes('_7c')
 
 async function readPages(resume = true): Promise<Page[]> {
   const pages: Page[] = []
@@ -43,7 +44,7 @@ async function readPages(resume = true): Promise<Page[]> {
       && (key.startsWith('honmaru.draft.') || key.startsWith('honmaru.earlier.'))
       && !/[^A-Za-z0-9._-]/.test(key))
     for (const key of keys) {
-      if (key.startsWith('honmaru.draft.') && key.includes('_7c')) legacyKeys.add(key)
+      if (isUnowned(key)) legacyKeys.add(key)
     }
     const next = items.includes(pageKey(n + 1)) ? pageKey(n + 1) : undefined
     // Older clients may leave no index or [] after sending all listed chats.
@@ -87,24 +88,30 @@ async function index(): Promise<string[]> {
   return (await readPages()).flatMap(page => page.keys)
 }
 
-async function verifiedWrite(id: string, value: string) {
-  const attempt = async () => {
+async function verifiedWrite(id: string, value: string, registration = false) {
+  const attempt = async (last: boolean) => {
     await SecureStore.setItemAsync(id, value)
-    if (await SecureStore.getItemAsync(id) !== value) throw new Error('Draft index write failed')
+    const stored = await SecureStore.getItemAsync(id).catch(error => {
+      // A completed registration can still accept the text if only its
+      // read-back failed. Never publish an unverified child or assume logout.
+      if (last && registration) return undefined
+      throw error
+    })
+    if (stored !== undefined && stored !== value) throw new Error('Draft index write failed')
   }
-  await attempt().catch(attempt)
+  await attempt(false).catch(() => attempt(true))
 }
 
-function storePage(page: Page, keys: string[]) {
+function storePage(page: Page, keys: string[], registration = false) {
   const items = [...keys]
   if (page.strict) items.push(STRICT)
   if (page.next) items.push(page.next)
-  return verifiedWrite(page.id, JSON.stringify(items))
+  return verifiedWrite(page.id, JSON.stringify(items), registration)
 }
 
-async function addKey(pages: Page[], key: string) {
+async function addKey(pages: Page[], key: string, canRecover: boolean) {
   const room = pages.slice().reverse().find(page => JSON.stringify([...page.keys, key]).length <= 1980)
-  if (room) return storePage(room, [...room.keys, key])
+  if (room) return storePage(room, [...room.keys, key], true)
 
   // Old roots can be too full even for a link. Copy the overflow first,
   // then switch the parent in one write, leaving the original intact on failure.
@@ -112,7 +119,14 @@ async function addKey(pages: Page[], key: string) {
   const next = pageKey(pages.length)
   const kept = [...last.keys]
   const overflow = [key]
-  while (kept.length && JSON.stringify(kept).length > 1980) overflow.push(kept.pop()!)
+  // Rollback clients clear only the root on logout. Never move an
+  // unowned conversation out of their reach to make room for a link.
+  while (JSON.stringify([...kept, ...(last.strict ? [STRICT] : []), next]).length > 2048) {
+    const movable = kept.findIndex(item => !isUnowned(item))
+    if (movable < 0 && canRecover) return
+    if (movable < 0) throw new Error('No space for draft page link')
+    overflow.push(...kept.splice(movable, 1))
+  }
   if (JSON.stringify(overflow).length > 2048) {
     const tail = pageKey(pages.length + 1)
     await storePage({ id: tail, keys: overflow.slice(1) }, overflow.slice(1))
@@ -120,7 +134,7 @@ async function addKey(pages: Page[], key: string) {
   } else {
     await storePage({ id: next, keys: overflow }, overflow)
   }
-  await storePage({ ...last, next }, kept)
+  await storePage({ ...last, next }, kept, true)
 }
 
 type DraftCleanup = { done: Promise<boolean>, retry?: () => Promise<boolean> }
@@ -192,7 +206,7 @@ export function saveDraft(orgId: string, channel: string, text: string, ...store
         signOut.done = retry()
         await signOut.done
       }
-      return write(key, entry.edits)
+      return write(key, entry.edits, !store.length && ownedChat(channel))
     }).catch(() => {}),
   }
   if (text) pending.set(key, entry)
@@ -200,7 +214,7 @@ export function saveDraft(orgId: string, channel: string, text: string, ...store
   return line
 }
 
-async function write(key: string, edits: string[]): Promise<void> {
+async function write(key: string, edits: string[], accountChat: boolean): Promise<void> {
   if (edits[0]) {
     const pages = await readPages().catch(() => readPages())
     const indexed = pages.some(page => page.keys.includes(key))
@@ -211,7 +225,7 @@ async function write(key: string, edits: string[]): Promise<void> {
         const readOld = () => SecureStore.getItemAsync(key)
         if (await readOld().catch(readOld)) await verifiedWrite(key, '')
       }
-      await addKey(pages, key)
+      await addKey(pages, key, accountChat && !pages[0].strict)
     }
     // Usually one write. If the newest text exceeds the native limit,
     // walk back to the latest accepted edit without changing the live box.

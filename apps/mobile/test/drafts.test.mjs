@@ -723,3 +723,61 @@ test('interruption immediately after the first text write preserves the burst', 
     assert.equal(await fresh().loadDraft('org', box), '29')
   }
 })
+
+test('rollback logout can still find every indexed unowned draft after paging', async () => {
+  for (const bytes of [1995, 2048]) {
+    const { draft, fresh, disk, intercept } = setup()
+    const old = 'honmaru.draft.org_7cgeneral'
+    const boxes = Array.from({ length: 14 }, (_, i) => JSON.stringify(['A', 'room-' + 'r'.repeat(14) + i, null]))
+    const keys = boxes.map(box => chatKey('org', box))
+    const padding = bytes - JSON.stringify([...keys, old]).length
+    boxes[0] = JSON.stringify(['A', 'room-' + 'r'.repeat(14 + padding) + '0', null])
+    keys[0] = chatKey('org', boxes[0])
+    disk.set(indexKey, JSON.stringify([...keys, old]))
+    assert.equal(disk.get(indexKey).length, bytes)
+    disk.set(old, 'private')
+    for (const key of keys) disk.set(key, 'kept')
+    intercept((op, id, value) => {
+      if (op === 'set' && Buffer.byteLength(value) > 2048) throw Error('too large')
+    })
+    await draft.saveDraft('org', 'next', 'new')
+    assert.equal(await fresh().loadDraft('org', 'next'), 'new')
+    for (const box of boxes) assert.equal(await fresh().loadDraft('org', box), 'kept')
+    // The old client only deletes keys listed directly in the root.
+    for (const key of JSON.parse(disk.get(indexKey))) disk.delete(key)
+    assert.equal(disk.has(old), false)
+  }
+})
+
+test('unreadable index verification cannot discard the first burst', async () => {
+  for (const afterLogout of [false, true]) {
+    const { draft, fresh, disk, intercept } = setup()
+    if (afterLogout) await draft.clearDrafts()
+    const box = JSON.stringify(['alice', 'room', null])
+    let failures = 0
+    intercept((op, key) => {
+      if (op === 'get' && key === indexKey && disk.get(key)?.includes(chatKey('org', box))) {
+        failures++
+        throw Error('read unavailable')
+      }
+    })
+    await Promise.all(Array.from({ length: 30 }, (_, i) => draft.saveDraft('org', box, String(i))))
+    intercept(undefined)
+    assert.equal(failures, 2)
+    assert.equal(await fresh().loadDraft('org', box), '29')
+  }
+})
+
+test('an entirely unowned full root stays intact while owned chat uses overflow recovery', async () => {
+  const { draft, disk, fresh } = setup()
+  const old = 'honmaru.draft.org_7c'.padEnd(2044, 'x')
+  disk.set(old, 'private')
+  disk.set(indexKey, JSON.stringify([old]))
+  const box = JSON.stringify(['alice', 'room', null])
+  await draft.saveDraft('org', box, 'mine')
+  assert.equal(await fresh().loadDraft('org', box), 'mine')
+  assert.deepEqual(JSON.parse(disk.get(indexKey)), [old])
+  await draft.clearDrafts()
+  assert.equal(await fresh().loadDraft('org', box), '')
+  assert.equal(disk.has(old), false)
+})
