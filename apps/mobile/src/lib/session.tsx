@@ -123,9 +123,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const retries = useRef(0)
   const generation = useRef(0)
+  const confirmed = useRef<{ signingOut: boolean; denied: boolean } | null>(null)
   const check = useRef<ReturnType<typeof checkProfile> | null>(null)
   const stopRetrying = useCallback(() => {
     generation.current++
+    confirmed.current = null
     check.current?.cancel()
     check.current = null
     if (retryTimer.current) clearTimeout(retryTimer.current)
@@ -187,7 +189,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       retryTimer.current = setTimeout(() => { if (current()) void loadSession(next) }, wait)
     }
     const deny = async () => {
-      if (current()) await finishDeniedSession()
+      if (!current()) return
+      // Let manual logout own cleanup unless credential removal fails.
+      if (confirmed.current?.signingOut) confirmed.current.denied = true
+      else await finishDeniedSession()
     }
     try {
       check.current = checkProfile(api, scheduleRetry, () => { void deny().catch(() => {}) })
@@ -195,6 +200,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (!current()) return
       // Keep the generation valid for a pending denial until the next
       // session operation. Do not issue another foreground request.
+      confirmed.current = { signingOut: false, denied: false }
       check.current = null
       if (retryTimer.current !== null) clearTimeout(retryTimer.current)
       retryTimer.current = null
@@ -306,7 +312,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     },
     signOut: async () => {
       const saved = client.getToken()
-      const scope = stopRetrying()
+      // Cancel unfinished checks, but keep the confirmed generation eligible
+      // for a late denial until the saved credential is actually removed.
+      const session = confirmed.current
+      const scope = session ? generation.current : stopRetrying()
+      if (session) session.signingOut = true
       if (deniedCleanup.current) return clearDeniedDrafts()
       try {
         // First, while the session can still say whose phone this was.
@@ -314,7 +324,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         await SecureStore.deleteItemAsync(TOKEN_KEY)
       } catch (error) {
         // A failed logout must not strand a cancelled confirmation.
-        if (!me && saved && generation.current === scope && client.getToken() === saved) void load(saved)
+        if (saved && generation.current === scope && client.getToken() === saved) {
+          if (session) {
+            session.signingOut = false
+            if (session.denied) void finishDeniedSession().catch(() => {})
+          } else if (!me) void load(saved)
+        }
         throw error
       }
       // A failed workspace removal must still attempt draft cleanup.

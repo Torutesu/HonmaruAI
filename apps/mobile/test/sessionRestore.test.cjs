@@ -602,3 +602,42 @@ test('sign-out cancels a queued replacement without removing the marker early', 
   assert.equal(app.store.has(tokenKey), false)
   assert.deepEqual(app.calls, [])
 })
+
+for (const status of [401, 409]) {
+  for (const timing of ['during', 'after', 'successful', 'replacement']) {
+    test('original ' + status + ' after backup success, logout ' + timing, async t => {
+      const original = Promise.withResolvers()
+      const removal = Promise.withResolvers()
+      let deletes = 0
+      let clears = 0
+      const app = mount(t, n => n === 1 ? original.promise : ok(n === 2 ? 'A' : 'B'), {
+        remove: key => { if (key === tokenKey && ++deletes === 1) return removal.promise },
+        clear: () => { clears++ },
+      })
+      await flush()
+      app.emit('background', 'active')
+      await app.advance(100)
+      assert.equal(app.value.me.userId, 'A')
+      const success = timing === 'successful'
+      const leaving = success ? app.value.signOut() : assert.rejects(app.value.signOut(), /locked/)
+      await flush()
+      if (timing === 'during' || success) {
+        original.resolve(denied(status))
+        await flush()
+        assert.equal(clears, 0)
+      }
+      if (success) removal.resolve()
+      else removal.reject(Error('locked'))
+      await leaving
+      if (timing === 'replacement') await app.value.signIn('B')
+      if (timing === 'after' || timing === 'replacement') original.resolve(denied(status))
+      await flush()
+      const expected = timing === 'replacement' ? 'B' : null
+      assert.equal(app.value.token, expected)
+      assert.equal(app.value.me?.userId ?? null, expected)
+      assert.equal(app.store.get(tokenKey) ?? null, expected)
+      assert.equal(clears, expected ? 0 : 1)
+      assert.equal(deletes, success || expected ? 1 : 2)
+    })
+  }
+}
