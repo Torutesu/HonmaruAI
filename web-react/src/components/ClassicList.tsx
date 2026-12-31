@@ -1894,6 +1894,9 @@ export const ClassicList: React.FC<Props> = ({
   // Whether there is more above what is loaded, per conversation: the
   // Worker's `more`, or, from one that does not say, a full page of PAGE.
   const [more, setMore] = useState<Record<string, boolean>>(() => ({ ...messageCache.more }))
+  // A complete refresh proves there is nothing before the first row,
+  // even when its ID still matches a pending pagination cursor.
+  const completeHistory = useRef(new Map<string, number>())
   const loadingOlder = useRef<{ channel: string; controller: AbortController } | null>(null)
   useEffect(() => {
     cacheScope.current = messageCache
@@ -1964,6 +1967,10 @@ export const ClassicList: React.FC<Props> = ({
         }))
         if (!hasMore || gap || !reachesPast(had, snapshot)) setMore((prev) => ({ ...prev, [channel]: hasMore }))
         maybeNewEmoji(page.map((m) => `${m.body || ''} ${(m.reactions || []).map((r) => r.emoji).join(' ')}`).join(' '))
+        if (!hasOlder(data, PAGE)) {
+          completeHistory.current.set(channel, (completeHistory.current.get(channel) || 0) + 1)
+          if (loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
+        }
         messageCache.threads.authorize(channel)
         return true
       })
@@ -2019,15 +2026,18 @@ export const ClassicList: React.FC<Props> = ({
   }, [view, loadMessages])
   /// A thread's replies, the same way: kept for when it is opened, from
   /// Threads, Activity or its "replies" line.
-  const readThreadPage = useCallback(async (channel: string, parentId: string, before?: string) => {
+  const readThreadPage = useCallback(async (channel: string, parentId: string, before?: string, signal?: AbortSignal) => {
     if (cacheScope.current !== messageCache) return { status: 0, data: null }
     const readReferences = referenceRead()
     const query = new URLSearchParams({ orgId: api.orgId, channel, messageId: parentId, limit: '50' })
     if (before) query.set('before', before)
-    const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders })
+    const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders, signal })
+    const error = response.status === 404 ? await response.json().catch(() => null) : null
     const data = response.ok ? await response.json() : null
+    // Only an explicit missing thread is scoped to the conversation.
+    const roomDenied = [401, 403, 404, 410].includes(response.status) && !(response.status === 404 && error?.message === 'No such thread.')
     const onCommit = data?.parent ? () => readReferences([data.parent, ...(data.replies || [])]) : undefined
-    return { status: response.status, data, onCommit }
+    return { status: response.status, data, onCommit, onRoomDenied: roomDenied ? () => denyRoom(channel) : undefined }
   }, [api.httpBase, api.orgId, authHeaders, messageCache])
   const loadThread = useCallback((channel: string, parentId: string, force = false, showLatest?: ShowLatestReplies) => messageCache.threads.load(channel, parentId, before => readThreadPage(channel, parentId, before), force, showLatest), [messageCache, readThreadPage])
   const prefetchThread = useCallback((channel: string, parentId: string | null | undefined) => {
@@ -4254,6 +4264,8 @@ export const ClassicList: React.FC<Props> = ({
     }
     const allowed = messageCache.beginRead()
     const current = () => cacheScope.current === messageCache && allowed(channel)
+    const revision = completeHistory.current.get(channel)
+    const historyCurrent = () => current() && revision === completeHistory.current.get(channel)
     const initial = messagesRef.current[channel] || []
     const anchor = initial[0]?.id
     let cursor = initial[0]
@@ -4267,7 +4279,7 @@ export const ClassicList: React.FC<Props> = ({
       if (res && [401, 403, 404, 410].includes(res.status)) { denyRoom(channel); return false }
       const data = res?.ok ? await res.json().catch(() => null) : null
       if (!current()) return false
-      if (!data || messagesRef.current[channel]?.[0]?.id !== anchor) break
+      if (!data || !historyCurrent() || messagesRef.current[channel]?.[0]?.id !== anchor) break
       older = hasOlder(data, PAGE)
       const got = ((data.messages || []) as ChannelMessage[]).filter(row => !seen.has(row.id))
       if (!got.length) break
@@ -4279,16 +4291,16 @@ export const ClassicList: React.FC<Props> = ({
     // changed everything after the cursor while the quote was loading.
     const latest = messagesRef.current[channel] || []
     let found = latest.some(row => row.id === cite.id)
-    if (latest[0]?.id === anchor && pages.length) {
+    if (historyCurrent() && latest[0]?.id === anchor && pages.length) {
       const history = readReferences(pages.reverse().flat(), true).filter(row => !row.deleted || (!row.parentId && row.replyCount))
       found ||= history.some(row => row.id === cite.id)
       setMessages(prev => {
         const rows = prev[channel]
-        if (!current() || !rows || rows[0]?.id !== anchor) return prev
+        if (!historyCurrent() || !rows || rows[0]?.id !== anchor) return prev
         const known = new Set(rows.map(row => row.id))
         return { ...prev, [channel]: [...history.filter(row => !known.has(row.id)), ...rows] }
       })
-      setMore(prev => current() ? { ...prev, [channel]: Boolean(older) } : prev)
+      setMore(prev => historyCurrent() ? { ...prev, [channel]: Boolean(older) } : prev)
     }
     setTimeout(() => { if (current()) jumpTo(cite.id) }, 80)
     return found

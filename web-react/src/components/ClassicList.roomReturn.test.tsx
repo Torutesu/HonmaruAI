@@ -231,3 +231,19 @@ it('prepends a late quote page without undoing a full 150-row refresh', async ()
     expect(rows('removed')).toHaveLength(0)
   })
 })
+
+it('ignores a late quote page when the same first row now starts a complete history', async () => {
+  const first = message('quote', 2, { replyTo: { id: 'original', kind: 'message', authorName: 'Mate', authorRef: null, excerpt: 'old', deleted: false } })
+  const rest = Array.from({ length: 149 }, (_, i) => message('row' + i, i + 3))
+  const newest = vi.fn().mockResolvedValueOnce(Response.json({ messages: [first, ...rest], more: true }))
+    .mockResolvedValueOnce(Response.json({ messages: [{ ...first, replyTo: { ...first.replyTo, deleted: true } }, ...rest], more: false }))
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(done => { finish = done })
+  await inRoom(url => url.includes('before=') ? pending : newest(), async ({ tree, rows, visibility }) => {
+    await act(async () => { tree.root.findByProps({ 'data-reply-to': 'original' }).props.onClick() })
+    await visibility('hidden', 101_000)
+    await visibility('visible', 122_000)
+    await act(async () => finish(history(message('original', 1))))
+    expect(rows('original')).toHaveLength(0)
+  })
+})

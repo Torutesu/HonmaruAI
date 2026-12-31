@@ -239,7 +239,24 @@ it('waits for the offline gap to join displayed history before offering replies'
   expect(cache.get('b:a', 'root')).toBeUndefined()
 })
 
-it('discards preview callbacks and denials from an invalidated page read', async () => {
+it('honors a room denial when another reconnect has invalidated the pending page', async () => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const onRoomDenied = vi.fn()
+  const response = deferred<{ status: number; data: null; onRoomDenied: () => void }>()
+  const read = vi.fn(() => response.promise)
+  const first = cache.load('b:a', 'root', read, true)
+  await Promise.resolve()
+  cache.invalidate()
+  expect(cache.load('b:a', 'root', read, true)).toBe(first)
+  response.resolve({ status: 403, data: null, onRoomDenied })
+  expect(await first).toBe('denied')
+  expect(onRoomDenied).toHaveBeenCalledTimes(1)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+})
+
+it('discards preview callbacks and thread-only failures from an invalidated page read', async () => {
   const cache = new ThreadMessageCache()
   await cache.load('b:a', 'root', async () => ok(page(1, 50)))
   const older = deferred<{ status: number; data: ThreadSnapshot | null }>()
@@ -254,7 +271,7 @@ it('discards preview callbacks and denials from an invalidated page read', async
   const retry = cache.load('b:a', 'root', read, true, vi.fn())
   expect(retry).toBe(refresh)
   expect(isCurrent()).toBe(false)
-  older.resolve({ status: 403, data: null })
+  older.resolve({ status: 404, data: null })
   expect(await retry).toEqual(page(1, 52))
   expect(cache.fresh('b:a', 'root')).toBe(true)
 })
