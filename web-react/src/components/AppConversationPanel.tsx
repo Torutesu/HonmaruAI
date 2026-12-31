@@ -130,7 +130,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   finally {if(generation===epoch.current)setLoading(false)}
  },[api,appId,tableId,rowId,readFailed,access,denyAfterClose])
  const chooseSource=async(messageId:string)=>{
-  const generation=epoch.current,version=historyVersion.current
+  const generation=epoch.current,version=historyVersion.current,accessVersion=access?.version
   const current=()=>generation===epoch.current&&version===historyVersion.current
   setLinking(true)
   try{
@@ -138,20 +138,34 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
    if(!current())return
    setSources(null)
    await refresh(generation)
-  }catch(e){if(current())actionFailed(e)}
+  }catch(e){
+   // A missing candidate or a creator-only restriction applies to linking,
+   // not to the app conversation the user already has open.
+   if(e instanceof Error&&'status' in e&&(
+    (e.status===404&&e.message==='No such source thread.')||
+    (e.status===403&&e.message==='Only the app creator can select its source thread.')
+   )){
+    if(current()){setSources(null);setError(e.message)}
+   }else if(version===historyVersion.current)actionFailed(e,generation,accessVersion)
+  }
   finally{if(current())setLinking(false)}
  }
  const findSources=async()=>{
   if(sources){setSources(null);return}
-  const generation=epoch.current,version=historyVersion.current
+  const generation=epoch.current,version=historyVersion.current,accessVersion=access?.version
   const current=()=>generation===epoch.current&&version===historyVersion.current
   try{
    const result=await api.conversationSources(appId)
    if(current())setSources(result.candidates)
-  }catch(e){if(current())actionFailed(e)}
+  }catch(e){if(version===historyVersion.current)actionFailed(e,generation,accessVersion)}
  }
- function actionFailed(error:unknown){
-  if(typeof error==='object'&&error!==null&&'status' in error&&[401,403,404,410].includes(Number(error.status)))readFailed(error)
+ function actionFailed(error:unknown,generation:number,accessVersion?:number){
+  const denied=typeof error==='object'&&error!==null&&'status' in error&&[401,403,404,410].includes(Number(error.status))
+  if(generation!==epoch.current){
+   if(denied)denyAfterClose(error,accessVersion)
+   return
+  }
+  if(denied)readFailed(error)
   else setError(error instanceof Error?error.message:String(error))
  }
  const reviewProposal=async(id:string,action:'approve'|'reject'|'undo')=>{
@@ -167,7 +181,7 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
    if(e instanceof Error&&'status' in e&&e.status===403&&e.message==='You cannot edit this record.'){
     setCanEditRecord(false)
     setError(e.message)
-   }else actionFailed(e)
+   }else actionFailed(e,generation)
   }finally{if(generation===epoch.current)setReviewing('')}
  }
  useEffect(()=>{
@@ -199,10 +213,10 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
  useEffect(()=>{if(!annotationDraft||consumedAnnotation.current===annotationDraft.id)return;consumedAnnotation.current=annotationDraft.id;saveDraft(previous=>[previous.trim(),annotationDraft.text].filter(Boolean).join('\n\n'));setAnnotationMeta(annotationDraft.marker);api.drafts?.writeAnnotation?.(annotationDraft.marker,appId,tableId,rowId);onAnnotationDraftConsumed?.(annotationDraft.id)},[annotationDraft?.id])
  useEffect(()=>{if(!draft.trim()&&annotationMeta){setAnnotationMeta(null);api.drafts?.writeAnnotation?.(null,appId,tableId,rowId)}},[draft,annotationMeta,api,appId,tableId,rowId])
  const send=async(e:React.FormEvent)=>{
-  e.preventDefault();const body=draft.trim();if(!body||pending.current)return;const generation=epoch.current;pending.current=true;setSending(true);setError('');
+  e.preventDefault();const body=draft.trim();if(!body||pending.current)return;const generation=epoch.current,accessVersion=access?.version;pending.current=true;setSending(true);setError('');
   if(request.current?.body!==body)request.current={body,id:crypto.randomUUID()};
   try {await api.postConversation(appId,{tableId,rowId},body,request.current.id,annotationMeta||undefined);if(generation!==epoch.current)return;saveDraft('');setAnnotationMeta(null);api.drafts?.writeAnnotation?.(null,appId,tableId,rowId);request.current=null;stickToBottom.current=true;await refresh(generation);list.current?.scrollTo({top:list.current.scrollHeight,behavior:'smooth'})}
-  catch(e){if(generation===epoch.current)actionFailed(e)}
+  catch(e){actionFailed(e,generation,accessVersion)}
   finally{if(generation===epoch.current){pending.current=false;setSending(false)}}
  }
  const appendSuggestedDraft=()=>{

@@ -13,14 +13,14 @@ let tree: ReturnType<typeof create> | undefined
 afterEach(()=>{act(()=>tree?.unmount());vi.unstubAllGlobals()})
 const ok=(source=false)=>Response.json({
  source:source?{threadId:'123',channel:'b:ops',messages:[{id:'123',authorName:'Test',body:'Private source',createdAt:'2026-01-01T00:00:00Z'}]}:null,
- messages:[{id:1,body:"RESTRICTED",authorName:"Test",authorId:"1",createdAt:"2026-01-01T00:00:00Z"}],hasMore:true,annotations:[{id:"pin",section:"overview",target:"x",authorName:"owner",body:"Secret pin body",createdAt:"2026-01-01T00:00:00Z"}]})
+ messages:[{id:2,body:"RESTRICTED",authorName:"Test",authorId:"1",createdAt:"2026-01-01T00:00:00Z"}],hasMore:true,annotations:[{id:"pin",section:"overview",target:"x",authorName:"owner",body:"Secret pin body",createdAt:"2026-01-01T00:00:00Z"}]})
 async function mount(source=false){
  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'});vi.stubGlobal('window',new EventTarget())
  const view={id:'all',type:'table',name:'All',rows:[]}
  const client=harnessApi('https://fixture.invalid','team:one','one')
  const request=vi.fn<typeof fetch>().mockImplementation(async()=>ok(source))
  vi.stubGlobal('fetch',request)
- const api={app:vi.fn().mockResolvedValue({app:{id:'tasks',name:'Tasks',description:'',icon:'grid',tableId:'tasks',version:1,createdBy:'owner',channels:[],definition:{views:[view]}},table:{id:'tasks',name:'Tasks',columns:[{id:'title',name:'Title',type:'text'}]},rows:[],views:[view],canCustomize:false}),personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'all',views:[],computed:[],layouts:{}}),conversation:client.conversation,conversationSources:client.conversationSources,conversationNotifications:vi.fn().mockResolvedValue({items:[]})}
+ const api={app:vi.fn().mockResolvedValue({app:{id:'tasks',name:'Tasks',description:'',icon:'grid',tableId:'tasks',version:1,createdBy:'owner',channels:[],definition:{views:[view]}},table:{id:'tasks',name:'Tasks',columns:[{id:'title',name:'Title',type:'text'}]},rows:[],views:[view],canCustomize:false}),personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'all',views:[],computed:[],layouts:{}}),inheritConversation:client.inheritConversation,postConversation:client.postConversation,conversation:client.conversation,conversationSources:client.conversationSources,conversationNotifications:vi.fn().mockResolvedValue({items:[]})}
  await act(async()=>{tree=create(<AppView httpBase="https://fixture.invalid" orgId="team:one" sessionToken="one" onClose={()=>{}} api={api as unknown as ReturnType<typeof harnessApi>} appId="tasks" onBack={()=>{}} initialSection="overview" openConversation/>)})
  expect(pins()).toHaveLength(1)
  expect(rows()).toHaveLength(source?2:1)
@@ -127,7 +127,7 @@ test('slow annotation snapshot must not restore a pin removed by a newer success
 test('403 editing a record still allows reading its history',async()=>{
  vi.stubGlobal('document',{visibilityState:'visible'})
  const client=harnessApi('https://fixture.invalid','team:one','one')
- const api={conversation:client.conversation,reviewRecordProposal:client.reviewRecordProposal}
+ const api={inheritConversation:client.inheritConversation,postConversation:client.postConversation,conversation:client.conversation,reviewRecordProposal:client.reviewRecordProposal}
  const page=(id:number)=>Response.json({messages:[{id,body:'text',authorName:'Test',authorId:'1',createdAt:'2026-01-01T00:00:00Z'}],hasMore:id>1,proposals:[{id:'p',status:'pending',fields:[]}],canEditRecord:true})
  const request=vi.fn<typeof fetch>().mockResolvedValueOnce(page(2)).mockResolvedValueOnce(page(1))
  .mockResolvedValueOnce(Response.json({message:'You cannot edit this record.'},{status:403})).mockResolvedValueOnce(page(2))
@@ -157,4 +157,42 @@ test('a delayed empty chat snapshot clears pins without allowing an intervening 
  expect(pins()).toHaveLength(0)
  await act(async()=>{refresh()})
  expect(pins()).toHaveLength(1)
+})
+
+const close=()=>tree!.root.findByProps({'aria-label':'Close chat'}).props.onClick()
+const earlier=()=>tree!.root.findAllByType('button').find(b=>b.children.includes('Earlier messages'))!.props.onClick()
+const page=()=>Response.json({messages:[{id:1,body:'Earlier',authorId:'1',authorName:'Test',createdAt:'2025-01-01T00:00:00Z'}],hasMore:false})
+test.each(['send','earlier'])('close during %s denied by source, independent pins unavailable',async kind=>{
+ const request=await mount(true)
+ act(()=>pins()[0].props.onClick())
+ let deny!:(v:Response)=>void
+ request.mockImplementationOnce(()=>new Promise(r=>deny=r))
+ if(kind==='send'){
+  act(()=>tree!.root.findByProps({'aria-label':'Message input'}).props.onChange({target:{value:'Hello'}}))
+  act(()=>tree!.root.findByProps({className:'hx-chat-compose'}).props.onSubmit({preventDefault:vi.fn()}))
+  expect(request.mock.calls[2][1]?.method).toBe('POST')
+ }else act(()=>{earlier()})
+ expect(request).toHaveBeenCalledTimes(3)
+ act(()=>close())
+ request.mockResolvedValueOnce(status(503))
+ await act(async()=>{activity()})
+ expect(request).toHaveBeenCalledTimes(4)
+ await act(async()=>deny(status(403)))
+ expect(JSON.stringify(tree!.toJSON())).not.toContain('Secret pin body')
+ expect(pins()).toHaveLength(0)
+})
+test('source deleted before selection does not discard readable app pages',async()=>{
+ const request=await mount()
+ request.mockResolvedValueOnce(page())
+ await act(async()=>earlier())
+ expect(rows()).toHaveLength(2)
+ request.mockResolvedValueOnce(Response.json({candidates:[{id:'s',channel:'b:abc',body:'Selected thread'}]}))
+ await act(async()=>tree!.root.findAllByType('button').find(b=>b.children.includes('Carry over a source thread'))!.props.onClick())
+ request.mockResolvedValueOnce(Response.json({message:'No such source thread.'},{status:404}))
+ await act(async()=>tree!.root.findByProps({'aria-label':'Source thread'}).props.onChange({target:{value:'s'}}))
+ expect(request.mock.calls.at(-1)?.[1]?.method).toBe('POST')
+ expect(rows()).toHaveLength(2)
+ expect(pins()).toHaveLength(1)
+ await act(async()=>refresh())
+ expect(rows()).toHaveLength(2)
 })
