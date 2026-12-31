@@ -79,15 +79,18 @@ export async function processRemoteMcpEgressOne(call, { signal, request = reques
   }
 }
 
-export async function serveRemoteMcpEgress(call, { signal, onError = () => {}, once = false, intervalMs = 1000, idleIntervalMs = intervalMs, ...options } = {}) {
+export async function serveRemoteMcpEgress(call, { signal, onError = () => {}, once = false, intervalMs = 1000, idlePollSpacing, ...options } = {}) {
   let idle = false;
   while (!signal?.aborted) {
-    let delay = idleIntervalMs;
+    const started = performance.now();
+    let delay = intervalMs;
     try {
       const worked = await processRemoteMcpEgressOne(call, { signal, ...options });
       // A tool call spans several exchanges. Only back off after two
       // consecutive empty claims, never between queued exchanges.
-      delay = !worked && idle ? idleIntervalMs : intervalMs;
+      if (!worked && idle && idlePollSpacing) {
+        delay = Math.max(intervalMs, Math.ceil(idlePollSpacing() - (performance.now() - started)));
+      }
       idle = !worked;
     }
     catch (error) {
@@ -341,38 +344,41 @@ async function processExecutionJob(call, { signal, run = runIsolated, runWorkflo
 const CLAIM_INTERVAL_MS = 5000;
 
 export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, requestRemote = requestRemoteMcp, runAcpAgent = runAcp, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
-  // Reserve 200 idle polls per node per five minutes. Spread execution
-  // traffic over the remaining ~100 requests per node on a shared IP.
-  // A four-request credit lets two short jobs finish back to back.
-  const remoteInterval = 1500;
-  const requestSpacing = 3200;
-  let executionReadyAt = performance.now() - 4 * requestSpacing;
-  const claimLimit = 560 - (enableRemoteMcpEgress ? Math.ceil(300000 / remoteInterval) : 0);
-  const requests = [], summaries = [];
+  // Two gateways can share 600 edge requests in five minutes. Estimate
+  // each node's share over the last 30s with one spare request for bursts.
+  // Only empty MCP polls yield to execution traffic. Never delay a result,
+  // charge state reads to the next execution, or slow an active exchange.
+  const executionRequests = [];
+  let lastSummary = -Infinity;
+  const idlePollSpacing = () => {
+    const cutoff = performance.now() - 30000;
+    while (executionRequests.length && executionRequests[0] <= cutoff) executionRequests.shift();
+    return 30000 / Math.max(6, 29 - executionRequests.length);
+  };
   const metered = send => async (path, ...args) => {
-    if (path === 'remote-mcp/claim') return send(path, ...args);
-    const now = performance.now();
-    while (requests.length && requests[0] <= now - 300000) requests.shift();
-    if (requests.length >= claimLimit && path === 'claim') return {};
-    if (path.endsWith('/progress')) {
-      while (summaries.length && summaries[0] <= now - 30000) summaries.shift();
-      if (summaries.length >= 1 || requests.length >= claimLimit) return {};
-      summaries.push(now);
+    if (!path.startsWith('remote-mcp/')) {
+      const now = performance.now();
+      if (path.endsWith('/progress')) {
+        if (now - lastSummary < 30000) return {};
+        lastSummary = now;
+      }
+      // Six idle polls per 30 seconds is the minimum even during bursts.
+      if (executionRequests.length === 23) executionRequests.shift();
+      executionRequests.push(now);
     }
-    if (enableRemoteMcpEgress && !path.startsWith('remote-mcp/')) {
-      executionReadyAt = Math.min(now + 300000, Math.max(executionReadyAt, now - 4 * requestSpacing) + requestSpacing);
-    }
-    requests.push(now);
     return send(path, ...args);
   };
   call = metered(call);
   if (document) document = { ...document, call: metered(document.call) };
   let preferDocument=false;
-  let nextClaimAt = performance.now() - CLAIM_INTERVAL_MS;
+  // Target four starts per 30s with both queues enabled. Never wait
+  // longer after a job than the original five-second polling interval.
+  const cadence = enableRemoteMcpEgress ? 7500 : CLAIM_INTERVAL_MS;
+  let nextClaimAt = performance.now() - cadence;
   const egressStop = new AbortController();
   const abortEgress = () => egressStop.abort();
   signal?.addEventListener('abort', abortEgress, { once: true });
-  const egressPump = enableRemoteMcpEgress && !once ? serveRemoteMcpEgress(call, { signal: egressStop.signal, request: requestRemote, idleIntervalMs: remoteInterval, onError }).catch(error => {
+  const egressPump = enableRemoteMcpEgress && !once ? serveRemoteMcpEgress(call, { signal: egressStop.signal, request: requestRemote, idlePollSpacing, onError }).catch(error => {
     if (![401, 403].includes(error.status)) onError(error.status || 'remote-mcp-egress');
   }) : Promise.resolve();
   try {
@@ -380,7 +386,7 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
     while (!signal?.aborted) {
       // Bank at most one spare poll round. Pace the sustained backlog because
       // claims and result uploads share quotas with documents and Remote MCP.
-      nextClaimAt = Math.max(nextClaimAt, performance.now() - CLAIM_INTERVAL_MS) + CLAIM_INTERVAL_MS;
+      const started = performance.now();
       let finished = false;
       let pollFailed = false;
       try {
@@ -414,8 +420,13 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
       }
       if (once || signal?.aborted) return;
       const now = performance.now();
-      const regularDelay = finished && !pollFailed ? nextClaimAt - now : CLAIM_INTERVAL_MS;
-      const delay = Math.ceil(Math.max(regularDelay, executionReadyAt - now));
+      let delay = CLAIM_INTERVAL_MS;
+      if (finished && !pollFailed) {
+        nextClaimAt = Math.min(now + CLAIM_INTERVAL_MS, Math.max(nextClaimAt + cadence, started));
+        delay = Math.ceil(nextClaimAt - now);
+      } else {
+        nextClaimAt = now - cadence;
+      }
       if (delay > 0) {
         try { await timers.setTimeout(delay, undefined, { signal }); } catch { return; }
       }

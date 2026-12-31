@@ -238,7 +238,10 @@ for (const shared of [true, false, 'busy']) {
     for (let i = 0; i < 120; i++) await advance(50);
     await Promise.all(serving);
     if (shared) assert.equal(runs.length, shared === 'busy' ? 100 : 50);
-    else assert.ok(polls.some(at => at >= 260000 && at < 290000));
+    else {
+      assert.ok(runs.length >= 35, "keep baseline two-tool throughput");
+      assert.ok(polls.some(at => at >= 260000 && at < 290000));
+    }
     assert.deepEqual(delivered.sort(), runs.sort());
     assert.equal(new Set(runs).size, runs.length);
     assert.ok(Math.max(...windows.values()) <= 600);
@@ -291,4 +294,67 @@ test('idle Remote MCP stays within initialization deadline and sustained calls f
   assert.ok(firstClaim - 1150 < 1750, String(firstClaim));
   assert.equal(finished, 240);
   assert.ok(count <= 600, String(count));
+});
+
+test('64 reads in one job cannot postpone the next claim beyond the normal interval', async t => {
+  const { advance, now } = clock(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const claims = [];
+  const serving = serve(async path => {
+    if (path !== 'claim') return {};
+    claims.push(now());
+    if (claims.length === 2) stop.abort();
+    return { job: claims.length === 1 ? { id: 1, lease: 'lease', payload: { acp: true, workspaceTools: true } } : null };
+  }, {
+    signal: stop.signal,
+    runAcpAgent: async (_, { mcpCall }) => {
+      for (let i = 0; i < 64; i++) await mcpCall('tools/list', {});
+      return { status: 'succeeded', stdout: 'done' };
+    },
+  });
+  await advance(0);
+  await advance(5000);
+  stop.abort();
+  await serving;
+  assert.equal(claims.length, 2);
+});
+
+test('idle MCP claim cadence accounts for transport latency', async t => {
+  const { advance, now } = clock(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const polls = [];
+  const serving = serve(async path => {
+    if (path === 'remote-mcp/claim') {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      polls.push(now());
+    }
+    return {};
+  }, { signal: stop.signal });
+  await advance(0);
+  for (let i = 0; i < 800; i++) await advance(50);
+  stop.abort();
+  await advance(200);
+  await serving;
+  assert.ok(polls.length > 25);
+  assert.ok(polls.slice(1).every((at, i) => at - polls[i] <= 1350));
+});
+
+test('idle rounds never accumulate a delay for a later burst', async t => {
+  const { advance, now } = clock(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const starts = [];
+  const serving = serve(async path => {
+    if (path !== 'claim' || now() < 60000) return {};
+    starts.push(now());
+    if (starts.length === 2) stop.abort();
+    return { job };
+  }, { signal: stop.signal });
+  await advance(0);
+  for (let i = 0; i < 12; i++) await advance(5000);
+  stop.abort();
+  await serving;
+  assert.deepEqual(starts, [60000, 60000]);
 });
