@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { parseSchedule, nextRunAt, nextScheduledRunAt, describeSchedule, isTimeZone, parseCronExpression, validateCronExpression, isIsoInstant } from "../src/schedule.js";
 
 // A routine is made from one sentence. The parser is local, so the same
@@ -69,6 +69,34 @@ test("cron schedules handle fields, lists, ranges, steps, and day-of-month/day-o
 test("cron execution skips missing spring-forward wall times and handles repeated fall-back times", () => {
   expect(nextRunAt({ kind: "cron", expr: "30 2 * * *", timezone: "America/New_York" }, new Date("2026-03-08T05:00:00Z"))).toBe("2026-03-09T06:30:00.000Z");
   expect(nextRunAt({ kind: "cron", expr: "30 1 * * *", timezone: "America/New_York" }, new Date("2026-11-01T05:45:00Z"))).toBe("2026-11-01T06:30:00.000Z");
+});
+
+test("finding the next cron run skips the full calendar scan used for validation", () => {
+  const weekday = vi.spyOn(Date.prototype, "getUTCDay");
+  try {
+    const daily = { kind: "cron", expr: "0 9 * * *", timezone: "UTC" };
+    expect(nextScheduledRunAt(daily, "2026-12-25T09:00:00Z", new Date("2026-12-26T08:00:00Z"))).toBe("2026-12-26T09:00:00.000Z");
+    expect(weekday.mock.calls.length).toBeLessThan(10);
+  } finally {
+    weekday.mockRestore();
+  }
+});
+
+test.each([
+  ["0 9 29 2 *", "UTC", "2104-02-29T09:00:00.000Z"],
+  ["0 9 31 2 *", "UTC", null],
+  ["*/0 9 * * *", "UTC", null],
+  ["0 9 * * *", "Mars/Olympus", null],
+])("finds the next cron run for %s in %s", (expr, timezone, expected) => {
+  const now = new Date("2096-02-29T09:00:00Z");
+  expect(nextRunAt({ kind: "cron", expr, timezone }, now)).toBe(expected);
+});
+
+test("cron validation keeps measuring the minimum gap between actual occurrences", () => {
+  const expr = "0,8 9 1 1 *";
+  expect(parseCronExpression(expr).minGapMinutes).toBe(8);
+  expect(validateCronExpression(expr).error).toContain("10 minutes");
+  expect(validateCronExpression(expr, 8 * 60_000).cron.minGapMinutes).toBe(8);
 });
 
 test("every schedules keep their phase through outages and one-time schedules fire only once", () => {

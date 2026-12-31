@@ -163,7 +163,7 @@ function cronField(source, min, max, map = value => value) {
 }
 
 /// Parse the portable five-field cron form used by workflow schedules.
-export function parseCronExpression(expr) {
+function parseCronFields(expr) {
   if (typeof expr !== "string" || expr.length > 240) return null;
   const parts = expr.trim().split(/\s+/);
   if (parts.length !== 5) return null;
@@ -176,7 +176,14 @@ export function parseCronExpression(expr) {
   const times = [];
   for (const h of hour.values) for (const m of minute.values) times.push(h * 60 + m);
   times.sort((a, b) => a - b);
-  const cron = { minute, hour, monthday, month, weekday, times, minGapMinutes: Infinity };
+  return { minute, hour, monthday, month, weekday, times };
+}
+
+export function parseCronExpression(expr) {
+  const cron = parseCronFields(expr);
+  if (!cron) return null;
+  const { times } = cron;
+  cron.minGapMinutes = Infinity;
   const cycleStart = new Date(Date.UTC(2000, 0, 1));
   let first = null, previous = null;
   // Evaluate the complete 400-year Gregorian cycle so sparse date filters
@@ -251,7 +258,9 @@ function instantsForLocalTime({ year, month, day, hour, minute }, tz, offsets) {
   return instants.sort((a, b) => a.getTime() - b.getTime());
 }
 
-function nextCronRunAt(routine, from, cron = parseCronExpression(routine.expr)) {
+function nextCronRunAt(routine, from) {
+  // The minimum gap is checked at validation. Next-run needs only the fields.
+  const cron = parseCronFields(routine.expr);
   if (!cron || !isTimeZone(routine.timezone)) return null;
   const localStart = zonedParts(from, routine.timezone);
   const cursor = new Date(Date.UTC(localStart.year, localStart.month - 1, localStart.day));
