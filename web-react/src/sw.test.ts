@@ -437,6 +437,35 @@ describe('the offline shell', () => {
     },
   )
 
+  it.each(['later', 'tampered', 'missing', 'blocked', 'recovered'])(
+    'preserves a verified public build before the first offline visit (%s)', async reason => {
+      const room = '/c/team?via=private'
+      const legacy = Object.defineProperty(page(built, room), 'type', { value: 'basic' })
+      legacy.headers.set('x-private', 'private')
+      const first = worker({ cached: warmed(legacy), upgrading: true, publicIndex: built })
+      await first.fire('activate', {})
+      const key = '/__honmaru_verified_index__'
+      const saved = await first.cachedResponse(key)
+      expect(saved?.url).toBe('')
+      expect(saved?.headers.has('x-private')).toBe(false)
+      expect(await saved?.clone().text()).toBe(built)
+      const cached = warmed(legacy)
+      const store = cached['honmaru-shell-v3']
+      store[key] = reason === 'tampered' ? new Response(built + 'private', { headers: saved!.headers }) : saved!
+      if (reason === 'missing') delete store[entry]
+      if (reason === 'blocked') store['/__honmaru_reauth_required__'] = new Response('1')
+      const newer = built.replace('Honmaru AI', 'Next build')
+      const next = worker({ cached, upgrading: true, publicIndex: newer,
+        fetch: reason === 'recovered' ? site({ '/': newer }) : undefined })
+      await next.fire('install', {})
+      await next.fire('activate', {})
+      const result = await next.navigate(room)
+      if (reason === 'later' || reason === 'recovered') {
+        expect(await result.text()).toBe(reason === 'later' ? built : newer)
+      } else expect(result.status).toBe(503)
+    },
+  )
+
   const legacyRedirect = (path = '/') => Object.defineProperties(page(built, path), {
     redirected: { value: true }, type: { value: 'basic' },
   })

@@ -19,6 +19,7 @@ const PUSH_KEY_CACHE = 'honmaru-push'
 const PUSH_KEY = '/push-key'
 const PRECACHE = ['/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/badge-96.png']
 const SIGN_IN_DOCUMENT = '/__honmaru_sign_in_document__'
+const VERIFIED_INDEX = '/__honmaru_verified_index__'
 const APP_DOCUMENT = '/__honmaru_cached_document__'
 // Vite substitutes the final public document, never a room response.
 const PUBLIC_INDEX = '__PUBLIC_INDEX_HTML__'
@@ -36,6 +37,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(keys.filter((k) => k !== SHELL && k !== PUSH_KEY_CACHE).map((k) => caches.delete(k))))
+      .then(() => caches.open(SHELL).then(rememberLegacyIndex).catch(() => {}))
       .then(() => self.clients.claim())
   )
 })
@@ -149,6 +151,42 @@ async function recoverWorkspace(cache, assets, signal) {
   }))
 }
 
+async function indexDigest(html) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(html))
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+async function completeIndex(cache, html) {
+  const assets = parseShellAssets(html)
+  return assets && !(await missingShellAssets(cache, [...assets.startup, ...assets.deferred])).length
+}
+
+// Verify during activation, while we still know this build's public HTML.
+// A later worker may arrive before the first offline navigation. Never
+// save the legacy room response itself, its URL or arbitrary headers.
+async function rememberLegacyIndex(cache, document) {
+  const legacy = document || await cache.match('/')
+  if (legacy?.type !== 'basic' || !canSaveDocument(legacy)
+      || !legacy.url.startsWith(self.location.origin + '/c/')
+      || await legacy.clone().text() !== PUBLIC_INDEX || !await completeIndex(cache, PUBLIC_INDEX)) return null
+  const headers = new Headers({ 'content-type': 'text/html; charset=utf-8',
+    'x-honmaru-index-sha256': await indexDigest(PUBLIC_INDEX) })
+  for (const name of ['content-security-policy', 'referrer-policy', 'permissions-policy', 'x-frame-options']) {
+    if (legacy.headers.has(name)) headers.set(name, legacy.headers.get(name))
+  }
+  const copy = new Response(PUBLIC_INDEX, { headers })
+  await cache.put(VERIFIED_INDEX, copy.clone()).catch(() => {})
+  return copy
+}
+
+async function verifiedIndex(cache) {
+  const saved = await cache.match(VERIFIED_INDEX)
+  if (saved?.type !== 'default' || saved.url || !canSaveDocument(saved)) return null
+  const html = await saved.clone().text()
+  if (saved.headers.get('x-honmaru-index-sha256') !== await indexDigest(html)) return null
+  return await completeIndex(cache, html) ? saved : null
+}
+
 async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false, workspaceOnly = false) {
   // Older workers kept the document at its public address. Check those
   // entries too, so an upgrade can use a shell already on disk.
@@ -161,20 +199,9 @@ async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false, 
     const legacyIndex = allowLegacyIndex && key === '/index.html' && document?.type === 'basic'
       && (document.url === self.location.origin + '/' ||
           (!document.redirected && document.url === self.location.origin + '/index.html'))
-    // An old worker could replace / with the last shared link. Only use
-    // that entry offline as proof of an exact build match. The response
-    // carries neither the link URL nor its headers or personalized body.
-    if (allowLegacyIndex && key === '/' && document?.type === 'basic' && canSaveDocument(document)
-        && document.url.startsWith(self.location.origin + '/c/')
-        && await document.clone().text() === PUBLIC_INDEX) {
-      const pinned = parseShellAssets(PUBLIC_INDEX)
-      if (pinned && !(await missingShellAssets(cache, [...pinned.startup, ...pinned.deferred])).length) {
-        const headers = new Headers({ 'content-type': 'text/html; charset=utf-8' })
-        for (const name of ['content-security-policy', 'referrer-policy', 'permissions-policy', 'x-frame-options']) {
-          if (document.headers.has(name)) headers.set(name, document.headers.get(name))
-        }
-        return new Response(PUBLIC_INDEX, { headers })
-      }
+    if (allowLegacyIndex && key === '/') {
+      const recovered = await rememberLegacyIndex(cache, document)
+      if (recovered) return recovered
     }
     const assets = await shellAssets(document, legacyIndex)
     if (!assets) continue
@@ -187,7 +214,7 @@ async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false, 
     }
     if (!missing.length || (repairSignal && await fillShellAssets(cache, missing, repairSignal))) return document
   }
-  return null
+  return allowLegacyIndex ? verifiedIndex(cache) : null
 }
 
 let nextNavigation = 0
