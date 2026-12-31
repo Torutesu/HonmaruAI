@@ -74,18 +74,13 @@ async function write(key: string, edits: string[]): Promise<void> {
       continue
     }
     const last = edits.length - 1
-    if (last - i >= 2) {
-      // Discard the queue only after verifying the latest value. If storage
-      // rejected it, replay the original edits in order, including the last.
+    // Four or more indexed saves cost fewer calls even if we must replay
+    // every edit. A failed read cannot distinguish success from a silent drop.
+    if (edits.length - i >= 4) {
       const latest = edits[last]
       const written = await SecureStore.setItemAsync(key, latest).then(() => true, () => false)
       const stored = written ? await SecureStore.getItemAsync(key).catch(() => undefined) : null
       if (stored === latest) return
-      // An unreadable result might already be current. Never roll it back.
-      if (stored === undefined) {
-        await SecureStore.setItemAsync(key, latest).catch(() => {})
-        return
-      }
       for (let j = i; j <= last; j++) {
         await SecureStore.setItemAsync(key, edits[j]).catch(() => {})
       }
@@ -96,14 +91,11 @@ async function write(key: string, edits: string[]): Promise<void> {
 }
 
 /// Signing out: this account's words are not the next person's.
-export function clearDrafts(): Promise<void> {
+export async function clearDrafts(): Promise<void> {
   current.clear()
   pending = undefined
-  line = line.then(clearStoredDrafts)
-  return line
-}
-
-async function clearStoredDrafts(): Promise<void> {
+  // Wait for prior saves without deferring new autosaves until after logout.
+  await line
   for (const key of await index()) await SecureStore.deleteItemAsync(key).catch(() => {})
   await SecureStore.deleteItemAsync(INDEX_KEY).catch(() => {})
 }

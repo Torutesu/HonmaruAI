@@ -51,11 +51,13 @@ test('an active save, another box, send and logout each end a batch', async () =
   const jobs = [first, burst(draft), draft.saveDraft('org', 'room', 'other', 'v2'),
     draft.saveDraft('org', 'room', 'sent'), draft.saveDraft('org', 'room', ''),
     draft.saveDraft('org', 'room', 'before logout'), draft.clearDrafts(),
-    draft.saveDraft('org', 'room', 'after logout')]
+    draft.saveDraft('org', 'room', 'during logout')]
   gate.resolve()
   await Promise.all(jobs)
+  assert.equal(await fresh().loadDraft('org', 'room'), '')
+  await draft.saveDraft('org', 'room', 'after logout')
   assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value),
-    ['started', '29', 'other', 'sent', 'before logout', 'after logout'])
+    ['started', '29', 'other', 'sent', 'before logout', 'during logout', 'after logout'])
   assert.equal(await fresh().loadDraft('org', 'room'), 'after logout')
   assert.equal(await fresh().loadDraft('org', 'room', 'v2'), '')
 })
@@ -163,4 +165,42 @@ test('a temporary outage followed by a rejected final value preserves the preced
   })
   await burst(draft)
   assert.equal(await fresh().loadDraft('org', 'room'), '28')
+})
+
+test('an earlier conversation restored during logout cannot queue a save behind cleanup', async () => {
+  const { draft, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'other', 'first')
+  await draft.saveDraft('org', 'room', 'Alice private', 'v2')
+  const entered = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  intercept((op, id) => {
+    if (op === 'delete' && !id.endsWith('room') && id !== indexKey) {
+      entered.resolve()
+      return resume.promise
+    }
+  })
+  const logout = draft.clearDrafts()
+  await entered.promise
+  const restored = await draft.loadDraft('org', 'room', 'v2')
+  assert.equal(restored, 'Alice private')
+  const autosave = draft.saveDraft('org', 'room', restored, 'v2')
+  await new Promise(resolve => setImmediate(resolve))
+  resume.resolve()
+  await Promise.all([logout, autosave])
+  assert.equal(await fresh().loadDraft('org', 'room', 'v2'), '')
+})
+
+test('a dropped final edit and unreadable verification retain the previous valid edit', async () => {
+  for (const existing of [false, true]) {
+    const { draft, fresh, intercept } = setup()
+    if (existing) await draft.saveDraft('org', 'room', 'old')
+    intercept((op, key, value) => {
+      if (key === indexKey) return
+      if (op === 'get') throw Error('busy')
+      if (op === 'set' && value === 'last') return 'drop'
+    })
+    await Promise.all(['a', 'ab', 'abc', 'abcd', 'last'].map(value => draft.saveDraft('org', 'room', value)))
+    intercept(undefined)
+    assert.equal(await fresh().loadDraft('org', 'room'), 'abcd')
+  }
 })
