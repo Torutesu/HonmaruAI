@@ -98,17 +98,21 @@ it('recovers missed Room posts on return while preserving live edits and deletio
   })
 })
 
-it('supersedes a pre-sleep snapshot and drops replies from the previous account', async () => {
+it('keeps a pending first page on wake and drops replies from the previous account', async () => {
   const requests: { signal: AbortSignal; reply: (response: Response) => void }[] = []
   const fetchHistory = (_: string, init: RequestInit) => new Promise<Response>(reply => requests.push({ signal: init.signal!, reply }))
-  await inRoom(fetchHistory, async ({ tree, rows, visibility }) => {
+  await inRoom(fetchHistory, async ({ tree, rows, visibility, live }) => {
     const first = requests[0]
     await visibility('hidden', 101_000)
     await visibility('visible', 122_000)
-    expect(first.signal.aborted).toBe(true)
-    expect(requests).toHaveLength(2)
-    await act(async () => first.reply(history(message('stale', 1))))
-    expect(rows('stale')).toHaveLength(0)
+    expect(first.signal.aborted).toBe(false)
+    expect(requests).toHaveLength(1)
+    await act(async () => first.reply(history(message('initial', 1))))
+    await act(async () => live(message('new', 2)))
+    expect(rows('initial')).toHaveLength(1)
+    expect(rows('new')).toHaveLength(1)
+    await visibility('hidden', 123_000)
+    await visibility('visible', 144_000)
 
     await act(async () => tree.update(room('another-account')))
     expect(requests[1].signal.aborted).toBe(true)

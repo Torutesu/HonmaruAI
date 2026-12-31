@@ -232,8 +232,10 @@ describe('authoritative reference refresh ordering', () => {
     reads.receive(source)
     reads.apply(reads.begin(), [])
     expect(reads.sources.get(key)).toBe(source)
+    const older = reads.begin()
     const reply = msg({ id: 'reply', replyTo: quoteOf({ ...source, deleted: true }) })
     reads.apply(reads.begin(), [reply])
+    expect(reads.protectHistory(older, [source])[0].deleted).toBe(true)
     expect(reads.sources.get(key)?.deleted).toBe(true)
   })
   it('a confirmed tombstone wins even when a newer-started read returned the last live version first', () => {

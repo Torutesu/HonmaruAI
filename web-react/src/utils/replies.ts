@@ -170,8 +170,10 @@ export class ReferenceReads {
   protectHistory(read: ReferenceRead, list: ChannelMessage[]): ChannelMessage[] {
     return list.map(row => {
       const key = `${row.channel}:${row.id}`
-      if ((this.events.get(key) || 0) <= read.sequence) return row
       const live = this.sources.get(key)
+      // A refreshed quote can confirm deletion outside the newest page.
+      if (live?.deleted && !this.hidden.has(live)) return live
+      if ((this.events.get(key) || 0) <= read.sequence) return row
       return live?.deleted ? live : reconcileMessage(live, row)
     })
   }
