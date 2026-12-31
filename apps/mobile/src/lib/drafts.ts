@@ -25,7 +25,6 @@ const pageKey = (n: number) => n === 0 ? INDEX_KEY : `${INDEX_KEY}.${n}`
 // Older clients could write a chat item after the index reached its limit.
 // Only those installations may recover account-qualified items outside it.
 const STRICT = 'honmaru.drafts.indexed'
-const OVERFLOW = 'honmaru.drafts.overflow'
 const CLEANUP = 'honmaru.drafts.cleanup'
 type Page = { id: string, keys: string[], next?: string, strict?: boolean }
 let recovery: Promise<boolean> | undefined
@@ -38,7 +37,7 @@ async function readPages(resume = true): Promise<Page[]> {
     const id = pageKey(n)
     const stored = await SecureStore.getItemAsync(id)
     let entries: unknown
-    try { entries = JSON.parse(stored ?? '[]') } catch { entries = [] }
+    try { entries = JSON.parse(stored ?? '[]') } catch { entries = null }
     const items = Array.isArray(entries) ? entries : []
     const keys = items.filter((key): key is string => typeof key === 'string'
       && (key.startsWith('honmaru.draft.') || key.startsWith('honmaru.earlier.'))
@@ -47,8 +46,10 @@ async function readPages(resume = true): Promise<Page[]> {
       if (key.startsWith('honmaru.draft.') && key.includes('_7c')) legacyKeys.add(key)
     }
     const next = items.includes(pageKey(n + 1)) ? pageKey(n + 1) : undefined
-    const empty = !keys.length && !next && !items.includes(OVERFLOW)
-    const strict = n === 0 && (empty || items.includes(STRICT))
+    // Older clients may leave no index or [] after sending all listed chats.
+    // Only an explicit logout marker or damaged index disables recovery.
+    const damaged = stored !== null && !Array.isArray(entries)
+    const strict = n === 0 && (damaged || items.includes(STRICT))
     pages.push({ id, keys, next, strict })
     if (!next) break
   }
@@ -98,9 +99,6 @@ function storePage(page: Page, keys: string[]) {
   const items = [...keys]
   if (page.strict) items.push(STRICT)
   if (page.next) items.push(page.next)
-  // Sending the last indexed chat must not disable old overflow recovery.
-  // Logout still revokes recovery by deleting the root or writing [].
-  if (page.id === INDEX_KEY && !items.length) items.push(OVERFLOW)
   return verifiedWrite(page.id, JSON.stringify(items))
 }
 
@@ -206,9 +204,13 @@ async function write(key: string, edits: string[]): Promise<void> {
   if (edits[0]) {
     const pages = await readPages().catch(() => readPages())
     const indexed = pages.some(page => page.keys.includes(key))
-    // An old item may predate index membership. Never delete its text
-    // because registering the key failed.
-    if (!indexed && !pages[0].strict) {
+    if (!indexed) {
+      // Register before writing text so an interruption cannot hide the edit.
+      // After logout, never re-register stale text left by a dropped deletion.
+      if (pages[0].strict) {
+        const readOld = () => SecureStore.getItemAsync(key)
+        if (await readOld().catch(readOld)) await verifiedWrite(key, '')
+      }
       await addKey(pages, key)
     }
     // Usually one write. If the newest text exceeds the native limit,
@@ -225,10 +227,6 @@ async function write(key: string, edits: string[]): Promise<void> {
       if (!indexed || i > 0) {
         const readBack = () => SecureStore.getItemAsync(key)
         if (await readBack().catch(readBack) !== text) continue
-      }
-      if (!indexed && pages[0].strict) {
-        await addKey(pages, key)
-          .catch(() => SecureStore.deleteItemAsync(key))
       }
       return
     }
@@ -308,11 +306,7 @@ async function deleteDraft(key: string, revoked: boolean | Promise<boolean>): Pr
 }
 
 async function revokeIndex(): Promise<boolean> {
-  await SecureStore.deleteItemAsync(INDEX_KEY).catch(() => {})
-  if (await SecureStore.getItemAsync(INDEX_KEY).catch(() => undefined) === null) return true
-
-  // SecureStore can report success even when a native deletion was dropped.
-  await verifiedWrite(INDEX_KEY, '[]')
-  const stored = await SecureStore.getItemAsync(INDEX_KEY)
-  return stored === null || stored === '[]'
+  // Keep a durable logout boundary even for old items we cannot enumerate.
+  await verifiedWrite(INDEX_KEY, JSON.stringify([STRICT]))
+  return true
 }

@@ -8,6 +8,7 @@ const source = stripTypeScriptTypes(readFileSync(new URL('../src/lib/drafts.ts',
   .replace(/^export /gm, '')
 const start = new Function('SecureStore', source + '\nreturn { saveDraft, loadDraft, clearDrafts }')
 const indexKey = 'honmaru.drafts'
+const revokedIndex = JSON.stringify(['honmaru.drafts.indexed'])
 
 function setup() {
   const disk = new Map()
@@ -158,7 +159,7 @@ test('later edits preserve new drafts when the sign-out retry fails too', async 
   const { draft, fresh, intercept } = setup()
   await draft.saveDraft('old-org', 'room', 'old text', 'v2', 'alice')
   intercept((operation, key, value) => {
-    if (operation === 'delete' || (operation === 'set' && (value === '' || (key === indexKey && value === '[]')))) {
+    if (operation === 'delete' || (operation === 'set' && (value === '' || (key === indexKey && value === revokedIndex)))) {
       throw new Error('cleanup unavailable')
     }
   })
@@ -187,6 +188,7 @@ test('a disk read started before sign-out cannot return the previous account’s
       started.resolve()
       return read.promise
     },
+    setItemAsync: async (id, value) => { disk.set(id, value) },
     deleteItemAsync: async (id) => { disk.delete(id) },
   })
   const old = loadDraft('org', 'room')
@@ -246,7 +248,7 @@ test('a mixed index preserves its valid draft keys and sign-out touches only dra
   assert.equal(await fresh().loadDraft('org', 'elsewhere'), 'new')
 
   await draft.clearDrafts()
-  assert.deepEqual([...disk], [['unrelated.storage', 'keep']])
+  assert.deepEqual([...disk], [[indexKey, revokedIndex], ['unrelated.storage', 'keep']])
 })
 
 test('a cold read distinguishes a temporarily unavailable index from an empty draft', async () => {
@@ -404,7 +406,7 @@ test('storage errors keep the index available for a later sign-out cleanup', asy
   intercept(undefined)
   await draft.clearDrafts()
   assert.equal(await fresh().loadDraft('org', 'room'), '')
-  assert.equal(disk.size, 0)
+  assert.deepEqual([...disk], [[indexKey, revokedIndex]])
 })
 
 test('restart recovers the newest saveable edit from a burst', async () => {
@@ -477,7 +479,7 @@ test('22 small drafts survive a 2048 byte storage limit, send and logout', async
   assert.equal(await read(rooms[16]), '')
   assert.equal(await read(rooms[21]), rooms[21])
   await fresh().clearDrafts()
-  assert.equal(disk.size, 0)
+  assert.deepEqual([...disk], [[indexKey, revokedIndex]])
 })
 
 test('earlier composer saves edits after a failed restore without autosaving the blank box', async () => {
@@ -667,4 +669,57 @@ test('one failed verification read preserves the first burst without rewriting i
   assert.equal(failed, true)
   assert.equal(await fresh().loadDraft('org', 'room'), '29')
   assert.equal(calls.filter(call => call.operation === 'set' && call.key === key).length, 1)
+})
+
+test('missing index recovers only owned chat drafts, including after another save', async () => {
+  const { draft, fresh, disk } = setup()
+  const box = JSON.stringify(['alice', 'room', null])
+  disk.set(chatKey('org', box), 'mine')
+  disk.set(chatKey('org', 'room'), 'unknown')
+  disk.set('honmaru.draft.org_7croom', 'unowned')
+  assert.equal(await draft.loadDraft('org', box), 'mine')
+  await draft.saveDraft('org', 'elsewhere', 'new')
+  const reopened = fresh()
+  assert.equal(await reopened.loadDraft('org', box), 'mine')
+  assert.equal(await reopened.loadDraft('org', JSON.stringify(['bob', 'room', null])), '')
+  assert.equal(await reopened.loadDraft('org', 'room'), '')
+  assert.equal(await reopened.loadDraft('org', 'room', 'v2', 'bob'), '')
+  await reopened.clearDrafts()
+  assert.equal(await fresh().loadDraft('org', box), '')
+})
+
+test('logout with a missing index prevents recovery of unseen owned text', async () => {
+  const { draft, fresh, disk } = setup()
+  const box = JSON.stringify(['alice', 'room', null])
+  disk.set(chatKey('org', box), 'old')
+  await draft.clearDrafts()
+  assert.equal(await fresh().loadDraft('org', box), '')
+})
+
+test('old client sent 15 indexed drafts before upgrade leaving seven owned drafts', async () => {
+  const { draft, disk } = setup()
+  disk.set(indexKey, '[]')
+  for (let i = 15; i < 22; i++) {
+    const box = JSON.stringify(['alice', 'room-rrrrr' + i, null])
+    disk.set(chatKey('org', box), 'old')
+    assert.equal(await draft.loadDraft('org', box), 'old')
+  }
+})
+
+test('interruption immediately after the first text write preserves the burst', async () => {
+  for (const afterLogout of [false, true]) {
+    const { draft, fresh, disk, intercept } = setup()
+    if (afterLogout) await draft.clearDrafts()
+    const box = JSON.stringify(['alice', 'room', null])
+    const key = chatKey('org', box)
+    let snapshot
+    intercept(() => {
+      if (!snapshot && disk.has(key)) snapshot = new Map(disk)
+    })
+    await Promise.all(Array.from({ length: 30 }, (_, i) => draft.saveDraft('org', box, String(i))))
+    assert.ok(snapshot)
+    disk.clear()
+    for (const [id, value] of snapshot) disk.set(id, value)
+    assert.equal(await fresh().loadDraft('org', box), '29')
+  }
 })
