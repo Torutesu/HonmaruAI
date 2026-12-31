@@ -39,8 +39,8 @@ export async function getProfile(db, orgId, agentId) {
 export async function profilesFor(db, orgId, ids) {
   if (!ids.length) return new Map();
   const { results } = await db
-    .prepare(`SELECT * FROM hx_agent_profiles WHERE org_id = ?1 AND agent_id IN (${ids.map((_, i) => `?${i + 2}`).join(",")})`)
-    .bind(orgId, ...ids)
+    .prepare("SELECT * FROM hx_agent_profiles WHERE org_id = ?1 AND agent_id IN (SELECT value FROM json_each(?2))")
+    .bind(orgId, JSON.stringify(ids.map(String)))
     .all();
   return new Map((results || []).map((r) => [r.agent_id, toProfile(r)]));
 }

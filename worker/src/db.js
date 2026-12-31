@@ -645,7 +645,10 @@ export async function ownTitle(db, orgId, githubId) {
 export async function retainMemberships(db, orgId, keep) {
   const ids = [...new Set((keep || []).map(String))].filter(Boolean);
   if (!ids.length) return { removed: 0, logins: [] };
-  const holes = ids.map((_, i) => `?${i + 2}`).join(", ");
+  // One JSON value, not one bound value per collaborator: past 99 of them
+  // the statement went over D1's limit of 100, and pruning never ran.
+  const holes = "SELECT value FROM json_each(?2)";
+  const keepJson = JSON.stringify(ids);
   // GitHub is authoritative only for the members it issued. A collaborator list
   // says nothing about someone who joined by invite, so pruning against it
   // would evict every email member the moment anyone opened the org graph —
@@ -668,20 +671,20 @@ export async function retainMemberships(db, orgId, keep) {
         WHERE m.org_id = ?1 AND m.user_github_id NOT IN (${holes})
           AND m.user_github_id NOT GLOB '*[^0-9]*'`
     )
-    .bind(orgId, ...ids)
+    .bind(orgId, keepJson)
     .all();
   const { meta } = await db
     .prepare(`DELETE FROM memberships WHERE org_id = ?1 AND user_github_id NOT IN (${holes}) ${githubOnly}`)
-    .bind(orgId, ...ids)
+    .bind(orgId, keepJson)
     .run();
   await db.prepare(`DELETE FROM hx_remote_mcp_oauth_credentials WHERE org_id = ?1 AND user_github_id NOT IN (${holes}) ${githubOnly}`)
-    .bind(orgId, ...ids).run().catch((err) => { if (!/no such table/i.test(String(err?.message))) throw err; });
+    .bind(orgId, keepJson).run().catch((err) => { if (!/no such table/i.test(String(err?.message))) throw err; });
   await db.prepare(`DELETE FROM hx_remote_mcp_oauth_states WHERE org_id = ?1 AND user_github_id NOT IN (${holes}) ${githubOnly}`)
-    .bind(orgId, ...ids).run().catch((err) => { if (!/no such table/i.test(String(err?.message))) throw err; });
+    .bind(orgId, keepJson).run().catch((err) => { if (!/no such table/i.test(String(err?.message))) throw err; });
   // Agents belong to the person, so they go the same way.
   await db
     .prepare(`DELETE FROM agents WHERE org_id = ?1 AND user_github_id NOT IN (${holes}) ${githubOnly}`)
-    .bind(orgId, ...ids)
+    .bind(orgId, keepJson)
     .run();
   return { removed: meta?.changes ?? 0, logins: (going || []).map((r) => r.login).filter(Boolean) };
 }

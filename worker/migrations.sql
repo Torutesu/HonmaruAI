@@ -717,3 +717,7 @@ CREATE INDEX IF NOT EXISTS idx_share_tokens_session ON share_tokens(session);
 -- #660: a routine done by one of the team's agents, delivered once per scheduled time.
 ALTER TABLE routines ADD COLUMN agent_id TEXT;
 ALTER TABLE routines ADD COLUMN run_occurrence TEXT;
+-- Sidebar, Activity and the gateway sweep: indexes for queries that read whole tables (audit).
+CREATE INDEX IF NOT EXISTS idx_channel_messages_latest ON channel_messages(org_id, channel, created_at, kind, deleted_at, parent_id, also_channel) WHERE deleted_at IS NULL AND (parent_id IS NULL OR also_channel = 1) AND kind != 'joined';
+CREATE INDEX IF NOT EXISTS idx_channel_messages_org_created ON channel_messages(org_id, created_at);
+CREATE INDEX IF NOT EXISTS hx_gateway_jobs_status ON hx_gateway_jobs(status, created_at);

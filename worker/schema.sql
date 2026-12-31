@@ -672,6 +672,10 @@ CREATE TABLE IF NOT EXISTS channel_messages (
 /* The index for `client_id` is in migrations.sql, after the ALTER that adds
    it, for the same reason as `ref` above. */
 CREATE INDEX IF NOT EXISTS idx_channel_messages ON channel_messages(org_id, channel, created_at);
+/* The sidebar's latest-message index (idx_channel_messages_latest) is in
+   migrations.sql: it names columns added there, as client_id's does. */
+/* Newest first across the workspace: Activity, threads, search. */
+CREATE INDEX IF NOT EXISTS idx_channel_messages_org_created ON channel_messages(org_id, created_at);
 
 /* One emoji from one person on one message. A browser is told who reacted
    by member ref, never by login. */
@@ -2088,6 +2092,8 @@ CREATE TABLE IF NOT EXISTS hx_gateway_acp_agents (org_id TEXT NOT NULL, gateway_
 CREATE TABLE IF NOT EXISTS hx_gateway_jobs (id TEXT PRIMARY KEY, org_id TEXT NOT NULL, gateway_id TEXT NOT NULL REFERENCES hx_gateways(id), created_by TEXT NOT NULL, request_id TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, result TEXT, lease_hash TEXT, lease_until INTEGER, deadline INTEGER, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, acp_progress TEXT, acp_progress_at INTEGER, runtime_log TEXT, runtime_log_seq INTEGER NOT NULL DEFAULT 0, runtime_log_at INTEGER, UNIQUE(org_id, created_by, request_id));
 CREATE TABLE IF NOT EXISTS hx_workflow_agent_invocations (org_id TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES hx_gateway_jobs(id) ON DELETE CASCADE, id TEXT NOT NULL CHECK(length(id)=64), agent_id TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('running','complete','failed')), output TEXT, created_at TEXT NOT NULL, PRIMARY KEY(org_id,job_id,id), CHECK((status IN ('running','failed') AND output IS NULL) OR (status='complete' AND output IS NOT NULL)));
 CREATE INDEX IF NOT EXISTS hx_gateway_jobs_queue ON hx_gateway_jobs(gateway_id, status, created_at);
+/* The minute sweep of running and queued jobs, without reading every job ever run. */
+CREATE INDEX IF NOT EXISTS hx_gateway_jobs_status ON hx_gateway_jobs(status, created_at);
 
 /* Workspace-managed outbound MCP connections. Authentication headers are
    sealed under DATA_KEY; each connection has an explicit tool allowlist. */

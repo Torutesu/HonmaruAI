@@ -318,8 +318,7 @@ async function caller(env, request, orgId) {
 async function namesFor(db, logins) {
   const unique = [...new Set(logins.filter(Boolean))];
   if (!unique.length) return new Map();
-  const marks = unique.map((_, i) => `?${i + 1}`).join(", ");
-  const { results } = await db.prepare(`SELECT login, name FROM users WHERE login IN (${marks})`).bind(...unique).all();
+  const { results } = await db.prepare("SELECT login, name FROM users WHERE login IN (SELECT value FROM json_each(?1))").bind(JSON.stringify(unique)).all();
   return new Map((results || []).map((r) => [r.login, r.name || null]));
 }
 
