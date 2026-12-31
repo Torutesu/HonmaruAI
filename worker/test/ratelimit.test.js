@@ -127,3 +127,18 @@ test("a rate-limited route answers 429 over HTTP", async () => {
   expect(last.status).toBe(429);
   expect((await last.json()).message).toMatch(/too many/i);
 });
+
+test("signing in counts against the address, so a fresh session buys no fresh budget", async () => {
+  const { createSession, upsertUser } = await import("../src/db.js");
+  const body = JSON.stringify({ email: "nobody@example.com", password: "wrong password" });
+  let last;
+  for (let i = 0; i <= LIMITS["oauth/token"].max; i += 1) {
+    // Each attempt under a different real session, as a sign-up hands one out.
+    await upsertUser(env.DB, { githubId: `email:t${i}@x.jp`, login: `u:t${i}@x.jp`, name: "T", avatarUrl: "", locale: "en" });
+    const token = await createSession(env.DB, `email:t${i}@x.jp`, "email-auth");
+    last = await SELF.fetch("https://example.com/auth/login", {
+      method: "POST", body, headers: { "content-type": "application/json", "CF-Connecting-IP": "203.0.113.40", "x-session-token": token },
+    });
+  }
+  expect(last.status).toBe(429);
+});

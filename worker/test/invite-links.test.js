@@ -64,3 +64,28 @@ test("a link older than three days is dead", async () => {
   expect((await res.json()).message).toMatch(/expired|not valid/);
   expect((await call(`/invites/peek?code=${encodeURIComponent(minted.link)}`)).status).toBe(404);
 });
+
+test("a link stops working once the person who made it could no longer make it", async () => {
+  const { upsertUser, upsertMembership, createSession } = await import("../src/db.js");
+  await upsertUser(env.DB, { githubId: "email:ken@x.jp", login: "u:ken@x.jp", name: "Ken", avatarUrl: null, locale: "en" });
+  const ken = await createSession(env.DB, "email:ken@x.jp", "email-auth");
+  // Toru owns the workspace; Mika is an admin there and makes a member link.
+  await env.DB.prepare("UPDATE memberships SET role = 'owner' WHERE org_id = 'personal:toru'").run();
+  await upsertMembership(env.DB, "personal:toru", "email:mika@x.jp", "admin");
+  const link = (await (await post("/invites/create", mika, { orgId: "personal:toru", role: "member" })).json()).code;
+  // An owner's admin link, then the owner steps down to member.
+  const adminLink = (await (await post("/invites/create", toru, { orgId: "personal:toru", role: "admin" })).json()).code;
+  expect(link && adminLink).toBeTruthy();
+
+  // Mika is removed: her link admits nobody, not even herself back in.
+  await env.DB.prepare("DELETE FROM memberships WHERE org_id = 'personal:toru' AND user_github_id = 'email:mika@x.jp'").run();
+  expect((await post("/invites/accept", mika, { code: link })).status).not.toBe(200);
+  expect((await post("/invites/accept", ken, { code: link })).status).not.toBe(200);
+
+  // Toru, demoted to member, cannot raise anyone to admin with the old link.
+  await upsertMembership(env.DB, "personal:toru", "email:ken@x.jp", "owner");
+  await env.DB.prepare("UPDATE memberships SET role = 'member' WHERE org_id = 'personal:toru' AND user_github_id = 'email:toru@x.jp'").run();
+  await post("/invites/accept", toru, { code: adminLink });
+  const role = await env.DB.prepare("SELECT role FROM memberships WHERE org_id = 'personal:toru' AND user_github_id = 'email:toru@x.jp'").first();
+  expect(role.role).toBe("member");
+});
