@@ -82,7 +82,7 @@ import { RecurringAutomationOffer } from './RecurringAutomationOffer'
 import { MessageActions, CardActions, Reactions, EmojiPicker, EmojiPickerAt, EmojiGlyph, ComposerEmojiButton, FormatBar, bulletOnSpace, continueBlock, renderRich, LinkCards, SlashMenu, SchedulePicker, parseScheduleCommand, TypingLine, ReplyQuoteLine, ThreadReplyLine, ReplyingBar, UnsentNote } from './MessageParts'
 import { heard as heardTyping, said, expire, nextExpiry as nextTypingExpiry, typistsIn, typedIn, stoppedIn, sendTyping } from '../utils/typing'
 import type { Typist, TypingEvent, Outgoing as TypingOut, Place, Signal } from '../utils/typing'
-import { quoteOf, refreshQuotes, displayedQuote, replySources, ReferenceReads, missingReplySource } from '../utils/replies'
+import { quoteOf, refreshQuotes, withoutThread, displayedQuote, replySources, ReferenceReads, missingReplySource } from '../utils/replies'
 import { ChannelJournal, ChannelDetails, JamButton, JamBar } from './ChannelPanes'
 import type { DetailsTab, JournalCite, NotifyLevel } from './ChannelPanes'
 import { JamCall } from '../utils/jam'
@@ -2276,6 +2276,20 @@ export const ClassicList: React.FC<Props> = ({
   // conversation, so the message it answered shows the card it became.
   useEffect(() => {
     const myRef = members.find((m) => m.mine)?.ref
+    // A shared reply can already be readable in the room while the thread
+    // lookup is pending. Update that copy without inserting an unseen row.
+    const updateRoomCopy = (msg: ChannelMessage) => {
+      setMessages(prev => {
+        const rows = prev[msg.channel]
+        const existing = rows?.find(row => row.id === msg.id && (row.parentId ?? null) === (msg.parentId ?? null))
+        if (!existing) return prev
+        const current = reconcileMessage(existing, msg)
+        const updated = current.deleted && (current.parentId || !current.replyCount)
+          ? rows.filter(row => row !== existing)
+          : rows.map(row => row === existing ? current : row)
+        return { ...prev, [msg.channel]: refreshQuotes(updated, current) }
+      })
+    }
     const on = (e: Event) => {
       const m = (e as CustomEvent<ChannelMessage>).detail
       if (!m?.channel || cacheScope.current !== messageCache) return
@@ -2287,24 +2301,20 @@ export const ClassicList: React.FC<Props> = ({
       // Denial evicts all threads. A retry can verify one starter and its
       // replies before the room itself is readable again.
       const roomBlocked = messageCache.threads.isRevoked(m.channel)
-      if (roomBlocked) messageCache.holdForRoom(msg)
+      const key = JSON.stringify([m.channel, m.id])
+      const awaitingReply = unverifiedReplies.has(key)
+      if (roomBlocked || awaitingReply || (m.deleted && !m.parentId && !m.replyCount)) messageCache.holdForRoom(msg)
       if (roomBlocked && !messageCache.threads.get(m.channel, m.parentId || m.id)) {
         messageCache.threads.holdForPage(msg, verified => {
           if (cacheScope.current !== messageCache) return
           // Protect delayed history, or update a matching row if it won the race.
           referenceReads.current.receive(verified)
-          setMessages(prev => {
-            const rows = prev[verified.channel]
-            if (!rows?.some(row => row.id === verified.id)) return prev
-            const updated = rows.map(row => row.id === verified.id ? reconcileMessage(row, verified) : row)
-              .filter(row => !row.deleted || (!row.parentId && row.replyCount))
-            return { ...prev, [verified.channel]: refreshQuotes(updated, verified) }
-          })
+          updateRoomCopy(verified)
         })
         return
       }
-      const key = JSON.stringify([m.channel, m.id])
-      if (unverifiedReplies.has(key)) {
+      if (awaitingReply) {
+        if (!roomBlocked) updateRoomCopy(msg)
         // Paging outlives the pane. Only a page containing this ID can
         // commit the update, even if the reader has switched to Activity.
         messageCache.threads.holdForPage(msg)
@@ -2346,7 +2356,7 @@ export const ClassicList: React.FC<Props> = ({
       setMessages((prev) => {
         const list = prev[m.channel]
         if (!list) return prev
-        if (m.deleted && !m.replyCount) return { ...prev, [m.channel]: refreshQuotes(list.filter(x => x.id !== m.id), msg) }
+        if (m.deleted && !m.replyCount) return { ...prev, [m.channel]: refreshQuotes(withoutThread(list, m.id), msg) }
         // Our own, back before the answer to the send, takes the place of
         // the copy on its way rather than showing twice.
         const held = echoOf(list, msg)

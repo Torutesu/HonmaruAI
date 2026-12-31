@@ -25,10 +25,10 @@ const room = (sessionToken: string) => <ClassicList
 
 vi.mock('./Dialog', () => ({ Dialog: ({ children }: React.PropsWithChildren) => <>{children}</> }))
 
-it.each(['denied', 'offscreen', 'edited', 'deleted', 'allowed', 'missing room', 'second reconnect', 'dismissed', 'unavailable', 'deleted thread', 'thread denied'])('rechecks an older linked reply after reconnect (%s)', async mode => {
+it.each(['denied', 'shared', 'offscreen', 'edited', 'deleted', 'allowed', 'missing room', 'second reconnect', 'dismissed', 'unavailable', 'deleted thread', 'thread denied'])('rechecks an older linked reply after reconnect (%s)', async mode => {
   vi.useFakeTimers()
   const parent = message('root', 1)
-  const reply = message('older', 2, { parentId: parent.id })
+  const reply = message('older', 2, { parentId: parent.id, alsoChannel: mode === 'shared' })
   const location = { hash: '' }
   const window = Object.assign(new EventTarget(), {
     location, history: { state: null, pushState: noop, replaceState: noop },
@@ -58,7 +58,7 @@ it.each(['denied', 'offscreen', 'edited', 'deleted', 'allowed', 'missing room', 
     .mockImplementation(() => new Promise<Response>(() => {}))
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.includes('/channels/activity?')) return ++activityReads < 3 ? Response.json({ items: [] }) : activity
-    if (url.includes('/channels/messages?')) return retrying ? page : Response.json({ messages: [parent, message('unrelated', 3)] })
+    if (url.includes('/channels/messages?')) return retrying ? page : Response.json({ messages: [parent, ...(mode === 'shared' ? [reply] : []), message('unrelated', 3)] })
     if (url.includes('/channels/locate?')) return Response.json({ view: channel, parentId: parent.id, id: reply.id })
     if (url.includes('reference=')) return references()
     if (url.includes('/channels/thread?')) {
@@ -90,6 +90,20 @@ it.each(['denied', 'offscreen', 'edited', 'deleted', 'allowed', 'missing room', 
     if (mode === 'deleted thread') {
       expect(tree!.root.findAllByProps({ id: 'msg-unrelated' })).toHaveLength(1)
       expect(tree!.root.findAllByProps({ id: 'msg-thread-root' })).toHaveLength(0)
+      return
+    }
+    if (mode === 'shared') {
+      const cache = channelMessageCache({ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'linked' })
+      const emit = (update: ChannelMessage) => act(async () => {
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: update }))
+      })
+      await emit({ ...reply, body: 'shared edit', contentVersion: 2 })
+      expect(cache.messages[channel].find(row => row.id === reply.id)?.body).toBe('shared edit')
+      expect(cache.threads.get(channel, parent.id)?.replies).toEqual([])
+      expect(tree!.root.findByType(ThreadReferenceDialog).props.message).toBeUndefined()
+      await act(async () => { tree!.root.findByProps({ 'data-activity': '1' }).props.onClick() })
+      await emit({ ...parent, body: '', deleted: true, replyCount: 0 })
+      expect(cache.messages[channel].map(row => row.id)).toEqual(['unrelated'])
       return
     }
     if (mode === 'offscreen') {
