@@ -13,7 +13,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { AppState } from 'react-native'
 import { Api, sessionEnded } from '@honmaru/core'
 import type { Me } from '@honmaru/protocol'
-import { registerForPush, unregisterPush, watchPushToken } from './push'
+import { registerForPush, retryPushRegistration, unregisterPush, watchPushToken } from './push'
 import { clearDrafts } from './drafts'
 
 const TOKEN_KEY = 'honmaru.session'
@@ -135,8 +135,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setMe(who)
       // The channels need not wait on a push permission prompt.
       const version = sessionVersion.current
-      void registerForPush(api).then(device => {
-        if (!device || version !== sessionVersion.current) return
+      void registerForPush(api, () => confirmed.current && client.isCurrentToken(next), ok => {
+        if (version !== sessionVersion.current) return
+        if (!ok) {
+          setPushPending(true)
+          return
+        }
         void persist(async () => {
           if (version !== sessionVersion.current) return
           await SecureStore.deleteItemAsync(PUSH_PENDING_KEY).catch(() => {})
@@ -169,7 +173,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     } finally {
       if (attempt.current === current) attempt.current = null
     }
-  }, [api, persist, replaceSession, stopConfirming])
+  }, [api, client, persist, replaceSession, stopConfirming])
 
   useEffect(() => {
     let wasBackgrounded = AppState.currentState === 'background'
@@ -178,6 +182,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (state !== 'active' || !wasBackgrounded) return
       wasBackgrounded = false
       const saved = client.getToken()
+      if (saved && confirmed.current) retryPushRegistration(api)
       if (!saved || usedForegroundRetry.current || (!attempt.current && retryTimer.current === null)) return
       // One immediate retry before returning to the normal backoff.
       usedForegroundRetry.current = true
@@ -189,7 +194,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       sessionVersion.current += 1
       stopConfirming()
     }
-  }, [client, confirm, stopConfirming])
+  }, [api, client, confirm, stopConfirming])
 
   // The saved token can show the signed-in shell while /me confirms identity
   // and workspace membership for the routes that require them.
@@ -279,6 +284,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         // to retry it, or replay its DELETE with a later user's credentials.
         try {
           await unregisterPush(api)
+          setPushPending(false)
+          await SecureStore.deleteItemAsync(PUSH_PENDING_KEY).catch(() => {})
         } catch {
           setPushPending(true)
           await SecureStore.setItemAsync(PUSH_PENDING_KEY, '1').catch(() => {})

@@ -32,7 +32,7 @@ const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
 function mount(t, { fetchPlan, revision, post, nativeReset, beforeStoreRead, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
-  const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, 'old-device']])
+  const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, post ? 'phone' : 'old-device']])
   const calls = []
   const removals = []
   const push = []
@@ -112,6 +112,7 @@ function mount(t, { fetchPlan, revision, post, nativeReset, beforeStoreRead, rea
         push.push(value.me.userId)
         store.set(pushKey, 'device-' + value.me.userId)
       },
+      retryPushRegistration: realPush.retryPushRegistration,
       unregisterPush: realPush.unregisterPush,
       watchPushToken: () => {},
     },
@@ -707,4 +708,111 @@ test('native cleanup finishes before a new account registers and clears the warn
   assert.deepEqual(events, ['register A', 'remove A', 'reset', 'register B'])
   assert.equal(app.value.pushPending, false)
   assert.equal(app.store.has('honmaru.pushPending'), false)
+})
+
+function pushFixture({ lookup, post, target, storage = new Map() } = {}) {
+  let rotate, handler
+  const active = new Set()
+  const attempts = []
+  const api = {
+    registerDevice: async ({ deviceToken }) => {
+      attempts.push(deviceToken)
+      await post?.(deviceToken)
+      active.add(deviceToken)
+    },
+    unregisterDevice: async token => { active.delete(token) },
+  }
+  const push = compile('apps/mobile/src/lib/push.ts', {
+    '@honmaru/core': {},
+    'expo-device': { isDevice: true },
+    'expo-notifications': {
+      setNotificationHandler(value) { handler = value },
+      addPushTokenListener(fn) { rotate = data => fn({ data }); return { remove() {} } },
+      getPermissionsAsync: async () => ({ status: 'granted' }),
+      getDevicePushTokenAsync: lookup ?? (async () => ({ data: 'first' })),
+    },
+    'expo-secure-store': {
+      getItemAsync: async key => storage.get(key) ?? null,
+      setItemAsync: async (key, value) => storage.set(key, value),
+      deleteItemAsync: async key => storage.delete(key),
+    },
+    'react-native': { Platform: { OS: 'ios' } },
+    'expo-application': { getIosPushNotificationServiceEnvironmentAsync: target ?? (async () => 'production') },
+  })
+  push.watchPushToken(api)
+  return { active, attempts, rotate, handler, start: () => push.registerForPush(api), exit: () => push.unregisterPush(api) }
+}
+
+test('failed rotation keeps both possible registrations removable after restart', async () => {
+  const storage = new Map([[pushKey, 'old']])
+  const app = pushFixture({ storage, post: async () => { throw Error('offline') } })
+  await app.start()
+  const restarted = pushFixture({ storage })
+  restarted.active.add('old')
+  restarted.active.add('first')
+  await restarted.exit()
+  assert.deepEqual([...restarted.active], [])
+})
+
+test('replacement events recover a failed initial registration', async () => {
+  const app = pushFixture({ post: async token => { if (token === 'first') throw Error('offline') } })
+  await app.start()
+  app.rotate('replacement')
+  await flush()
+  assert.deepEqual([...app.active], ['replacement'])
+  assert.equal((await app.handler.handleNotification()).shouldShowBanner, true)
+})
+
+test('a late native lookup cannot replace a newer event', async () => {
+  const lookup = Promise.withResolvers()
+  const app = pushFixture({ lookup: () => lookup.promise })
+  const registering = app.start()
+  await flush()
+  app.rotate('latest')
+  lookup.resolve({ data: 'first' })
+  await registering
+  await flush()
+  assert.deepEqual([...app.active], ['latest'])
+})
+
+test('out-of-order iOS metadata completion keeps the newest token', async () => {
+  let calls = 0
+  const held = Promise.withResolvers()
+  const app = pushFixture({ target: async () => ++calls === 2 ? held.promise : 'production' })
+  await app.start()
+  app.rotate('second')
+  app.rotate('third')
+  await flush()
+  held.resolve('production')
+  await flush()
+  assert.deepEqual([...app.active], ['third'])
+  await app.exit()
+  assert.equal(app.active.size, 0)
+})
+
+test('foreground retries failed registration and clears the warning only after success', async t => {
+  let attempts = 0
+  const app = mount(t, {
+    fetchPlan: () => ok('A'),
+    post: async () => ++attempts === 1 ? denied(503) : Response.json({ ok: true }),
+  })
+  await app.confirmation
+  await flush()
+  assert.equal(app.value.pushPending, true)
+  app.emit('background', 'active')
+  await flush()
+  assert.equal(attempts, 2)
+  assert.equal(app.value.pushPending, false)
+  assert.equal(app.calls.length, 1)
+})
+
+test('a late token lookup after logout cannot register on a new session', async () => {
+  const held = Promise.withResolvers()
+  const app = pushFixture({ target: () => held.promise })
+  const first = app.start()
+  await flush()
+  await app.exit()
+  held.resolve('production')
+  await first
+  assert.deepEqual(app.attempts, [])
 })

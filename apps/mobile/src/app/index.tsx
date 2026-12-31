@@ -23,7 +23,7 @@ export default function Channels() {
   return <>
     {logoutFailed && <Text accessibilityRole="alert" style={styles.error}>You are still signed in. Please retry sign-out.</Text>}
     {pushPending && <Pressable accessibilityRole="button" onPress={() => void Linking.openSettings().catch(() => {})}>
-      <Text accessibilityRole="alert" style={styles.error}>Notification removal is unconfirmed. Turn off Honmaru notifications in Settings before sharing this phone.</Text>
+      <Text accessibilityRole="alert" style={styles.error}>Notification settings could not be synced. Turn off Honmaru notifications in Settings before sharing this phone.</Text>
     </Pressable>}
     <ConfirmedChannels key={JSON.stringify([me.userId, orgId])} />
   </>
