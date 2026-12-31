@@ -132,12 +132,12 @@ export class ThreadMessageCache {
           if (!current()) return 'obsolete'
           // A second reconnect supersedes page contents, not a room denial.
           // Navigation or a cleared account has already failed current().
-          if (response.onRoomDenied) {
-            response.onRoomDenied()
+          if (response.onRoomDenied || response.status === 401 || response.status === 403) {
+            response.onRoomDenied?.()
             return deny()
           }
           if (generation !== this.generation && !signal) break
-          if ([401, 403, 404, 410].includes(response.status) || (response.data?.parent?.deleted && !response.data.parent.replyCount)) return deny()
+          if ([404, 410].includes(response.status) || (response.data?.parent?.deleted && !response.data.parent.replyCount)) return deny()
           if (request.superseded) return replacement()
           if (generation !== this.generation) break
           const data = response.data
