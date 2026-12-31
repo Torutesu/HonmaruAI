@@ -76,7 +76,7 @@ export async function syncConnector(connector, { env, session, orgId, userId, re
 const CLAIM_MS = 10 * 60 * 1000;
 const claimKey = (connectorId) => `claim:${connectorId}`;
 
-async function claimItem(db, connectorId, externalId, githubId, orgId) {
+export async function claimItem(db, connectorId, externalId, githubId, orgId) {
   const now = new Date();
   const res = await db.prepare(
     `INSERT INTO ingested_items (connector, external_id, user_github_id, org_id, card_id, created_at)
@@ -87,7 +87,7 @@ async function claimItem(db, connectorId, externalId, githubId, orgId) {
   return Boolean(res.meta?.changes);
 }
 
-async function releaseItem(db, connectorId, externalId, githubId, orgId) {
+export async function releaseItem(db, connectorId, externalId, githubId, orgId) {
   await db.prepare("DELETE FROM ingested_items WHERE connector = ?1 AND external_id = ?2 AND user_github_id = ?3 AND org_id IS ?4")
     .bind(claimKey(connectorId), externalId, String(githubId), orgId ?? null).run()
     .catch((err) => console.error("sync claim release failed", err?.message || err));

@@ -200,6 +200,19 @@ test("any message can be made a decision afterwards, once; in a direct conversat
   expect((await post("/channels/decide", mika, { orgId: ORG, channel: `dm:${mikaRefs.Kenji}`, messageId: message.id })).status).toBe(404);
 });
 
+test("a double click, or two people at once, make one decision from a message, not two", async () => {
+  const { message } = await (await post("/channels/messages", toru, { orgId: ORG, channel: "b:cafe", body: "Approve the new roaster price" })).json();
+  const ask = () => post("/channels/decide", toru, { orgId: ORG, channel: "b:cafe", messageId: message.id }, { OPENAI_API_KEY: undefined });
+  const statuses = (await Promise.all([ask(), ask()])).map((r) => r.status).sort();
+  expect(statuses).toEqual([202, 409]);
+  const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM cards WHERE org_id = ?1").bind(ORG).first();
+  expect(n).toBe(1);
+  // Done, the claim goes: the message is a decision now, and says so.
+  expect((await ask()).status).toBe(409);
+  const { n: claims } = await env.DB.prepare("SELECT COUNT(*) AS n FROM ingested_items WHERE connector = 'claim:decide'").first();
+  expect(claims).toBe(0);
+});
+
 test("what a channel says is context for Ask and for routines", async () => {
   await post("/channels/messages", mika, { orgId: ORG, channel: "b:cafe", body: "Beans are 20% cheaper at the new place" });
   const talk = await recentBusinessTalk(env.DB, ORG, ["cafe"]);

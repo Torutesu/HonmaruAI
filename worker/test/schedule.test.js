@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { parseSchedule, nextRunAt, nextScheduledRunAt, describeSchedule, isTimeZone, parseCronExpression, validateCronExpression, isIsoInstant } from "../src/schedule.js";
+import { parseSchedule, nextRunAt, nextScheduledRunAt, describeSchedule, isTimeZone, parseCronExpression, validateCronExpression, isIsoInstant, zonedTime } from "../src/schedule.js";
 
 // A routine is made from one sentence. The parser is local, so the same
 // sentence always makes the same schedule and costs nothing.
@@ -86,4 +86,18 @@ test("new schedule forms have clear summaries", () => {
   expect(describeSchedule({ kind: "cron", expr: "0 9 * * 1-5", timezone: "Asia/Tokyo" }, "ja")).toBe("Cron: 0 9 * * 1-5（Asia/Tokyo）");
   expect(describeSchedule({ kind: "every", everyMs: 30 * 60 * 1000 }, "ja")).toBe("30分ごと");
   expect(describeSchedule({ kind: "every", everyMs: 2 * 60 * 60 * 1000 }, "en")).toBe("Every 2 hours");
+});
+
+test("a local time on a daylight-saving change: skipped is after the skip, repeated is its first", () => {
+  const ny = "America/New_York";
+  // 2026-03-08: New York goes from 02:00 EST to 03:00 EDT. 02:30 never happens.
+  expect(zonedTime({ year: 2026, month: 3, day: 8, hour: 2, minute: 30 }, ny).toISOString()).toBe("2026-03-08T07:30:00.000Z");
+  expect(zonedTime({ year: 2026, month: 3, day: 8, hour: 1, minute: 30 }, ny).toISOString()).toBe("2026-03-08T06:30:00.000Z");
+  expect(zonedTime({ year: 2026, month: 3, day: 8, hour: 3, minute: 30 }, ny).toISOString()).toBe("2026-03-08T07:30:00.000Z");
+  // 2026-11-01: 01:30 happens twice; the first is 01:30 EDT.
+  expect(zonedTime({ year: 2026, month: 11, day: 1, hour: 1, minute: 30 }, ny).toISOString()).toBe("2026-11-01T05:30:00.000Z");
+  // East of UTC, the same rules.
+  expect(zonedTime({ year: 2026, month: 3, day: 29, hour: 2, minute: 30 }, "Europe/Berlin").toISOString()).toBe("2026-03-29T01:30:00.000Z");
+  expect(zonedTime({ year: 2026, month: 10, day: 25, hour: 2, minute: 30 }, "Europe/Berlin").toISOString()).toBe("2026-10-25T00:30:00.000Z");
+  expect(zonedTime({ year: 2026, month: 6, day: 1, hour: 9, minute: 0 }, "Asia/Tokyo").toISOString()).toBe("2026-06-01T00:00:00.000Z");
 });

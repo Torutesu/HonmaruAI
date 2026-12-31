@@ -309,6 +309,31 @@ describe('WebSocketClient', () => {
     expect(FakeWebSocket.instances.length).toBe(2)
   })
 
+  it('a socket given up on is ignored when it closes or speaks late, so only one stays open', async () => {
+    vi.useFakeTimers()
+    const { client, socket } = await connectedClient()
+    let events = 0
+    client.onStateChange = () => { events += 1 }
+    // A browser on a dead network delivers the close only much later.
+    socket.close = () => { socket.readyState = FakeWebSocket.CLOSED }
+    await vi.advanceTimersByTimeAsync(25_000 + 10_000)
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(FakeWebSocket.instances.length).toBe(2)
+    const live = FakeWebSocket.instances[1]
+    live.onopen?.()
+    live.emit({ type: 'STATE_SNAPSHOT', snapshot: { cardsById: {} } })
+    const heard = events
+
+    // The old socket's close arrives now, and a stray message with it.
+    socket.onmessage?.({ data: JSON.stringify({ type: 'STATE_SNAPSHOT', snapshot: { cardsById: {} } }) } as MessageEvent)
+    socket.onclose?.()
+    expect(events).toBe(heard)
+    // No third socket is dialled, and the live one's heartbeat still runs.
+    await vi.advanceTimersByTimeAsync(26_000)
+    expect(FakeWebSocket.instances.length).toBe(2)
+    expect(live.sent).toContain('ping')
+  })
+
   it('stops retrying when the relay says the door will not open', async () => {
     vi.useFakeTimers()
     const { client, socket } = await connectedClient()

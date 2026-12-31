@@ -1,3 +1,4 @@
+import { claimItem, releaseItem } from "./sync.js";
 import { prepareConversationMessage, acceptConversationMessage } from './conversationOperations.js';
 import {drainMessageDelivery,messageDeliveryAllowed,discardPendingMessagePushes} from './messageDelivery.js';
 import {externalIdentity,externalReplyGrant} from './harness/externalAssignment.js';
@@ -3186,8 +3187,20 @@ export async function handleChannels(request, env, url, { route, after }) {
     const row = typeof body.messageId === "string" ? await getMessage(env.DB, body.orgId, body.messageId) : null;
     if (!row || row.channel !== resolved.key || row.kind !== "message") return json({ message: "No such message." }, 404);
     if (row.card_id) return json({ message: "That message is already a decision.", cardId: row.card_id }, 409);
+    // One at a time per message: the card is linked only after the model has
+    // answered, seconds later, so a double click or two people asking at once
+    // both passed the check above and made two cards for one message.
+    if (!(await claimItem(env.DB, "decide", row.id, "*", body.orgId))) {
+      return json({ message: "That message is already being made a decision." }, 409);
+    }
     const locale = who.user.locale || "en";
-    after(() => decideFromMessage(env, { orgId: body.orgId, session: who.session, user: who.user, resolved, row, members, route, locale }));
+    after(async () => {
+      try {
+        await decideFromMessage(env, { orgId: body.orgId, session: who.session, user: who.user, resolved, row, members, route, locale });
+      } finally {
+        await releaseItem(env.DB, "decide", row.id, "*", body.orgId);
+      }
+    });
     return json({ deciding: true }, 202);
   }
   // Your agent, answering for you when you are mentioned (proxy.js).

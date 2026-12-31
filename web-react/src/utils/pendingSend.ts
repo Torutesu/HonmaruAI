@@ -28,6 +28,16 @@ export function sendTime(list: ChannelMessage[] | undefined, now = new Date()): 
   return new Date(Math.max(now.getTime(), newest + 1))
 }
 
+/// How far a conversation is read when someone is looking at it: now, or
+/// the newest message shown if that is later. A device whose clock runs
+/// behind the server's otherwise records a read from before the message it
+/// just showed, and that message comes back unread, and is pushed to the
+/// phone a minute later.
+export function readTime(list: ChannelMessage[] | undefined, now = new Date()): string {
+  const newest = (list || []).reduce((n, m) => Math.max(n, Date.parse(m.createdAt) || 0), 0)
+  return new Date(Math.max(now.getTime(), newest)).toISOString()
+}
+
 /// Ours, as it will look once the server has it: written by you, now.
 export function tempMessage(
   said: { channel: string; body: string; parentId?: string | null; files?: FileRef[] },

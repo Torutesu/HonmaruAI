@@ -119,7 +119,13 @@ export class WebSocketClient {
         const ws = new WebSocket(wsUrl.toString())
         this.ws = ws
 
+        // Every handler answers only for the socket that is current. One that
+        // was given up on (the heartbeat dropped it, or connect() was called
+        // again) can still open, speak or close long after: its late close
+        // used to stop the live socket's heartbeat and dial a third, leaving
+        // two open and every event handled twice.
         ws.onopen = () => {
+          if (this.ws !== ws) { try { ws.close() } catch { /* gone */ } resolve(); return }
           this.startHeartbeat(ws)
           try {
             const joinPayload = {
@@ -140,6 +146,7 @@ export class WebSocketClient {
         }
 
         ws.onmessage = (event) => {
+          if (this.ws !== ws) return
           // Anything heard means the socket is alive.
           this.heard()
           if (event.data === 'pong') return
@@ -161,6 +168,7 @@ export class WebSocketClient {
         // throws on a missing argument turns a disconnect into an unhandled
         // error instead of a reconnect.
         ws.onclose = (event?: { code?: number; reason?: string }) => {
+          if (this.ws !== ws) return
           this.stopHeartbeat()
           this.ws = null
           this.joined = false
@@ -261,8 +269,13 @@ export class WebSocketClient {
       this.reconnectTimer = null
     }
     if (this.ws) {
-      this.ws.close()
+      // Let go first: its close, whenever the browser delivers it, is no
+      // longer this client's to act on.
+      const ws = this.ws
       this.ws = null
+      this.joined = false
+      try { ws.close() } catch { /* already gone */ }
+      this.onConnectionChange?.(false)
     }
   }
 
