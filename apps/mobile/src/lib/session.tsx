@@ -78,8 +78,6 @@ function createSessionClient(clearIdentity: () => void) {
 }
 
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [pushPending, setPushPending] = useState(false)
-  const [logoutFailed, setLogoutFailed] = useState(false)
   const [ready, setReady] = useState(false)
   const [token, setToken] = useState<string | null>(null)
   const [me, setMe] = useState<Me | null>(null)
@@ -88,6 +86,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const api = client.api
 
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [pushPending, setPushPending] = useState(false)
+  const [logoutFailed, setLogoutFailed] = useState(false)
   const retries = useRef(0)
   const usedForegroundRetry = useRef(false)
   const attempt = useRef<AbortController | null>(null)
@@ -220,7 +220,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }
 
   const value: SessionValue = {
-    pushPending, logoutFailed,
     ready, api, token, me, orgId, isCurrentToken: client.isCurrentToken,
     signIn: async (next, landIn) => {
       const version = ++sessionVersion.current
@@ -301,6 +300,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         }
       })
     },
+    pushPending, logoutFailed,
     retryConfirmation: () => {
       if (token && client.getToken() === token && (attempt.current || retryTimer.current !== null)) {
         resumeConfirmation(sessionVersion.current)
