@@ -86,6 +86,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const api = client.api
 
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const foregroundTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pushVersion = useRef(0)
   const [pushPending, setPushPending] = useState(false)
   const [logoutFailed, setLogoutFailed] = useState(false)
   const retries = useRef(0)
@@ -101,6 +103,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const stopConfirming = useCallback(() => {
+    if (foregroundTimer.current !== null) clearTimeout(foregroundTimer.current)
+    foregroundTimer.current = null
     if (retryTimer.current !== null) clearTimeout(retryTimer.current)
     retryTimer.current = null
     const current = attempt.current
@@ -137,14 +141,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const version = sessionVersion.current
       void registerForPush(api, () => confirmed.current && client.isCurrentToken(next), ok => {
         if (version !== sessionVersion.current) return
-        if (!ok) {
-          setPushPending(true)
-          return
-        }
+        // Publish in event order. A slow native delete must never dismiss a
+        // later failure. The storage queue preserves that order on disk too.
+        pushVersion.current += 1
+        setPushPending(!ok)
         void persist(async () => {
           if (version !== sessionVersion.current) return
-          await SecureStore.deleteItemAsync(PUSH_PENDING_KEY).catch(() => {})
-          setPushPending(false)
+          if (ok) await SecureStore.deleteItemAsync(PUSH_PENDING_KEY)
+          else await SecureStore.setItemAsync(PUSH_PENDING_KEY, '1')
         })
       })
     } catch (err) {
@@ -184,9 +188,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const saved = client.getToken()
       if (saved && confirmed.current) retryPushRegistration(api)
       if (!saved || usedForegroundRetry.current || (!attempt.current && retryTimer.current === null)) return
-      // One immediate retry before returning to the normal backoff.
+      // Give a response already on its way back one short chance to finish.
       usedForegroundRetry.current = true
-      void confirm(saved)
+      if (!attempt.current) return void confirm(saved)
+      foregroundTimer.current = setTimeout(() => {
+        foregroundTimer.current = null
+        if (!confirmed.current && client.getToken() === saved) void confirm(saved)
+      }, 100)
     })
     return () => {
       sub.remove()
@@ -201,8 +209,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let live = true
     const version = sessionVersion.current
+    const initialPush = pushVersion.current
     void SecureStore.getItemAsync(PUSH_PENDING_KEY).then(flag => {
-      if (live && version === sessionVersion.current && flag) setPushPending(true)
+      if (live && version === sessionVersion.current && initialPush === pushVersion.current && flag) setPushPending(true)
     }).catch(() => {})
     void SecureStore.getItemAsync(TOKEN_KEY)
       .catch(() => null)
@@ -283,7 +292,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         // Device cleanup can fail offline. Never keep an account open just
         // to retry it, or replay its DELETE with a later user's credentials.
         try {
-          await unregisterPush(api)
+          if (!await unregisterPush(api)) throw Error('Notification cleanup incomplete.')
           setPushPending(false)
           await SecureStore.deleteItemAsync(PUSH_PENDING_KEY).catch(() => {})
         } catch {

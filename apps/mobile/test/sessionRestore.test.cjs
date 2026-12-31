@@ -31,14 +31,14 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, { fetchPlan, revision, post, nativeReset, beforeStoreRead, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
+function mount(t, { fetchPlan, revision, post, device = () => 'phone', nativeReset, beforeStoreRead, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
   const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, post ? 'phone' : 'old-device']])
   const calls = []
   const removals = []
   const push = []
   const state = []
   const effects = []
-  let listener
+  let listener, rotate
   let hook = 0
   let draftClears = 0
   let value
@@ -76,7 +76,8 @@ function mount(t, { fetchPlan, revision, post, nativeReset, beforeStoreRead, rea
     '@honmaru/core': core,
     'expo-device': { isDevice: Boolean(post) },
     'expo-notifications': { setNotificationHandler() {}, getPermissionsAsync: async () => ({ status: 'granted' }),
-      getDevicePushTokenAsync: async () => ({ data: 'phone' }), setNotificationChannelAsync: async () => {},
+      addPushTokenListener(fn) { rotate = data => fn({ data }); return { remove() {} } },
+      getDevicePushTokenAsync: async () => ({ data: device() }), setNotificationChannelAsync: async () => {},
       unregisterForNotificationsAsync: nativeReset, AndroidImportance: { HIGH: 5 } },
     'expo-secure-store': secureStore,
     'react-native': { Platform: { OS: 'android' } },
@@ -127,6 +128,7 @@ function mount(t, { fetchPlan, revision, post, nativeReset, beforeStoreRead, rea
   t.after(() => cleanups.forEach(cleanup => cleanup?.()))
   return {
     calls, removals, store, push, confirmation,
+    rotate(data) { const stop = realPush.watchPushToken(value.api); rotate(data); stop() },
     get value() { return value },
     get draftClears() { return draftClears },
     emit: (...states) => states.forEach(next => listener?.(next)),
@@ -146,6 +148,7 @@ test('foreground replaces a stalled /me once and drops its late denial', async (
   app.emit('active', 'inactive', 'active')
   assert.equal(app.calls.length, 1)
   app.emit('background', 'inactive', 'active', 'active', 'background', 'active')
+  t.mock.timers.tick(100)
   await flush()
   assert.equal(app.calls.length, 2)
   assert.equal(app.calls[0].signal?.aborted, true)
@@ -161,11 +164,13 @@ test('foreground replaces a stalled /me once and drops its late denial', async (
 test('current 401 and 409 win over a superseded success', async (t) => {
   for (const status of [401, 409]) {
     await t.test(String(status), async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout'] })
       let finish
       const old = new Promise(resolve => { finish = resolve })
       const app = mount(t, { fetchPlan: n => n === 1 ? old : denied(status) })
       await flush()
       app.emit('background', 'active')
+      t.mock.timers.tick(100)
       await flush()
       finish(ok('A'))
       await flush()
@@ -295,6 +300,7 @@ test('a confirmed user stays in the signed-in shell until push removal settles',
 })
 
 test('a failed sign-out credential deletion resumes confirmation and honors a current denial', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   let finishRecovery, finishRemoval
   const recovery = new Promise(resolve => { finishRecovery = resolve })
   const removal = new Promise(resolve => { finishRemoval = resolve })
@@ -311,6 +317,7 @@ test('a failed sign-out credential deletion resumes confirmation and honors a cu
   })
   await flush()
   app.emit('background', 'active')
+  t.mock.timers.tick(100)
   await flush()
   const leaving = assert.rejects(app.value.signOut(), /credential deletion failed/)
   app.emit('background', 'active')
@@ -654,6 +661,8 @@ test('a corrupt device entry still allows removal using the native device token'
   assert.equal(app.removals.length, 1)
   assert.equal(app.value.token, null)
   assert.equal(app.draftClears, 1)
+  assert.equal(app.value.pushPending, true)
+  assert.equal(app.store.get(pushKey), 'phone')
 })
 
 for (const restoring of [true, false]) {
@@ -815,4 +824,89 @@ test('a late token lookup after logout cannot register on a new session', async 
   held.resolve('production')
   await first
   assert.deepEqual(app.attempts, [])
+})
+
+test('foreground lets a nearly complete confirmation finish even when retry would fail', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const result = Promise.withResolvers()
+  const app = mount(t, { fetchPlan: n => n === 1 ? result.promise : denied(503) })
+  await flush()
+  app.emit('background', 'active')
+  t.mock.timers.tick(40)
+  result.resolve(ok('A'))
+  await flush()
+  t.mock.timers.tick(100)
+  await flush()
+  assert.equal(app.value.me?.userId, 'A')
+  assert.equal(app.calls.length, 1)
+})
+
+test('a stalled POST cannot block the next account or retake its token on late completion', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const old = Promise.withResolvers()
+  let owner
+  const app = mount(t, {
+    fetchPlan: (_, init) => ok(init.headers['x-session-token']),
+    post: async token => {
+      if (token === 'A') await old.promise
+      owner = token
+      return Response.json({ ok: true })
+    },
+  })
+  await app.confirmation
+  await flush()
+  const leaving = app.value.signOut()
+  await flush()
+  t.mock.timers.tick(5000)
+  await leaving
+  await app.value.signIn('B')
+  await flush()
+  assert.equal(owner, 'B')
+  assert.equal(app.value.pushPending, true)
+  old.resolve()
+  await flush()
+  assert.equal(owner, 'B')
+  assert.equal(app.value.pushPending, false)
+})
+
+test('a slow warning clear cannot erase a later registration failure', async t => {
+  const gate = Promise.withResolvers()
+  let posts = 0
+  const app = mount(t, {
+    fetchPlan: () => ok('A'),
+    post: async () => ++posts === 1 ? Response.json({ ok: true }) : denied(503),
+    beforeStoreDelete: key => key === 'honmaru.pushPending' ? gate.promise : undefined,
+  })
+  await app.confirmation
+  await flush()
+  app.rotate('new')
+  await flush()
+  assert.equal(app.value.pushPending, true)
+  gate.resolve()
+  await flush()
+  assert.equal(app.value.pushPending, true)
+  assert.equal(app.store.get('honmaru.pushPending'), '1')
+})
+
+test('a different token cannot clear offline logout cleanup, even through another logout', async t => {
+  let device = 'phone'
+  const app = mount(t, {
+    fetchPlan: (_, init) => ok(init.headers['x-session-token']),
+    post: async () => Response.json({ ok: true }),
+    device: () => device,
+    unregisterDevice: async token => token === 'A' ? denied(503) : Response.json({ ok: true }),
+  })
+  await app.confirmation
+  await flush()
+  await app.value.signOut()
+  device = 'replacement'
+  await app.value.signIn('B')
+  await flush()
+  assert.equal(app.value.pushPending, true)
+  await app.value.signOut()
+  assert.equal(app.store.get('honmaru.pushPending'), '1')
+  device = 'phone'
+  await app.value.signIn('C')
+  await flush()
+  assert.equal(app.value.pushPending, false)
 })
