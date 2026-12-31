@@ -13,12 +13,11 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { AppState } from 'react-native'
 import { Api, sessionEnded } from '@honmaru/core'
 import type { Me } from '@honmaru/protocol'
-import { registerForPush, retryPushRegistration, unregisterPush, watchPushToken } from './push'
+import { registerForPush, unregisterPush, watchPushToken } from './push'
 import { clearDrafts } from './drafts'
 
 const TOKEN_KEY = 'honmaru.session'
 const ORG_KEY = 'honmaru.org'
-const PUSH_PENDING_KEY = 'honmaru.pushPending'
 /// How long to wait before looking again when the server could not be
 /// reached: soon at first, then once a minute.
 const RETRY_MS = [3000, 10000, 30000, 60000]
@@ -26,311 +25,182 @@ const RETRY_MS = [3000, 10000, 30000, 60000]
 /// counts as not reachable, and is tried again later.
 const ME_TIMEOUT_MS = 15000
 
-function confirmWithTimeout(api: Api, controller: AbortController): Promise<Me> {
-  const { signal } = controller
-  let cancel: () => void
-  const stopped = new Promise<never>((_, reject) => {
-    cancel = () => reject(new Error('Session confirmation stopped'))
-    signal.addEventListener('abort', cancel)
+// Both requests belong to one confirmation. The first profile or explicit
+// denial wins. A transport failure cannot discard a still-useful response.
+function checkProfile(api: Api) {
+  let wakeTimer: ReturnType<typeof setTimeout> | undefined
+  let deadline: ReturnType<typeof setTimeout>
+  let cancel!: () => void
+  let resume!: () => void
+  const result = new Promise<Me>((resolve, reject) => {
+    let pending = 1
+    const send = () => {
+      api.me().then(resolve, error => {
+        pending--
+        if (sessionEnded(error) || pending === 0) reject(error)
+      })
+    }
+    cancel = () => reject(new Error('Session changed'))
+    resume = () => {
+      // Most near-complete requests finish without a second network call.
+      if (wakeTimer !== undefined) return
+      pending++
+      wakeTimer = setTimeout(send, 100)
+    }
+    deadline = setTimeout(() => reject(new Error('timed out')), ME_TIMEOUT_MS)
+    send()
+  }).finally(() => {
+    clearTimeout(deadline)
+    clearTimeout(wakeTimer)
   })
-  // Settle our attempt even if the native fetch or response body ignores abort.
-  const timer = setTimeout(() => controller.abort(), ME_TIMEOUT_MS)
-  return Promise.race([api.me(signal), stopped]).finally(() => {
-    clearTimeout(timer)
-    signal.removeEventListener('abort', cancel)
-  })
+  return { result, resume, cancel }
 }
 
 export const API_BASE: string = (Constants.expoConfig?.extra as { apiBase?: string } | undefined)?.apiBase
   || 'https://tiktokforwork.torubj0904.workers.dev'
 
 interface SessionValue {
-  pushPending: boolean
-  logoutFailed: boolean
   ready: boolean
   api: Api
   token: string | null
-  isCurrentToken: (token: string | null) => boolean
   me: Me | null
   orgId: string | null
   /// `orgId`: where to land — the workspace an invitation just let them into.
   signIn: (token: string, orgId?: string | null) => Promise<void>
   signOut: () => Promise<void>
   chooseOrg: (orgId: string) => Promise<void>
-  retryConfirmation: () => void
 }
 
 const SessionContext = createContext<SessionValue | null>(null)
 
 // Keep the request-time credential behind a stable client, outside render.
-function createSessionClient(clearIdentity: () => void) {
+function createSessionClient() {
   let currentToken: string | null = null
   return {
     api: new Api({ base: API_BASE, token: () => currentToken }),
     getToken: () => currentToken,
-    isCurrentToken: (token: string | null) => token !== null && token === currentToken,
-    setToken: (next: string | null) => {
-      // The previous profile cannot authorize screens under a replacement token.
-      if (currentToken !== next) clearIdentity()
-      currentToken = next
-    },
+    setToken: (next: string | null) => { currentToken = next },
   }
 }
 
 export function SessionProvider({ children }: { children: ReactNode }) {
+  const [client] = useState(createSessionClient)
+  const api = client.api
   const [ready, setReady] = useState(false)
   const [token, setToken] = useState<string | null>(null)
   const [me, setMe] = useState<Me | null>(null)
   const [orgId, setOrgId] = useState<string | null>(null)
-  const [client] = useState(() => createSessionClient(() => { setMe(null); setOrgId(null) }))
-  const api = client.api
 
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const foregroundTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const pushVersion = useRef(0)
-  const [pushPending, setPushPending] = useState(false)
-  const [logoutFailed, setLogoutFailed] = useState(false)
   const retries = useRef(0)
-  const usedForegroundRetry = useRef(false)
-  const attempt = useRef<AbortController | null>(null)
-  const confirmed = useRef(false)
-  const sessionVersion = useRef(0)
-  const storage = useRef(Promise.resolve())
-  const persist = useCallback((write: () => Promise<void>) => {
-    const result = storage.current.then(write)
-    storage.current = result.catch(() => {})
-    return result
-  }, [])
-
-  const stopConfirming = useCallback(() => {
-    if (foregroundTimer.current !== null) clearTimeout(foregroundTimer.current)
-    foregroundTimer.current = null
-    if (retryTimer.current !== null) clearTimeout(retryTimer.current)
+  const generation = useRef(0)
+  const check = useRef<ReturnType<typeof checkProfile> | null>(null)
+  const stopRetrying = useCallback(() => {
+    generation.current++
+    check.current?.cancel()
+    check.current = null
+    if (retryTimer.current) clearTimeout(retryTimer.current)
     retryTimer.current = null
-    const current = attempt.current
-    attempt.current = null
-    current?.abort()
+    return generation.current
   }, [])
 
-  const replaceSession = useCallback((next: string | null) => {
-    stopConfirming()
-    setLogoutFailed(false)
-    retries.current = 0
-    usedForegroundRetry.current = false
-    confirmed.current = false
-    // Even a reissued identical token must confirm membership again.
-    if (client.getToken() === next) { setMe(null); setOrgId(null) }
+  const load = useCallback(async function loadSession(next: string | null) {
+    const scope = stopRetrying()
     client.setToken(next)
     setToken(next)
-  }, [client, stopConfirming])
-
-  const confirm = useCallback(async function confirmSession(next: string) {
-    stopConfirming()
-    const current = new AbortController()
-    attempt.current = current
+    if (!next) { setMe(null); return }
+    const stored = await SecureStore.getItemAsync(ORG_KEY)
+    if (scope !== generation.current) return
     try {
-      const stored = await SecureStore.getItemAsync(ORG_KEY)
-      if (attempt.current !== current) return
-      const who = await confirmWithTimeout(api, current)
-      if (attempt.current !== current) return
-      const orgs = who.orgs || []
-      confirmed.current = true
-      setOrgId(orgs.some((o) => o.id === stored) ? stored : (who.orgId || orgs[0]?.id || null))
+      check.current = checkProfile(api)
+      const who = await check.current.result
+      if (scope !== generation.current) return
+      check.current = null
+      retries.current = 0
       setMe(who)
-      // The channels need not wait on a push permission prompt.
-      const version = sessionVersion.current
-      void registerForPush(api, () => confirmed.current && client.isCurrentToken(next), ok => {
-        if (version !== sessionVersion.current) return
-        // Publish in event order. A slow native delete must never dismiss a
-        // later failure. The storage queue preserves that order on disk too.
-        pushVersion.current += 1
-        setPushPending(!ok)
-        void persist(async () => {
-          if (version !== sessionVersion.current) return
-          if (ok) await SecureStore.deleteItemAsync(PUSH_PENDING_KEY)
-          else await SecureStore.setItemAsync(PUSH_PENDING_KEY, '1')
-        })
-      })
+      const orgs = who.orgs || []
+      setOrgId(orgs.some((o) => o.id === stored) ? stored : (who.orgId || orgs[0]?.id || null))
+      // Signed in (just now, or still from last time): this phone gets
+      // pushes for them. Not awaited — the channels need not wait on a prompt.
+      void registerForPush(api)
     } catch (err) {
-      if (attempt.current !== current) return
+      if (scope !== generation.current) return
+      check.current = null
       if (sessionEnded(err)) {
-        sessionVersion.current += 1
-        replaceSession(null)
-        await persist(async () => {
-          // A locked credential must never skip draft cleanup or reject a
-          // background confirmation. Keep later sign-ins behind both writes.
-          await Promise.allSettled([
-            clearDrafts(),
-            SecureStore.deleteItemAsync(TOKEN_KEY)
-              .catch(() => SecureStore.setItemAsync(TOKEN_KEY, '')),
-            SecureStore.deleteItemAsync(ORG_KEY),
-          ])
-        })
+        // The server no longer knows this session: signed out.
+        client.setToken(null)
+        setToken(null); setMe(null); setOrgId(null)
+        await clearDrafts()
+        await SecureStore.deleteItemAsync(TOKEN_KEY)
         return
       }
-      const delay = RETRY_MS[Math.min(retries.current, RETRY_MS.length - 1)]
+      // Not reachable (yet): still signed in, in the workspace of last time,
+      // and another look shortly.
+      setOrgId((current) => current || stored)
+      const wait = RETRY_MS[Math.min(retries.current, RETRY_MS.length - 1)]
       retries.current += 1
-      retryTimer.current = setTimeout(() => {
-        usedForegroundRetry.current = false
-        void confirmSession(next)
-      }, delay)
-    } finally {
-      if (attempt.current === current) attempt.current = null
+      retryTimer.current = setTimeout(() => { if (client.getToken() === next) void loadSession(next) }, wait)
     }
-  }, [api, client, persist, replaceSession, stopConfirming])
+  }, [api, client, stopRetrying])
 
+  // Back in the foreground with the session not yet confirmed: look now
+  // rather than wait out the timer.
   useEffect(() => {
-    let wasBackgrounded = AppState.currentState === 'background'
+    let background = AppState.currentState === 'background'
     const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'background') wasBackgrounded = true
-      if (state !== 'active' || !wasBackgrounded) return
-      wasBackgrounded = false
+      if (state === 'background') background = true
+      if (state !== 'active' || !background) return
+      background = false
       const saved = client.getToken()
-      if (saved && confirmed.current) retryPushRegistration(api)
-      if (!saved || usedForegroundRetry.current || (!attempt.current && retryTimer.current === null)) return
-      // Give a response already on its way back one short chance to finish.
-      usedForegroundRetry.current = true
-      if (!attempt.current) return void confirm(saved)
-      foregroundTimer.current = setTimeout(() => {
-        foregroundTimer.current = null
-        if (!confirmed.current && client.getToken() === saved) void confirm(saved)
-      }, 100)
+      if (saved && retryTimer.current) {
+        retries.current = 0
+        void load(saved)
+      } else if (saved) check.current?.resume()
     })
-    return () => {
-      sub.remove()
-      confirmed.current = false
-      sessionVersion.current += 1
-      stopConfirming()
-    }
-  }, [api, client, confirm, stopConfirming])
+    return () => { sub.remove(); stopRetrying() }
+  }, [client, load, stopRetrying])
 
-  // The saved token can show the signed-in shell while /me confirms identity
-  // and workspace membership for the routes that require them.
+  // Ready as soon as the saved session is read: the screens show at once,
+  // signed in, while the server confirms it (or cannot yet be reached).
   useEffect(() => {
-    let live = true
-    const version = sessionVersion.current
-    const initialPush = pushVersion.current
-    void SecureStore.getItemAsync(PUSH_PENDING_KEY).then(flag => {
-      if (live && version === sessionVersion.current && initialPush === pushVersion.current && flag) setPushPending(true)
-    }).catch(() => {})
+    const scope = generation.current
     void SecureStore.getItemAsync(TOKEN_KEY)
-      .catch(() => null)
       .then((saved) => {
-        if (!live) return
-        if (saved && version === sessionVersion.current) {
-          replaceSession(saved)
-          void confirm(saved)
-        }
+        if (scope !== generation.current) return
+        const loading = load(saved)
         setReady(true)
+        return loading
       })
-    return () => { live = false }
-  }, [confirm, replaceSession])
+      .finally(() => setReady(true))
+  }, [load])
 
   useEffect(() => (token ? watchPushToken(api) : undefined), [api, token])
 
-  const resumeConfirmation = (version: number) => {
-    const saved = client.getToken()
-    if (saved && sessionVersion.current === version && !confirmed.current) void confirm(saved)
-  }
-
   const value: SessionValue = {
-    ready, api, token, me, orgId, isCurrentToken: client.isCurrentToken,
+    ready, api, token, me, orgId,
     signIn: async (next, landIn) => {
-      const version = ++sessionVersion.current
-      stopConfirming()
+      const pending = check.current || retryTimer.current
+      const scope = stopRetrying()
       try {
-        await persist(async () => {
-          if (sessionVersion.current !== version) return
-          const previousToken = client.getToken()
-          const previousOrg = landIn ? await SecureStore.getItemAsync(ORG_KEY) : null
-          if (sessionVersion.current !== version) return
-          if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
-          let committed = false
-          try {
-            if (sessionVersion.current !== version) return
-            await SecureStore.setItemAsync(TOKEN_KEY, next)
-            if (sessionVersion.current !== version) {
-              // A newer sign-in or logout arrived during the native write.
-              // Undo it before the queued operation can read or fail.
-              try {
-                if (previousToken) await SecureStore.setItemAsync(TOKEN_KEY, previousToken)
-                else await SecureStore.deleteItemAsync(TOKEN_KEY)
-              } catch {
-                // If the old credential cannot be restored, sign out rather
-                // than leaving the superseded account ready for restart.
-                replaceSession(null)
-                await SecureStore.deleteItemAsync(TOKEN_KEY)
-                  .catch(() => SecureStore.setItemAsync(TOKEN_KEY, ''))
-              }
-              return
-            }
-            // Publish inside the storage queue, with no await after the check.
-            replaceSession(next)
-            committed = true
-          } finally {
-            if (!committed && landIn) {
-              const restore = previousOrg === null
-                ? SecureStore.deleteItemAsync(ORG_KEY)
-                : SecureStore.setItemAsync(ORG_KEY, previousOrg)
-              await restore.catch(() => {})
-            }
-          }
-        })
-      } catch (err) {
-        // A failed save leaves the old credential in use. Resume its paused
-        // confirmation if this is still the latest session operation.
-        resumeConfirmation(version)
-        throw err
+        await SecureStore.setItemAsync(TOKEN_KEY, next)
+        if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
+      } catch (error) {
+        if (pending && scope === generation.current) void load(client.getToken())
+        throw error
       }
-      if (sessionVersion.current !== version) return
-      await confirm(next)
+      if (scope === generation.current) await load(next)
     },
     signOut: async () => {
-      const version = ++sessionVersion.current
-      stopConfirming()
-      await persist(async () => {
-        // Device cleanup can fail offline. Never keep an account open just
-        // to retry it, or replay its DELETE with a later user's credentials.
-        try {
-          if (!await unregisterPush(api)) throw Error('Notification cleanup incomplete.')
-          setPushPending(false)
-          await SecureStore.deleteItemAsync(PUSH_PENDING_KEY).catch(() => {})
-        } catch {
-          setPushPending(true)
-          await SecureStore.setItemAsync(PUSH_PENDING_KEY, '1').catch(() => {})
-        }
-        try {
-          await SecureStore.deleteItemAsync(TOKEN_KEY)
-          if (await SecureStore.getItemAsync(TOKEN_KEY)) throw Error('Could not sign out on this phone.')
-        } catch (err) {
-          setLogoutFailed(true)
-          resumeConfirmation(version)
-          throw err
-        }
-        try {
-          await SecureStore.deleteItemAsync(ORG_KEY)
-        } finally {
-          // Clear drafts before releasing the session even when workspace cleanup fails.
-          await clearDrafts()
-          replaceSession(null)
-        }
-      })
+      stopRetrying()
+      // First, while the session can still say whose phone this was.
+      await unregisterPush(api)
+      await SecureStore.deleteItemAsync(TOKEN_KEY)
+      await SecureStore.deleteItemAsync(ORG_KEY)
+      await clearDrafts()
+      client.setToken(null)
+      setToken(null); setMe(null); setOrgId(null)
     },
-    pushPending, logoutFailed,
-    retryConfirmation: () => {
-      if (token && client.getToken() === token && (attempt.current || retryTimer.current !== null)) {
-        resumeConfirmation(sessionVersion.current)
-      }
-    },
-    chooseOrg: async (next) => {
-      if (!token || client.getToken() !== token) return
-      const version = sessionVersion.current
-      const isCurrent = () => sessionVersion.current === version && client.getToken() === token
-      await persist(async () => {
-        if (isCurrent()) await SecureStore.setItemAsync(ORG_KEY, next)
-      })
-      if (isCurrent()) setOrgId(next)
-    },
+    chooseOrg: async (next) => { await SecureStore.setItemAsync(ORG_KEY, next); setOrgId(next) },
   }
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>
 }

@@ -8,28 +8,6 @@ import { useSession } from '../lib/session'
 import { WorkspaceMenu } from '../components/WorkspaceMenu'
 
 export default function Channels() {
-  const { me, orgId, token, pushPending, logoutFailed, retryConfirmation, signOut } = useSession()
-  if (!token) return null
-  if (!me) return (
-    <View style={styles.footer}>
-      <Text>Connecting to your workspace…</Text>
-      <Pressable accessibilityRole="button" onPress={retryConfirmation}><Text style={styles.link}>Try again</Text></Pressable>
-      <Pressable accessibilityRole="button" onPress={() => { void signOut().catch(() => {}) }}>
-        <Text style={styles.link}>Sign out</Text>
-      </Pressable>
-      {logoutFailed && <Text accessibilityRole="alert" style={styles.error}>You are still signed in. Please retry sign-out.</Text>}
-    </View>
-  )
-  return <>
-    {logoutFailed && <Text accessibilityRole="alert" style={styles.error}>You are still signed in. Please retry sign-out.</Text>}
-    {pushPending && <Pressable accessibilityRole="button" onPress={() => void Linking.openSettings().catch(() => {})}>
-      <Text accessibilityRole="alert" style={styles.error}>Notification settings could not be synced. Turn off Honmaru notifications in Settings before sharing this phone.</Text>
-    </Pressable>}
-    <ConfirmedChannels key={JSON.stringify([me.userId, orgId])} />
-  </>
-}
-
-function ConfirmedChannels() {
   const { api, orgId, signOut } = useSession()
   const requestId = useRef(0)
   const [channels, setChannels] = useState<Business[]>([])
