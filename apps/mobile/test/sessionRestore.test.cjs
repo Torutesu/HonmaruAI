@@ -27,9 +27,9 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, fetchPlan, { read, save, logout, remove, clear } = {}) {
+function mount(t, fetchPlan, { read, save, logout, remove, clear, saved = 'A' } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const store = new Map([[tokenKey, 'A'], [orgKey, 'A']])
+  const store = new Map([[tokenKey, saved], [orgKey, 'A']])
   const calls = []
   const push = []
   const state = []
@@ -299,7 +299,7 @@ test('failed credential removal restarts the cancelled profile check', async t =
   assert.deepEqual(app.push, ['A'])
 })
 
-test('a denied profile cannot erase a replacement saved during draft cleanup', async t => {
+test('a denied profile cannot erase a replacement requested during draft cleanup', async t => {
   const cleanup = Promise.withResolvers()
   const app = mount(t, n => n === 1 ? denied(401) : ok('B'), { clear: () => cleanup.promise })
   await flush()
@@ -366,8 +366,9 @@ test('failed replacement cannot preserve a denied credential during draft cleanu
     clear: () => cleanup.promise,
   })
   await flush()
-  await assert.rejects(app.value.signIn('B'), /locked/)
+  const switching = assert.rejects(app.value.signIn('B'), /locked/)
   cleanup.resolve()
+  await switching
   await flush()
   assert.equal(app.store.has(tokenKey), false)
 })
@@ -485,9 +486,44 @@ test('stalled cleanup shows sign-in without opening a draft or saving a restart 
   assert.equal(app.value.token, null)
   const switching = app.value.signIn('B')
   await app.advance(61000)
-  assert.equal(app.store.has(tokenKey), false)
+  assert.equal(app.store.get(tokenKey), '')
   assert.deepEqual(app.calls, ['A'])
   cleanup.resolve()
   await switching
+  assert.equal(app.value.me.userId, 'B')
+})
+
+test('restart during denial resumes draft cleanup without using the rejected token', async t => {
+  const cleanup = Promise.withResolvers()
+  let started = false
+  const app = mount(t, () => ok('B'), {
+    saved: '',
+    clear: () => { started = true; return cleanup.promise },
+  })
+  await flush()
+  assert.equal(started, true)
+  assert.deepEqual(app.calls, [])
+  const switching = app.value.signIn('B')
+  await flush()
+  assert.equal(app.store.get(tokenKey), '')
+  cleanup.resolve()
+  await switching
+  assert.deepEqual(app.calls, ['B'])
+  assert.equal(app.store.get(tokenKey), 'B')
+})
+
+test('delayed credential deletion finishes before saving a replacement', async t => {
+  const deletion = Promise.withResolvers()
+  const app = mount(t, n => n === 1 ? denied(409) : ok('B'), {
+    remove: key => key === tokenKey ? deletion.promise : undefined,
+  })
+  await flush()
+  await app.advance(250)
+  const switching = app.value.signIn('B')
+  await flush()
+  assert.deepEqual(app.calls, ['A'])
+  deletion.resolve()
+  await switching
+  assert.equal(app.store.get(tokenKey), 'B')
   assert.equal(app.value.me.userId, 'B')
 })
