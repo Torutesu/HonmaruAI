@@ -2283,7 +2283,21 @@ export const ClassicList: React.FC<Props> = ({
       // Denial evicts all threads. A retry can verify one starter and its
       // replies before the room itself is readable again.
       const roomBlocked = messageCache.threads.isRevoked(m.channel)
-      if (roomBlocked && !messageCache.threads.get(m.channel, m.parentId || m.id)) return
+      if (roomBlocked && !messageCache.threads.get(m.channel, m.parentId || m.id)) {
+        messageCache.threads.holdForPage(msg, verified => {
+          if (cacheScope.current !== messageCache) return
+          // Protect delayed history, or update a matching row if it won the race.
+          referenceReads.current.receive(verified)
+          setMessages(prev => {
+            const rows = prev[verified.channel]
+            if (!rows?.some(row => row.id === verified.id)) return prev
+            const updated = rows.map(row => row.id === verified.id ? reconcileMessage(row, verified) : row)
+              .filter(row => !row.deleted || (!row.parentId && row.replyCount))
+            return { ...prev, [verified.channel]: refreshQuotes(updated, verified) }
+          })
+        })
+        return
+      }
       const key = JSON.stringify([m.channel, m.id])
       if (unverifiedReplies.has(key)) {
         // Paging outlives the pane. Only a page containing this ID can

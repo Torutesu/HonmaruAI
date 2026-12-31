@@ -38,13 +38,12 @@ export class ThreadMessageCache {
   }
   // A live update for an unverified reference may only modify a row
   // returned by a read already in progress. Never insert it into a page.
-  private held = new WeakSet<ChannelMessage>()
-  holdForPage(message: ChannelMessage) {
-    if (!message.parentId) return
-    for (const read of this.pending.get(keyOf(message.channel, message.parentId)) || []) {
+  private held = new WeakMap<ChannelMessage, ((verified: ChannelMessage) => void) | undefined>()
+  holdForPage(message: ChannelMessage, onVerified?: (verified: ChannelMessage) => void) {
+    for (const read of this.pending.get(keyOf(message.channel, message.parentId || message.id)) || []) {
       if (read.superseded) continue
       const update = reconcileMessage(read.changes.get(message.id), message)
-      this.held.add(update)
+      this.held.set(update, onVerified)
       read.changes.set(message.id, update)
     }
   }
@@ -191,7 +190,23 @@ export class ThreadMessageCache {
         if (oldest) perfSample('thread.pages', pages.length)
         let snapshot: ThreadSnapshot | undefined = { ...lastPage, replies: pages.reverse().flat() }
         for (const [id, update] of request.changes) {
-          if (this.held.has(update) && !snapshot.replies.some(row => row.id === id)) request.changes.delete(id)
+          if (!this.held.has(update)) continue
+          const row = update.parentId ? snapshot.replies.find(reply => reply.id === id) : snapshot.parent
+          if (!row) {
+            request.changes.delete(id)
+            continue
+          }
+          // Release only after all pages commit. Cancelled, superseded and
+          // refused reads never publish their events to room history.
+          const verified = this.held.get(update)
+          if (!verified) continue
+          // A confirmed cascade removes the entire thread, so there will
+          // be no snapshot to commit. Keep its deletion in room history.
+          if (!update.parentId && update.deleted && !update.replyCount) {
+            verified(update)
+            return deny()
+          }
+          acceptPages.push(() => verified(reconcileMessage(row, update)))
         }
         if (older && baseline) {
           const known = new Set(baseline.replies.map(row => row.id))

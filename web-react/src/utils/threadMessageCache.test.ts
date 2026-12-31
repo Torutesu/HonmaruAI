@@ -99,6 +99,36 @@ it.each([
   expect(await cache.load('b:a', 'root', reopen)).toEqual(expected)
   expect(reopen).not.toHaveBeenCalled()
 })
+it.each(['success', 'cancel', 'refuse', 'replace', 'cascade'])('keeps recovery events private until verified (%s)', async mode => {
+  const cache = new ThreadMessageCache()
+  cache.forgetChannel('b:a')
+  const response = deferred<{ status: number; data: ThreadSnapshot | null }>()
+  const controller = new AbortController()
+  const pending = cache.loadForLink('b:a', 'root', () => response.promise, controller.signal)
+  await Promise.resolve()
+  const publish = vi.fn()
+  const starter = { ...message('root'), body: mode === 'cascade' ? '' : 'updated', deleted: mode === 'cascade', contentVersion: 2 }
+  cache.holdForPage(starter, publish)
+  cache.holdForPage({ ...message('1', 'root', ''), deleted: true }, publish)
+  cache.holdForPage(message('2', 'root', 'outside page'), publish)
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+  expect(publish).not.toHaveBeenCalled()
+  if (mode === 'cancel') controller.abort()
+  if (mode === 'replace') await cache.loadForLink('b:a', 'root', async () => ok(), new AbortController().signal)
+  response.resolve(mode === 'refuse' ? { status: 403, data: null } : ok())
+  await pending
+  expect(cache.isRevoked('b:a')).toBe(true)
+  if (mode === 'success') {
+    expect(cache.get('b:a', 'root')).toMatchObject({ parent: { body: 'updated' }, replies: [] })
+    expect(publish.mock.calls.map(([row]) => row.id)).toEqual(['root', '1'])
+  } else if (mode === 'cascade') {
+    expect(publish).toHaveBeenCalledExactlyOnceWith(starter)
+    expect(cache.get('b:a', 'root')).toBeUndefined()
+  } else {
+    expect(publish).not.toHaveBeenCalled()
+    expect(cache.get('b:a', 'root')).toEqual(mode === 'replace' ? snapshot() : undefined)
+  }
+})
 it('applies held updates only to replies verified by the pending page', async () => {
   const cache = new ThreadMessageCache()
   await cache.load('b:a', 'root', async () => ok(page(4, 5, 'older')))
