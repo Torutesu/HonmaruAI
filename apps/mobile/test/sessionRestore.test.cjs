@@ -27,7 +27,7 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, fetchPlan, { save, logout } = {}) {
+function mount(t, fetchPlan, { save, logout, remove, clear } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const store = new Map([[tokenKey, 'A'], [orgKey, 'A']])
   const calls = []
@@ -50,7 +50,7 @@ function mount(t, fetchPlan, { save, logout } = {}) {
       await save?.(key, entry)
       store.set(key, entry)
     },
-    deleteItemAsync: async key => { store.delete(key) },
+    deleteItemAsync: async key => { await remove?.(key); store.delete(key) },
   }
   const { SessionProvider } = compile('apps/mobile/src/lib/session.tsx', {
     '@honmaru/core': core,
@@ -82,7 +82,7 @@ function mount(t, fetchPlan, { save, logout } = {}) {
       unregisterPush: async () => logout?.(),
       watchPushToken: () => {},
     },
-    './drafts': { clearDrafts: async () => {} },
+    './drafts': { clearDrafts: async () => clear?.() },
   })
   function render() {
     hook = 0
@@ -231,4 +231,81 @@ test('a transport failure during the grace period keeps the scheduled recovery',
   assert.deepEqual(app.push, ['A'])
   await app.advance(18000)
   assert.equal(app.calls.length, 2)
+})
+
+test('active after inactive immediately retries a pending backoff', async t => {
+  const app = mount(t, n => n < 5 ? denied(503) : ok('A'))
+  await flush()
+  for (const delay of [3000, 10000, 30000]) await app.advance(delay)
+  app.emit('inactive', 'active')
+  await flush()
+  assert.equal(app.value.me?.userId, 'A')
+  await app.advance(60000)
+  assert.equal(app.calls.length, 5)
+})
+
+for (const retry of ['timer', 'resume', 'backup']) {
+  test('failed original keeps normal recovery while backup runs via ' + retry, async t => {
+    const first = Promise.withResolvers()
+    const backup = Promise.withResolvers()
+    const app = mount(t, n => n === 1 ? first.promise : n === 2 ? backup.promise : ok('A'))
+    await flush()
+    app.emit('background', 'active')
+    await app.advance(200)
+    first.resolve(denied(503))
+    await flush()
+    assert.equal(app.value.orgId, 'A')
+    if (retry === 'backup') backup.resolve(ok('A'))
+    if (retry === 'resume') app.emit('background', 'active')
+    await app.advance(retry === 'timer' ? 3000 : 0)
+    assert.equal(app.value.me?.userId, 'A')
+    backup.resolve(denied(401))
+    await app.advance(18000)
+    assert.equal(app.calls.length, retry === 'backup' ? 2 : 3)
+    assert.deepEqual(app.push, ['A'])
+  })
+}
+
+for (const status of [200, 401, 503]) {
+  test('a replacement response after logout cannot publish or retry ' + status, async t => {
+    const cleanup = Promise.withResolvers()
+    const replacement = Promise.withResolvers()
+    const app = mount(t, n => n === 1 ? ok('A') : replacement.promise, { logout: () => cleanup.promise })
+    await flush()
+    const leaving = app.value.signOut()
+    const switching = app.value.signIn('B')
+    await flush()
+    cleanup.resolve()
+    await leaving
+    replacement.resolve(status === 200 ? ok('B') : denied(status))
+    await switching
+    await app.advance(18000)
+    assert.equal(app.value.token, null)
+    assert.equal(app.value.me, null)
+    assert.equal(app.value.orgId, null)
+    assert.deepEqual(app.calls, ['A', 'B'])
+    assert.deepEqual(app.push, ['A'])
+  })
+}
+
+test('failed credential removal restarts the cancelled profile check', async t => {
+  const app = mount(t, n => n === 1 ? new Promise(() => {}) : ok('A'), {
+    remove: key => { if (key === tokenKey) throw Error('locked') },
+  })
+  await flush()
+  await assert.rejects(app.value.signOut(), /locked/)
+  await flush()
+  assert.deepEqual(app.calls, ['A', 'A'])
+  assert.deepEqual(app.push, ['A'])
+})
+
+test('a denied profile cannot erase a replacement saved during draft cleanup', async t => {
+  const cleanup = Promise.withResolvers()
+  const app = mount(t, n => n === 1 ? denied(401) : ok('B'), { clear: () => cleanup.promise })
+  await flush()
+  await app.value.signIn('B')
+  cleanup.resolve()
+  await flush()
+  assert.equal(app.store.get(tokenKey), 'B')
+  assert.equal(app.value.me.userId, 'B')
 })

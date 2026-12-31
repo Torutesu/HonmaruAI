@@ -27,17 +27,18 @@ const ME_TIMEOUT_MS = 15000
 
 // Both requests belong to one confirmation. The first profile or explicit
 // denial wins. A transport failure cannot discard a still-useful response.
-function checkProfile(api: Api) {
+function checkProfile(api: Api, onOriginalFailure: () => void) {
   let wakeTimer: ReturnType<typeof setTimeout> | undefined
   let deadline: ReturnType<typeof setTimeout>
   let cancel!: () => void
   let resume!: () => void
   const result = new Promise<Me>((resolve, reject) => {
     let pending = 1
-    const send = () => {
+    const send = (original: boolean) => {
       api.me().then(resolve, error => {
         pending--
         if (sessionEnded(error) || pending === 0) reject(error)
+        else if (original) onOriginalFailure()
       })
     }
     cancel = () => reject(new Error('Session changed'))
@@ -45,10 +46,10 @@ function checkProfile(api: Api) {
       // Most near-complete requests finish without a second network call.
       if (wakeTimer !== undefined) return
       pending++
-      wakeTimer = setTimeout(send, 100)
+      wakeTimer = setTimeout(() => send(false), 100)
     }
     deadline = setTimeout(() => reject(new Error('timed out')), ME_TIMEOUT_MS)
-    send()
+    send(true)
   }).finally(() => {
     clearTimeout(deadline)
     clearTimeout(wakeTimer)
@@ -110,12 +111,22 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setToken(next)
     if (!next) { setMe(null); return }
     const stored = await SecureStore.getItemAsync(ORG_KEY)
-    if (scope !== generation.current) return
+    const current = () => scope === generation.current && client.getToken() === next
+    if (!current()) return
+    // Keep the original backoff even if the foreground request never answers.
+    // Either request can still confirm or deny before the retry fires.
+    const scheduleRetry = () => {
+      if (!current() || retryTimer.current !== null) return
+      setOrgId((value) => value || stored)
+      const wait = RETRY_MS[Math.min(retries.current, RETRY_MS.length - 1)]
+      retries.current += 1
+      retryTimer.current = setTimeout(() => { if (current()) void loadSession(next) }, wait)
+    }
     try {
-      check.current = checkProfile(api)
+      check.current = checkProfile(api, scheduleRetry)
       const who = await check.current.result
-      if (scope !== generation.current) return
-      check.current = null
+      if (!current()) return
+      stopRetrying()
       retries.current = 0
       setMe(who)
       const orgs = who.orgs || []
@@ -124,22 +135,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       // pushes for them. Not awaited — the channels need not wait on a prompt.
       void registerForPush(api)
     } catch (err) {
-      if (scope !== generation.current) return
+      if (!current()) return
       check.current = null
       if (sessionEnded(err)) {
+        const ended = stopRetrying()
         // The server no longer knows this session: signed out.
         client.setToken(null)
         setToken(null); setMe(null); setOrgId(null)
         await clearDrafts()
-        await SecureStore.deleteItemAsync(TOKEN_KEY)
+        if (generation.current === ended && client.getToken() === null) await SecureStore.deleteItemAsync(TOKEN_KEY)
         return
       }
-      // Not reachable (yet): still signed in, in the workspace of last time,
-      // and another look shortly.
-      setOrgId((current) => current || stored)
-      const wait = RETRY_MS[Math.min(retries.current, RETRY_MS.length - 1)]
-      retries.current += 1
-      retryTimer.current = setTimeout(() => { if (client.getToken() === next) void loadSession(next) }, wait)
+      scheduleRetry()
     }
   }, [api, client, stopRetrying])
 
@@ -149,13 +156,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     let background = AppState.currentState === 'background'
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'background') background = true
-      if (state !== 'active' || !background) return
-      background = false
+      if (state !== 'active') return
       const saved = client.getToken()
       if (saved && retryTimer.current) {
         retries.current = 0
         void load(saved)
-      } else if (saved) check.current?.resume()
+      } else if (saved && background) check.current?.resume()
+      background = false
     })
     return () => { sub.remove(); stopRetrying() }
   }, [client, load, stopRetrying])
@@ -191,12 +198,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (scope === generation.current) await load(next)
     },
     signOut: async () => {
-      stopRetrying()
-      // First, while the session can still say whose phone this was.
-      await unregisterPush(api)
-      await SecureStore.deleteItemAsync(TOKEN_KEY)
+      const saved = client.getToken()
+      const scope = stopRetrying()
+      try {
+        // First, while the session can still say whose phone this was.
+        await unregisterPush(api)
+        await SecureStore.deleteItemAsync(TOKEN_KEY)
+      } catch (error) {
+        // A failed logout must not strand a cancelled confirmation.
+        if (!me && saved && generation.current === scope && client.getToken() === saved) void load(saved)
+        throw error
+      }
       await SecureStore.deleteItemAsync(ORG_KEY)
       await clearDrafts()
+      stopRetrying()
       client.setToken(null)
       setToken(null); setMe(null); setOrgId(null)
     },
