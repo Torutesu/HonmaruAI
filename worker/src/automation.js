@@ -5,8 +5,9 @@ import { listMembers } from "./team.js";
 import { parseSchedule, describeSchedule, isTimeZone } from "./schedule.js";
 import {
   validateRoutineInput, createRoutine, listRoutines, getRoutine, updateRoutine, deleteRoutine,
-  runRoutine, publicRoutine, briefInstruction,
+  runRoutine, publicRoutine, briefInstruction, agentWrites,
 } from "./routines.js";
+import { mayRunAgent } from "./harness/agents.js";
 import { listMemories, getMemory, addMemory, updateMemory, deleteMemory, forgetMemories } from "./memory.js";
 import { createApiToken, listApiTokens, revokeApiToken, handleMcp, serverCard, TOOLS, SCOPES } from "./mcp.js";
 import { loadCopy } from "./copy.js";
@@ -76,10 +77,23 @@ async function resolveRecipient(env, orgId, user, value) {
 }
 
 async function withRecipient(env, orgId, user, r, locale, members) {
-  if (r.recipient_login === user.login) return publicRoutine(r, { locale, recipientName: user.name || user.login });
+  // An agent the owner can no longer run is shown without its name.
+  const agent = r.agent_id && await mayRunAgent(env.DB, orgId, { id: r.agent_id }, user.github_id).catch(() => false)
+    ? await env.DB.prepare("SELECT name FROM custom_agents WHERE org_id = ?1 AND id = ?2 AND deleted_at IS NULL").bind(orgId, r.agent_id).first().catch(() => null)
+    : null;
+  const agentName = agent?.name || null;
+  if (r.recipient_login === user.login) return publicRoutine(r, { locale, recipientName: user.name || user.login, agentName });
   const list = members || await listMembers(env.DB, orgId, user.github_id);
   const m = list.find((x) => x.login === r.recipient_login);
-  return publicRoutine(r, { locale, recipientName: m?.name || "—", recipientRef: m ? `member:${m.ref}` : null });
+  return publicRoutine(r, { locale, recipientName: m?.name || "—", recipientRef: m ? `member:${m.ref}` : null, agentName });
+}
+
+/// A routine may be done only by an agent its owner may run now (a member,
+/// not a guest; the agent not deleted and theirs or shared with them).
+async function agentRefused(env, orgId, who, agentId) {
+  if (!agentId) return null;
+  const ok = await mayRunAgent(env.DB, orgId, { id: agentId }, who.session.github_id).catch(() => false);
+  return ok ? null : json({ message: "No such agent." }, 404);
 }
 
 /// Rules as a browser may see them: who wrote one by name, never by login —
@@ -154,6 +168,8 @@ export async function handleAutomation(request, env, url, ctx = null) {
     }
     const room = await channelRefused(env, orgId, who, checked.value.channel);
     if (room) return room;
+    const agentDenied = await agentRefused(env, orgId, who, checked.value.agent_id);
+    if (agentDenied) return agentDenied;
     // A daily report is a draft of your own day: it only ever comes to you.
     const recipientLogin = DAILY_KINDS.includes(checked.value.kind)
       ? who.user.login
@@ -193,6 +209,7 @@ export async function handleAutomation(request, env, url, ctx = null) {
     if (routineMatch[2]) {
       if (request.method !== "POST") return json({ message: "POST to run." }, 405);
       const out = await runRoutine(env, current, { manual: true });
+      if (out.error === "agent unavailable") return json({ message: "Its agent was deleted, or you can no longer use it. Choose another agent." }, 409);
       if (out.error) return json({ message: out.error === "not a member" ? "The recipient is no longer in this workspace." : "The routine did not run. Try again." }, out.error === "not a member" ? 409 : 502);
       const fresh = await getRoutine(env.DB, orgId, id);
       return json({ cardId: out.card.id, routine: await withRecipient(env, orgId, who.user, fresh, locale) });
@@ -201,8 +218,11 @@ export async function handleAutomation(request, env, url, ctx = null) {
     if (!body || typeof body !== "object") return json({ message: "Invalid JSON body." }, 400);
     const checked = validateRoutineInput(body, { partial: true, locale });
     if (checked.error) return json({ message: checked.error }, 400);
+    if (checked.value.agent_id && !agentWrites(checked.value.kind ?? current.kind)) return json({ message: "A daily plan or report is written by your AI, not an agent." }, 400);
     const room = await channelRefused(env, orgId, who, checked.value.channel);
     if (room) return room;
+    const agentDenied = await agentRefused(env, orgId, who, checked.value.agent_id);
+    if (agentDenied) return agentDenied;
     let recipientLogin;
     if (body.recipient !== undefined) {
       recipientLogin = await resolveRecipient(env, orgId, who.user, body.recipient);

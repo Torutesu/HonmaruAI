@@ -540,7 +540,13 @@ CREATE TABLE IF NOT EXISTS routines (
   updated_at     TEXT NOT NULL,
   /* A daily report's channel (`b:<slug>`): where the owner posts it once
      they have read the draft. Null for every other kind. */
-  channel        TEXT
+  channel        TEXT,
+  /* The team's agent that writes a report or brief, in its own voice:
+     custom_agents.id, rechecked at every run. Null: the workspace's AI. */
+  agent_id       TEXT,
+  /* The scheduled time a claimed run is for, until the run finishes. A run
+     retried after a crash keeps it, so it never delivers that time twice. */
+  run_occurrence TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_routines_due ON routines(enabled, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_routines_org ON routines(org_id);
