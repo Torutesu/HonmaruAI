@@ -1938,6 +1938,7 @@ export const ClassicList: React.FC<Props> = ({
     setMore(prev => ({ ...prev, [channel]: false }))
   }, [messageCache])
   const PAGE = 150
+  const passiveRows = useRef(new WeakSet<ChannelMessage>())
   /// The newest page, laid over what is loaded rather than in place of it:
   /// it is read again on every answer from the AI and after a reconnect, and
   /// replacing took away the older pages somebody had scrolled up to read.
@@ -1958,12 +1959,26 @@ export const ClassicList: React.FC<Props> = ({
         if (!data || !isCurrent() || cacheScope.current !== messageCache) return false
         // What is still on its way, or did not go, is only here: kept —
         // and what did not go before this page loaded, back where it was.
-        const page = (data.messages || []) as ChannelMessage[]
-        readReferences(page)
+        const snapshot = (data.messages || []) as ChannelMessage[]
         const had = messagesRef.current[channel]
+        const gap = leavesGap(had, snapshot, PAGE)
+        // Keep the loaded pages if the latest page can't join them while
+        // the reader is scrolled up or has moved to a different Room.
+        if (returnedAt !== undefined && gap && (shownNow.current.view !== channel || !pinned.current)) return false
+        const page = readReferences(snapshot, true)
+        const hasMore = hasOlder(data, PAGE)
+        if (returnedAt !== undefined) {
+          // A post from another device is history, even when it is mine.
+          for (const row of page) passiveRows.current.add(row)
+          if (gap && loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
+        }
         const back = heldFor(channel, undefined, page)
-        setMessages((prev) => ({ ...prev, [channel]: withHeld(mergeLatestMessages(prev[channel] || [], page, before, leavesGap(prev[channel], page, PAGE), !hasOlder(data, PAGE)), back) }))
-        if (!hasOlder(data, PAGE) || leavesGap(had, page, PAGE) || !reachesPast(had, page)) setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
+        setMessages((prev) => ({
+          ...prev,
+          [channel]: withHeld(mergeLatestMessages(prev[channel] || [], page, before, gap, !hasMore)
+            .filter(m => !m.deleted || (!m.parentId && m.replyCount)), back),
+        }))
+        if (!hasMore || gap || !reachesPast(had, snapshot)) setMore((prev) => ({ ...prev, [channel]: hasMore }))
         maybeNewEmoji(page.map((m) => `${m.body || ''} ${(m.reactions || []).map((r) => r.emoji).join(' ')}`).join(' '))
         if (!hasOlder(data, PAGE)) {
           completeHistory.current.set(channel, (completeHistory.current.get(channel) || 0) + 1)
@@ -2265,15 +2280,16 @@ export const ClassicList: React.FC<Props> = ({
       // read from the refs, not from a flag set for somebody else.
       const reactions = (m.reactions || []).map((r) => ({ ...r, mine: myRef ? r.refs.includes(myRef) : r.mine }))
       const msg = { ...m, mine, reactions }
-      // An older linked reply is outside the authorized page. Keep live
-      // changes out of both the pane and cache until its own read succeeds.
-      // A successful retry can restore this thread before room history.
-      // Denial evicts all thread snapshots, so only reread threads qualify.
-      if (messageCache.threads.isRevoked(m.channel) && !(m.parentId && messageCache.threads.get(m.channel, m.parentId))) return
+      // Denial evicts all threads. A retry can verify one starter and its
+      // replies before the room itself is readable again.
+      const roomBlocked = messageCache.threads.isRevoked(m.channel)
+      if (roomBlocked && !messageCache.threads.get(m.channel, m.parentId || m.id)) return
       const key = JSON.stringify([m.channel, m.id])
       if (unverifiedReplies.has(key)) {
+        // Paging outlives the pane. Only a page containing this ID can
+        // commit the update, even if the reader has switched to Activity.
+        messageCache.threads.holdForPage(msg)
         if (threadOwner.current === messageCache && shownNow.current.thread === m.parentId) {
-          messageCache.threads.holdForPage(msg)
           unverifiedReplies.set(key, reconcileMessage(unverifiedReplies.get(key), msg))
         }
         return
@@ -2300,11 +2316,13 @@ export const ClassicList: React.FC<Props> = ({
         })
         setThreadReplying((prev) => (prev?.quote.id === m.id ? { ...prev, quote: quoteOf(msg) } : prev))
         // Sent to the conversation too: there as well.
-        if (m.alsoChannel) inConversationToo(m.channel, msg)
+        if (!roomBlocked && m.alsoChannel) inConversationToo(m.channel, msg)
         if (m.kind === 'ai') setThinking((prev) => ({ ...prev, [m.channel]: false }))
         if (m.kind === 'agent') agentDone(m.channel, m.agent?.id)
         return
       }
+      setThread((prev) => (prev && prev.channel === m.channel && prev.parent.id === m.id ? (m.deleted && !m.replyCount ? null : { ...prev, parent: { ...reconcileMessage(prev.parent, msg), canRenameThread: msg.deleted ? false : prev.parent.canRenameThread } }) : prev))
+      if (roomBlocked) return
       if (m.channel.startsWith('g:') && !groupsRef.current.some((g) => g.view === m.channel)) setChannelsTick((n) => n + 1)
       setMessages((prev) => {
         const list = prev[m.channel]
@@ -2318,7 +2336,6 @@ export const ClassicList: React.FC<Props> = ({
         return { ...prev, [m.channel]: refreshQuotes(arrive(list, msg), msg) }
       })
       setReplyingTo((prev) => (prev?.quote.id === m.id ? { ...prev, quote: quoteOf(msg) } : prev))
-      setThread((prev) => (prev && prev.parent.id === m.id ? (m.deleted && !m.replyCount ? null : { ...prev, parent: { ...reconcileMessage(prev.parent, msg), canRenameThread: msg.deleted ? false : prev.parent.canRenameThread } }) : prev))
       setActivity((prev) => receiveChannelActivity(prev, msg))
       if (m.kind === 'ai') {
         setThinking((prev) => ({ ...prev, [m.channel]: false }))
@@ -4642,7 +4659,7 @@ export const ClassicList: React.FC<Props> = ({
     const newest = list[list.length - 1]
     const last = followed.current
     const opened = last.el !== el || last.key !== current?.key
-    const newestIsMine = Boolean(newest?.mine && newest.createdAt > last.newestAt)
+    const newestIsMine = Boolean(newest?.mine && newest.createdAt > last.newestAt && !passiveRows.current.has(newest))
     followed.current = { el, key: current?.key, view: current?.view, newestAt: newest?.createdAt || '' }
     const restoring = keepScroll.current !== null
     if (shouldFollow({ opened, atBottom: pinned.current, restoring, newestIsMine })) {

@@ -25,7 +25,7 @@ const room = (sessionToken: string) => <ClassicList
 
 vi.mock('./Dialog', () => ({ Dialog: ({ children }: React.PropsWithChildren) => <>{children}</> }))
 
-it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second reconnect', 'dismissed', 'unavailable', 'deleted thread', 'thread denied'])('rechecks an older linked reply after reconnect (%s)', async mode => {
+it.each(['denied', 'offscreen', 'edited', 'deleted', 'allowed', 'missing room', 'second reconnect', 'dismissed', 'unavailable', 'deleted thread', 'thread denied'])('rechecks an older linked reply after reconnect (%s)', async mode => {
   vi.useFakeTimers()
   const parent = message('root', 1)
   const reply = message('older', 2, { parentId: parent.id })
@@ -47,6 +47,9 @@ it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second recon
   let finishActivity!: (response: Response) => void
   const pending = new Promise<Response>(done => { deny = done })
   const activity = new Promise<Response>(done => { finishActivity = done })
+  let finishPage!: (response: Response) => void
+  const page = new Promise<Response>(done => { finishPage = done })
+  let retrying = false
   let activityReads = 0
   let pages = 0
   const references = vi.fn().mockResolvedValueOnce(Response.json({ reference: reply }))
@@ -55,11 +58,11 @@ it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second recon
     .mockImplementation(() => new Promise<Response>(() => {}))
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.includes('/channels/activity?')) return ++activityReads < 3 ? Response.json({ items: [] }) : activity
-    if (url.includes('/channels/messages?')) return Response.json({ messages: [parent, message('unrelated', 3)] })
+    if (url.includes('/channels/messages?')) return retrying ? page : Response.json({ messages: [parent, message('unrelated', 3)] })
     if (url.includes('/channels/locate?')) return Response.json({ view: channel, parentId: parent.id, id: reply.id })
     if (url.includes('reference=')) return references()
     if (url.includes('/channels/thread?')) {
-      if (url.includes('before=')) return Response.json({ parent, replies: [reply], more: false })
+      if (url.includes('before=')) return mode === 'offscreen' ? page : Response.json({ parent, replies: [reply], more: false })
       pages++
       if (pages === 3 && mode === 'deleted thread') return Response.json({ message: 'No such thread.' }, { status: 404 })
       if (pages === 3 && mode === 'thread denied') return pending
@@ -87,6 +90,18 @@ it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second recon
     if (mode === 'deleted thread') {
       expect(tree!.root.findAllByProps({ id: 'msg-unrelated' })).toHaveLength(1)
       expect(tree!.root.findAllByProps({ id: 'msg-thread-root' })).toHaveLength(0)
+      return
+    }
+    if (mode === 'offscreen') {
+      act(() => tree!.root.findByType(ThreadReferenceDialog).props.onClose())
+      await act(async () => tree!.root.findAllByType('button').find(b => b.children.includes('Load older replies'))!.props.onClick())
+      await act(async () => { tree!.root.findByProps({ 'data-activity': '1' }).props.onClick() })
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: { ...reply, deleted: true, body: '', contentVersion: 2 } }))
+        finishPage(Response.json({ parent, replies: [reply], more: false }))
+      })
+      const cache = channelMessageCache({ httpBase: 'https://example.test', orgId: 'org', sessionToken: 'linked' })
+      expect(cache.threads.get(channel, parent.id)).toMatchObject({ replies: [], more: false })
       return
     }
     if (mode === 'dismissed') act(() => tree!.root.findByType(ThreadReferenceDialog).props.onClose())
@@ -143,9 +158,19 @@ it.each(['denied', 'edited', 'deleted', 'allowed', 'missing room', 'second recon
     expect(JSON.stringify(tree!.toJSON())).not.toContain('"updated"')
     expect(tree!.root.findAllByProps({ id: 'msg-thread-root' })).toHaveLength(0)
     if (mode === 'denied') {
+      retrying = true
       references.mockReset().mockResolvedValueOnce(Response.json({ reference: reply }))
       await act(async () => { window.dispatchEvent(new CustomEvent('honmaru:open-message-id', { detail: reply.id })) })
       await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: { ...parent, body: 'verified starter', contentVersion: 2 } }))
+        window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: message('blocked', 3) }))
+      })
+      expect(cache.threads.get(channel, parent.id)?.parent.body).toBe('verified starter')
+      expect(cache.threads.isRevoked(channel)).toBe(true)
+      expect(tree!.root.findAllByProps({ id: 'msg-blocked' })).toHaveLength(0)
+      await act(async () => finishPage(Response.json({ messages: [parent, message('unrelated', 3)] })))
+      expect(JSON.stringify(tree!.toJSON())).toContain('verified starter')
       expect(tree!.root.findAllByProps({ id: 'msg-unrelated' })).toHaveLength(1)
       await act(async () => {
         window.dispatchEvent(new CustomEvent('honmaru:channel-message', { detail: message('next', 4, { parentId: parent.id }) }))
