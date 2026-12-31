@@ -52,6 +52,26 @@ const absolute = (value, base) => {
   } catch { return null; }
 };
 
+async function readPreviewHtml(response) {
+  if (!response.body) return "";
+  // Workers' Response.text() preserves a leading UTF-8 BOM.
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const reader = response.body.getReader();
+  let html = "";
+  try {
+    while (html.length < MAX_HTML) {
+      const { done, value } = await reader.read();
+      if (done) return (html + decoder.decode()).slice(0, MAX_HTML);
+      html += decoder.decode(value, { stream: true });
+    }
+    // Return the prefix even if the origin is slow to finish cancellation.
+    void reader.cancel().catch(() => {});
+    return html.slice(0, MAX_HTML);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function pageCard(url) {
   let res;
   let finalUrl;
@@ -59,7 +79,7 @@ async function pageCard(url) {
     ({ res, url: finalUrl } = await publicFetch(url, { headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml" }, signal: AbortSignal.timeout(TIMEOUT_MS) }));
   } catch { return null; }
   if (!res.ok || !/html/i.test(res.headers.get("content-type") || "")) return null;
-  const html = (await res.text()).slice(0, MAX_HTML);
+  const html = await readPreviewHtml(res);
   const m = metaOf(html);
   const title = m["og:title"] || m["twitter:title"] || m.__title;
   if (!title) return null;

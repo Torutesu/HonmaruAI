@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { beforeEach, afterEach, expect, test } from "vitest";
+import { beforeEach, afterEach, expect, test, vi } from "vitest";
 import { fetchMock } from "./helpers/fetch-mock.js";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
@@ -20,7 +20,10 @@ beforeEach(async () => {
   await upsertMembership(env.DB, ORG, "7101", "member");
   toru = await createSession(env.DB, "7101", "gho_t");
 });
-afterEach(() => fetchMock.assertNoPendingInterceptors());
+afterEach(() => {
+  vi.restoreAllMocks();
+  fetchMock.assertNoPendingInterceptors();
+});
 
 test("a page's Open Graph tags make its card", async () => {
   fetchMock.get("https://blog.example.com").intercept({ path: "/post", method: "GET" }).reply(200,
@@ -29,6 +32,85 @@ test("a page's Open Graph tags make its card", async () => {
   expect(await previewOf("https://blog.example.com/post")).toMatchObject({
     kind: "page", title: "Pour-over & you", description: "A 1:16 ratio.", image: "https://blog.example.com/cover.jpg", site: "Bean Blog",
   });
+});
+
+const streamUrl = "https://blog.example.com/stream";
+
+function mockPageStream(stream) {
+  vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(stream, {
+    headers: { "content-type": "text/html" },
+  }));
+}
+
+test("decodes split UTF-8 and cancels after 400,000 UTF-16 code units", async () => {
+  const start = '\uFEFF<meta name="description" content="日本🌱">';
+  const title = "<title>At the limit</title>";
+  const html = start + "界".repeat(400_000 - start.length - title.length) + title;
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(html);
+  const split = encoder.encode('\uFEFF<meta name="description" content="').length + 1;
+  const chunks = [
+    bytes.subarray(0, 1),
+    bytes.subarray(1, split),
+    bytes.subarray(split),
+    encoder.encode('<meta property="og:title" content="Beyond the limit">'),
+  ];
+  const cancel = vi.fn();
+  let reads = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      if (reads === chunks.length) controller.close();
+      else controller.enqueue(chunks[reads++]);
+    },
+    cancel,
+  }, { highWaterMark: 0 });
+  mockPageStream(stream);
+
+  expect(await previewOf(streamUrl)).toMatchObject({ title: "At the limit", description: "日本🌱" });
+  expect(reads).toBe(3);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(stream.locked).toBe(false);
+});
+
+test("returns the card while cancellation is pending after the limit", async () => {
+  const title = "<title>Complete prefix</title>";
+  const prefix = new TextEncoder().encode(title.padEnd(400_000, " "));
+  const cleanup = Promise.withResolvers();
+  const cancel = vi.fn(() => cleanup.promise);
+  let sent = false;
+  mockPageStream(new ReadableStream({
+    pull(controller) {
+      if (sent) controller.error(new Error("origin disconnected after the limit"));
+      else {
+        controller.enqueue(prefix);
+        sent = true;
+      }
+    },
+    cancel,
+  }, { highWaterMark: 0 }));
+
+  try {
+    expect(await previewOf(streamUrl)).toMatchObject({ title: "Complete prefix" });
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    cleanup.resolve();
+  }
+});
+
+test("a dropped response before the limit still fails the preview", async () => {
+  const title = new TextEncoder().encode("<title>Incomplete response</title>");
+  let sent = false;
+  mockPageStream(new ReadableStream({
+    pull(controller) {
+      if (sent) controller.error(new Error("origin disconnected before the limit"));
+      else {
+        controller.enqueue(title);
+        sent = true;
+      }
+    },
+  }, { highWaterMark: 0 }));
+
+  await expect(previewOf(streamUrl)).rejects.toThrow("origin disconnected before the limit");
 });
 
 test("a YouTube link plays where it is: title, channel, thumbnail and the video's id", async () => {
