@@ -214,3 +214,13 @@ export class ReferenceReads {
     }
   }
 }
+
+// An unresolved link may outlive its page read. Keep only the public preview
+// for delayed quoting replies, never a source that can enter room history.
+export function unresolvedQuote(message: ChannelMessage, previous?: { quote: ReplyQuote; version: number }) {
+  const version = message.contentVersion || 0
+  if (previous && (previous.quote.deleted || (!message.deleted && previous.version > version))) return previous
+  const quote = quoteOf(message)
+  delete quote.source
+  return { quote, version }
+}

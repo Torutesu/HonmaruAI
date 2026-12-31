@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import type { ChannelMessage } from '../types/card'
-import { SPOILER_MASK, replyExcerpt, quoteOf, refreshQuotes, excerptParts, withoutThread, displayedQuote, replySources, ReferenceReads, missingReplySource } from './replies'
+import { SPOILER_MASK, replyExcerpt, quoteOf, unresolvedQuote, refreshQuotes, excerptParts, withoutThread, displayedQuote, replySources, ReferenceReads, missingReplySource } from './replies'
 
 const msg = (over: Partial<ChannelMessage> = {}): ChannelMessage => ({
   id: 'm1', channel: 'b:cafe', kind: 'message', body: 'Roaster wants +8%', authorName: 'Mika', authorRef: 'r-mika',
@@ -69,6 +69,16 @@ describe('quoteOf', () => {
     const file = { id: 'f1', name: 'menu.png', type: 'image/png', size: 10, url: '/f1' }
     expect(quoteOf(msg({ body: '', files: [file] })).excerpt).toBe('📎 menu.png')
   })
+})
+
+it('keeps only the latest masked preview for delayed replies after paging', () => {
+  const edit = unresolvedQuote(msg({ body: 'edited ||secret||', contentVersion: 2 }))
+  expect(edit.quote.excerpt).toBe('edited ████')
+  expect(edit.quote.source).toBeUndefined()
+  expect(unresolvedQuote(msg({ contentVersion: 1 }), edit)).toBe(edit)
+  const removed = unresolvedQuote(msg({ deleted: true }), edit)
+  expect(removed.quote).toMatchObject({ deleted: true, excerpt: '' })
+  expect(unresolvedQuote(msg({ contentVersion: 3 }), removed)).toBe(removed)
 })
 
 describe('refreshQuotes', () => {

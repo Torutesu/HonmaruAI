@@ -53,17 +53,6 @@ export class ThreadMessageCache {
       read.changes.set(message.id, update)
     }
   }
-  // A live reply may quote a source edited earlier in the same read.
-  // Keep the open pane from writing its old excerpt back over the page.
-  refreshPendingQuote(message: ChannelMessage): ChannelMessage {
-    if (!message.parentId || !message.replyTo || this.isRevoked(message.channel)) return message
-    for (const read of this.pending.get(keyOf(message.channel, message.parentId)) || []) {
-      if (!read.older || read.superseded) continue
-      const source = read.changes.get(message.replyTo.id)
-      if (source && this.held.has(source)) return refreshQuotes([message], source)[0]
-    }
-    return message
-  }
   isRevoked(channel: string) { return this.revoked.has(channel) }
   // A link needs a fresh permission-checked page. A prior hover or reconnect
   // may have started before the link and may read much more than its first page.

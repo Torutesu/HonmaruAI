@@ -82,7 +82,7 @@ import { RecurringAutomationOffer } from './RecurringAutomationOffer'
 import { MessageActions, CardActions, Reactions, EmojiPicker, EmojiPickerAt, EmojiGlyph, ComposerEmojiButton, FormatBar, bulletOnSpace, continueBlock, renderRich, LinkCards, SlashMenu, SchedulePicker, parseScheduleCommand, TypingLine, ReplyQuoteLine, ThreadReplyLine, ReplyingBar, UnsentNote } from './MessageParts'
 import { heard as heardTyping, said, expire, nextExpiry as nextTypingExpiry, typistsIn, typedIn, stoppedIn, sendTyping } from '../utils/typing'
 import type { Typist, TypingEvent, Outgoing as TypingOut, Place, Signal } from '../utils/typing'
-import { quoteOf, refreshQuotes, withoutThread, displayedQuote, replySources, ReferenceReads, missingReplySource } from '../utils/replies'
+import { quoteOf, unresolvedQuote, refreshQuotes, withoutThread, displayedQuote, replySources, ReferenceReads, missingReplySource } from '../utils/replies'
 import { ChannelJournal, ChannelDetails, JamButton, JamBar } from './ChannelPanes'
 import type { DetailsTab, JournalCite, NotifyLevel } from './ChannelPanes'
 import { JamCall } from '../utils/jam'
@@ -964,7 +964,12 @@ export const ClassicList: React.FC<Props> = ({
   const pendingLinkedThread = useRef<{view:string;id:string}|null>(null)
   // Dialog lifetime and access are independent. Closing a dialog, retrying
   // or getting a transient error cannot authorize an unseen reply.
-  const unverifiedReplies = useMemo(() => new Map<string, ChannelMessage | undefined>(), [messageCache])
+  type UnverifiedReply = {
+    parentId?: string | null
+    live?: ChannelMessage
+    preview?: ReturnType<typeof unresolvedQuote>
+  }
+  const unverifiedReplies = useMemo(() => new Map<string, UnverifiedReply | undefined>(), [messageCache])
   const messageLink = useRef<MessageLink | null>(null)
   const cancelMessageLink = () => {
     const link = messageLink.current
@@ -2315,10 +2320,13 @@ export const ClassicList: React.FC<Props> = ({
       // A live event is shared by the room: whose reactions are yours is
       // read from the refs, not from a flag set for somebody else.
       const reactions = (m.reactions || []).map((r) => ({ ...r, mine: myRef ? r.refs.includes(myRef) : r.mine }))
-      const msg = { ...messageCache.threads.refreshPendingQuote(m), mine, reactions }
       // Denial evicts all threads. A retry can verify one starter and its
       // replies before the room itself is readable again.
       const roomBlocked = messageCache.threads.isRevoked(m.channel)
+      const original = !roomBlocked && m.parentId && m.replyTo && !m.replyTo.deleted
+        ? unverifiedReplies.get(JSON.stringify([m.channel, m.replyTo.id])) : undefined
+      const msg = { ...m, mine, reactions }
+      if (original?.preview && original.parentId === m.parentId) msg.replyTo = original.preview.quote
       const key = JSON.stringify([m.channel, m.id])
       const awaitingReply = unverifiedReplies.has(key)
       if (roomBlocked || awaitingReply || (m.deleted && !m.parentId && !m.replyCount)) {
@@ -2349,9 +2357,13 @@ export const ClassicList: React.FC<Props> = ({
         // Paging outlives the pane. Only a page containing this ID can
         // commit the update, even if the reader has switched to Activity.
         messageCache.threads.holdForPage(msg)
-        if (threadOwner.current === messageCache && shownNow.current.thread === m.parentId) {
-          unverifiedReplies.set(key, reconcileMessage(unverifiedReplies.get(key), msg))
-        }
+        const previous = unverifiedReplies.get(key)
+        const shown = threadOwner.current === messageCache && shownNow.current.thread === m.parentId
+        if (shown || !roomBlocked) unverifiedReplies.set(key, {
+          parentId: m.parentId,
+          live: shown ? reconcileMessage(previous?.live, msg) : undefined,
+          preview: roomBlocked ? undefined : unresolvedQuote(msg, previous?.preview),
+        })
         return
       }
       messageCache.threads.change(msg)
@@ -3812,7 +3824,7 @@ export const ClassicList: React.FC<Props> = ({
     if (ask !== referenceAsk.current || pane !== threadAsk.current) return
     const source = response?.ok ? data?.reference as ChannelMessage | undefined : undefined
     const message = source?.id === id && source.channel === channel && source.parentId === parentId
-      ? reconcileMessage(unverifiedReplies.get(key), source) : undefined
+      ? reconcileMessage(unverifiedReplies.get(key)?.live, source) : undefined
     const available = message !== undefined && !message.deleted
     if (available) {
       unverifiedReplies.delete(key)
