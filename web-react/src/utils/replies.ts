@@ -148,6 +148,17 @@ export class ReferenceReads {
     return { epoch: this.epoch, sequence: ++this.sequence }
   }
 
+  // A deletion can arrive for a row the reader has never loaded. Keep the
+  // tombstone through the merge so the old page cannot bring that row back.
+  protectHistory(read: ReferenceRead, list: ChannelMessage[]): ChannelMessage[] {
+    return list.map(row => {
+      const key = `${row.channel}:${row.id}`
+      if ((this.events.get(key) || 0) <= read.sequence) return row
+      const live = this.sources.get(key)
+      return live?.deleted ? live : reconcileMessage(live, row)
+    })
+  }
+
   apply(read: ReferenceRead, list: ChannelMessage[]): void {
     if (read.epoch !== this.epoch) return
     const sources = replySources(list)

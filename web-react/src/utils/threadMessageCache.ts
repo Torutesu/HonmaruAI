@@ -36,6 +36,11 @@ export class ThreadMessageCache {
     const entry = this.entries.get(keyOf(channel, parentId))
     return Boolean(entry && Date.now() - entry.at < FRESH_MS)
   }
+  // A link needs a fresh permission-checked page. A prior hover or reconnect
+  // may have started before the link and may read much more than its first page.
+  loadForLink(channel: string, parentId: string, fetchThread: ReadPage, signal: AbortSignal): Promise<ThreadResult> {
+    return this.read(channel, parentId, fetchThread, true, false, signal)
+  }
   remember(channel: string, parent: ChannelMessage, replies: ChannelMessage[], read = false) {
     const key = keyOf(channel, parent.id)
     if (!read && this.revoked.has(channel) && !this.entries.has(key)) return
@@ -78,11 +83,6 @@ export class ThreadMessageCache {
   }
   loadOlder(channel: string, parentId: string, fetchThread: ReadPage): Promise<ThreadResult> {
     return this.read(channel, parentId, fetchThread, true, true)
-  }
-  // A link needs a fresh permission-checked page. A prior hover or reconnect
-  // may have started before the link and may read much more than its first page.
-  loadForLink(channel: string, parentId: string, fetchThread: ReadPage, signal: AbortSignal): Promise<ThreadResult> {
-    return this.read(channel, parentId, fetchThread, true, false, signal)
   }
   private read(channel: string, parentId: string, fetchThread: ReadPage, force: boolean, older: boolean, signal?: AbortSignal, showLatest?: ShowLatestReplies): Promise<ThreadResult> {
     const key = keyOf(channel, parentId)

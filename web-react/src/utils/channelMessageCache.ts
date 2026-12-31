@@ -19,7 +19,7 @@ export class ChannelMessageCache {
   messages: Record<string, ChannelMessage[]> = {}
   more: Record<string, boolean> = {}
   private fetched = new Map<string, number>()
-  private pending = new Map<string, Promise<void>>()
+  private pending = new Map<string, { task: Promise<void>; started: number; controller: AbortController }>()
   private generation = 0
   private touched = new Map<string, number>()
   /// When each was last read, kept through invalidate(): what tells a read
@@ -38,7 +38,13 @@ export class ChannelMessageCache {
       delete this.messages[channel]; delete this.more[channel]; this.fetched.delete(channel)
     }
   }
-  invalidate() { this.threads.invalidate(); this.generation++; this.fetched.clear(); this.pending.clear() }
+  invalidate() {
+    this.threads.invalidate()
+    this.generation++
+    this.fetched.clear()
+    for (const { controller } of this.pending.values()) controller.abort()
+    this.pending.clear()
+  }
   clear() { this.invalidate(); this.messages = {}; this.more = {}; this.views.clear(); this.threads.clear(); this.lastRead.clear() }
   // A response can span rooms. Only drop rows whose room lost access
   // since that request started, even if a retry has already succeeded.
@@ -50,6 +56,7 @@ export class ChannelMessageCache {
   }
   forget(channel: string) {
     this.deniedAt.set(channel, ++this.revision)
+    this.pending.get(channel)?.controller.abort()
     this.pending.delete(channel)
     this.threads.forgetChannel(channel)
     this.views.delete('threads')
@@ -59,12 +66,13 @@ export class ChannelMessageCache {
     this.fetched.delete(channel)
     this.lastRead.delete(channel)
   }
-  load(channel: string, fetchPage: (isCurrent: () => boolean) => Promise<boolean>, force = false): Promise<void> {
+  load(channel: string, fetchPage: (isCurrent: () => boolean, signal: AbortSignal) => Promise<boolean>, force = false, freshSince?: number): Promise<void> {
     this.touched.set(channel, ++this.sequence)
     const active = this.pending.get(channel)
-    if (active) return active
+    if (active && (freshSince === undefined || active.started >= freshSince)) return active.task
     const at = this.fetched.get(channel)
-    if (!force && at !== undefined && Date.now() - at < FRESH_MS) { perfSample('open.fresh', 1); return Promise.resolve() }
+    if (!force && freshSince === undefined && at !== undefined && Date.now() - at < FRESH_MS) { perfSample('open.fresh', 1); return Promise.resolve() }
+    active?.controller.abort()
     const generation = this.generation
     // Opening, not a refresh: why it is read, measured with how long it takes.
     const last = this.lastRead.get(channel)
@@ -72,16 +80,16 @@ export class ChannelMessageCache {
       : last && last.generation !== generation && Date.now() - last.at < FRESH_MS ? 'open.remount'
         : this.messages[channel]?.length ? 'open.revalidate' : 'open.cold'
     const started = Date.now()
-    const allowed = this.beginRead()
-    const current = () => generation === this.generation && allowed(channel)
-    const task = Promise.resolve().then(() => fetchPage(current)).then((ok) => {
+    const controller = new AbortController()
+    const current = () => !controller.signal.aborted
+    const task = Promise.resolve().then(() => current() && fetchPage(current, controller.signal)).then((ok) => {
       if (ok && current()) {
         this.fetched.set(channel, Date.now())
         this.lastRead.set(channel, { at: Date.now(), generation })
         if (why) perfSample(why, Date.now() - started)
       }
-    }).finally(() => { if (this.pending.get(channel) === task) this.pending.delete(channel) })
-    this.pending.set(channel, task)
+    }).finally(() => { if (this.pending.get(channel)?.task === task) this.pending.delete(channel) })
+    this.pending.set(channel, { task, started, controller })
     return task
   }
 }
@@ -101,8 +109,11 @@ export function mergeLatestMessages(current: ChannelMessage[], page: ChannelMess
   const baseline = new Map(before.map((m) => [m.id, m]))
   const now = new Map(current.map((m) => [m.id, m]))
   const merged = new Map<string, ChannelMessage>()
-  if (!reset && !complete && page.length) for (const m of current) {
-    if (m.createdAt < page[0].createdAt) merged.set(m.id, m)
+  if (!reset && !complete && page.length) {
+    const boundary = current.findIndex(m => m.id === page[0].id)
+    current.forEach((m, i) => {
+      if (m.createdAt < page[0].createdAt || (m.createdAt === page[0].createdAt && i < boundary)) merged.set(m.id, m)
+    })
   }
   for (const m of page) merged.set(m.id, reconcileMessage(now.get(m.id), m))
   // A live change can carry older content than the page we just fetched.

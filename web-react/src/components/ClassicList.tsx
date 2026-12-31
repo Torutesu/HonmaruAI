@@ -493,8 +493,12 @@ export const ClassicList: React.FC<Props> = ({
     const before = referenceReads.current.begin()
     const identity = referenceIdentityRef.current
     const accountCurrent = translationFence()
-    return (list: ChannelMessage[]) => {
-      if (accountCurrent() && referenceIdentityRef.current === identity) referenceReads.current.apply(before, list)
+    return (list: ChannelMessage[], history = false) => {
+      if (!accountCurrent() || referenceIdentityRef.current !== identity) return list
+      const references = referenceReads.current
+      const page = history ? references.protectHistory(before, list) : list
+      references.apply(before, page)
+      return page
     }
   }
   const authHeaders = useMemo(() => ({ 'x-session-token': api.sessionToken }), [api.sessionToken])
@@ -1900,15 +1904,22 @@ export const ClassicList: React.FC<Props> = ({
   // Whether there is more above what is loaded, per conversation: the
   // Worker's `more`, or, from one that does not say, a full page of PAGE.
   const [more, setMore] = useState<Record<string, boolean>>(() => ({ ...messageCache.more }))
+  const loadingOlder = useRef<{ channel: string; controller: AbortController } | null>(null)
   useEffect(() => {
     cacheScope.current = messageCache
     // Events are not received by this component while it is unmounted.
-    return () => { cacheScope.current = null; messageCache.invalidate() }
+    return () => {
+      cacheScope.current = null
+      loadingOlder.current?.controller.abort()
+      messageCache.invalidate()
+    }
   }, [messageCache])
   useEffect(() => { messageCache.remember(messages, more) }, [messageCache, messages, more])
+  const onRoomDenied = useRef<((channel: string) => void) | null>(null)
   const denyRoom = useCallback((channel: string) => {
     if (cacheScope.current !== messageCache) return
     messageCache.forget(channel)
+    if (loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
     setThreadItems(items => items && items.filter(item => item.parent.channel !== channel))
     setActivityItems(items => items && items.filter(item => item.message.channel !== channel))
     if (shownNow.current.view === channel) setPins(null)
@@ -1917,7 +1928,7 @@ export const ClassicList: React.FC<Props> = ({
     setReplyingTo(prev => prev?.view === channel ? null : prev)
     setThreadReplying(prev => prev?.quote.source?.channel === channel ? null : prev)
     setMessages(prev => { const next = { ...prev }; delete next[channel]; return next })
-    if (messageLink.current?.view === channel) cancelMessageLink()
+    onRoomDenied.current?.(channel)
     setMore(prev => ({ ...prev, [channel]: false }))
   }, [messageCache])
   const PAGE = 150
@@ -1926,10 +1937,10 @@ export const ClassicList: React.FC<Props> = ({
   /// replacing took away the older pages somebody had scrolled up to read.
   /// Whether there is more above stays loadOlder's to say once those are
   /// loaded; only a hole too big to join starts again from the page.
-  const loadMessages = useCallback((channel: string, force = true) => messageCache.load(channel, async (isCurrent) => {
+  const loadMessages = useCallback((channel: string, force = true, returnedAt?: number) => messageCache.load(channel, async (isCurrent, signal) => {
     const before = messagesRef.current[channel] || []
     const readReferences = referenceRead()
-    return fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}`, { headers: authHeaders })
+    return fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}`, { headers: authHeaders, signal })
       .then((r) => {
         // The server's own share of the read, apart from the network's (#845).
         const server = r.ok ? serverTotal(r) : null
@@ -1941,7 +1952,6 @@ export const ClassicList: React.FC<Props> = ({
         if (!data || !isCurrent() || cacheScope.current !== messageCache) return false
         // What is still on its way, or did not go, is only here: kept —
         // and what did not go before this page loaded, back where it was.
-        messageCache.threads.authorize(channel)
         const page = (data.messages || []) as ChannelMessage[]
         readReferences(page)
         const had = messagesRef.current[channel]
@@ -1949,10 +1959,11 @@ export const ClassicList: React.FC<Props> = ({
         setMessages((prev) => ({ ...prev, [channel]: withHeld(mergeLatestMessages(prev[channel] || [], page, before, leavesGap(prev[channel], page, PAGE), !hasOlder(data, PAGE)), back) }))
         if (!hasOlder(data, PAGE) || leavesGap(had, page, PAGE) || !reachesPast(had, page)) setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
         maybeNewEmoji(page.map((m) => `${m.body || ''} ${(m.reactions || []).map((r) => r.emoji).join(' ')}`).join(' '))
+        messageCache.threads.authorize(channel)
         return true
       })
       .catch(() => false) // Keep cached messages visible offline; failed loads may retry.
-  }, force), [api.httpBase, api.orgId, authHeaders, maybeNewEmoji, messageCache])
+  }, force, returnedAt), [api.httpBase, api.orgId, authHeaders, maybeNewEmoji, messageCache])
   // Scrolled to the top: the page before, kept in place as it arrives.
   // Keep the request flag out of the timeline's render while history is waiting.
   const olderRequest = useMemo(createOlderRequest, [messageCache])
@@ -1960,17 +1971,18 @@ export const ClassicList: React.FC<Props> = ({
   const loadOlder = useCallback(async (channel: string) => {
     const allowed = messageCache.beginRead()
     const list = messagesRef.current[channel]
-    if (olderRequest.getChannel() || !list?.length || !more[channel]) return
+    if (loadingOlder.current || !list?.length || !more[channel]) return
+    const controller = new AbortController()
+    loadingOlder.current = { channel, controller }
     olderRequest.setChannel(channel)
+    const readReferences = referenceRead()
     try {
-      const readReferences = referenceRead()
-      const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders })
+      const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders, signal: controller.signal })
       if (!allowed(channel) || cacheScope.current !== messageCache) return
       if ([401, 403, 404, 410].includes(res.status)) { denyRoom(channel); return }
       const data = res.ok ? await res.json() : null
-      if (!data || !allowed(channel) || cacheScope.current !== messageCache) return
-      const older = (data.messages || []) as ChannelMessage[]
-      readReferences(older)
+      if (!data || !allowed(channel) || controller.signal.aborted || cacheScope.current !== messageCache) return
+      const older = readReferences(data.messages || [], true).filter(m => !m.deleted || (!m.parentId && m.replyCount))
       // A place is kept only for a page that puts something above. One that
       // adds nothing (the conversation had exactly a page) changes no length,
       // and the place kept would be used by whatever arrived next — a jump
@@ -1988,6 +2000,7 @@ export const ClassicList: React.FC<Props> = ({
       })
       setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
     } catch { /* try again on the next scroll */ } finally {
+      loadingOlder.current = null
       olderRequest.setChannel(null)
     }
   }, [api.httpBase, api.orgId, authHeaders, messageCache, more, olderRequest])
@@ -2011,6 +2024,9 @@ export const ClassicList: React.FC<Props> = ({
     const onCommit = data?.parent ? () => readReferences([data.parent, ...(data.replies || [])]) : undefined
     return { status: response.status, data, onCommit }
   }, [api.httpBase, api.orgId, authHeaders, messageCache])
+  onRoomDenied.current = channel => {
+    if (messageLink.current?.view === channel) cancelMessageLink()
+  }
   const noticeThreadDenial = useCallback((channel: string, parentId: string) => {
     if (cacheScope.current !== messageCache) return
     const link = messageLink.current
