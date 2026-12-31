@@ -1,6 +1,7 @@
 import type { ChannelMessage } from '../types/card'
 import { isTemp } from './pendingSend'
 import { ViewCache } from './viewCache'
+import { refreshQuotes } from './replies'
 import { reconcileMessage } from './messageState'
 import { ThreadMessageCache } from './threadMessageCache'
 import { perfSample } from './perfSamples'
@@ -44,7 +45,7 @@ export class ChannelMessageCache {
     if (!controller || controller.signal !== signal || signal.aborted) return rows
     return this.recoverHistory(channel, controller, rows)
   }
-  recoverHistory(channel: string, controller: AbortController, rows: ChannelMessage[]): ChannelMessage[] {
+  recoverHistory(channel: string, controller: AbortController, rows: ChannelMessage[], onQuote?: (source: ChannelMessage) => void): ChannelMessage[] {
     const updates = this.recovering.get(controller)
     if (!updates || controller.signal.aborted) return rows
     this.recovering.delete(controller)
@@ -53,7 +54,15 @@ export class ChannelMessageCache {
       const starter = row.parentId ? updates.get(row.parentId) : undefined
       if (starter?.deleted && !starter.parentId && !starter.replyCount) return { ...row, deleted: true, body: '' }
       const update = updates.get(row.id)
-      return update && (update.parentId ?? null) === (row.parentId ?? null) ? reconcileMessage(row, update) : row
+      let current = update && (update.parentId ?? null) === (row.parentId ?? null) ? reconcileMessage(row, update) : row
+      for (const quote of [current.replyTo, current.threadParent]) {
+        if (!quote || quote.deleted) continue
+        const source = updates.get(quote.id)
+        if (!source) continue
+        current = refreshQuotes([current], source)[0]
+        onQuote?.(source)
+      }
+      return current
     })
   }
   remember(messages: Record<string, ChannelMessage[]>, more: Record<string, boolean>) {

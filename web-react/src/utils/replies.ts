@@ -52,10 +52,15 @@ export function quoteOf(m: ChannelMessage): ReplyQuote {
 export function refreshQuotes(list: ChannelMessage[], changed: ChannelMessage): ChannelMessage[] {
   if (!list.some((x) => x.replyTo?.id === changed.id || x.threadParent?.id === changed.id)) return list
   const quote = quoteOf(changed)
+  // A masked excerpt must never acquire the hidden body on refresh.
+  const excerptOnly = { ...quote }
+  delete excerptOnly.source
+  const refresh = (previous: ReplyQuote) => previous.deleted ? previous
+    : !previous.source || changed.body?.includes('||') ? excerptOnly : quote
   return list.map((x) => x.replyTo?.id !== changed.id && x.threadParent?.id !== changed.id ? x : {
     ...x,
-    ...(x.replyTo?.id === changed.id ? { replyTo: quote } : {}),
-    ...(x.threadParent?.id === changed.id ? { threadParent: quote } : {}),
+    ...(x.replyTo?.id === changed.id ? { replyTo: refresh(x.replyTo) } : {}),
+    ...(x.threadParent?.id === changed.id ? { threadParent: refresh(x.threadParent) } : {}),
   })
 }
 

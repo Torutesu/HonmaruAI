@@ -87,6 +87,18 @@ describe('refreshQuotes', () => {
     expect(next[0].replyTo).toMatchObject({ id: 'm1', deleted: true, excerpt: '', authorName: null })
   })
 
+  it('updates masked excerpts without exposing the body or restoring a deleted quote', () => {
+    const masked = { ...reply, replyTo: { ...quoteOf(original), source: undefined } }
+    const edit = { ...original, body: 'new ||hidden||' }
+    const next = refreshQuotes([masked, reply], edit)
+    for (const row of next) {
+      expect(row.replyTo?.excerpt).toBe('new ████')
+      expect(row.replyTo?.source).toBeUndefined()
+    }
+    const gone = refreshQuotes(next, { ...original, deleted: true })
+    expect(refreshQuotes(gone, edit)[0].replyTo?.deleted).toBe(true)
+  })
+
   it('hands back the same list when nothing quotes the message', () => {
     const list = [original, other]
     expect(refreshQuotes(list, { ...other, body: 'changed' })).toBe(list)

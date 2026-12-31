@@ -2019,7 +2019,9 @@ export const ClassicList: React.FC<Props> = ({
       // A room opened during the read has its own scroll position.
       // Only this accepted page can verify a pending linked reply outside
       // the loaded room. Keep its quotes in sync with the reconciled row.
-      const page = messageCache.recoverHistory(channel, controller, older)
+      const page = messageCache.recoverHistory(channel, controller, older, source => {
+        if (referenceUpdates.current.has(`${channel}:${source.id}`)) referenceReads.current.receive(source)
+      })
       page.forEach((row, index) => {
         if (row !== older[index]) referenceReads.current.receive(row)
       })
@@ -2289,7 +2291,11 @@ export const ClassicList: React.FC<Props> = ({
       setMessages(prev => {
         const rows = prev[msg.channel]
         const existing = rows?.find(row => row.id === msg.id && (row.parentId ?? null) === (msg.parentId ?? null))
-        if (!existing) return prev
+        if (!existing) {
+          if (!rows) return prev
+          const updated = refreshQuotes(rows, msg)
+          return updated === rows ? prev : { ...prev, [msg.channel]: updated }
+        }
         const current = reconcileMessage(existing, msg)
         const updated = current.deleted && (current.parentId || !current.replyCount)
           ? rows.filter(row => row !== existing)
@@ -2327,6 +2333,13 @@ export const ClassicList: React.FC<Props> = ({
         if (!roomBlocked) {
           if (referenceUpdates.current.has(`${m.channel}:${m.id}`)) referenceReads.current.receive(msg)
           updateRoomCopy(msg)
+          // A masked quote has no source record. Update the quote itself
+          // without adding the unresolved reply to the thread.
+          setThread(prev => {
+            if (!prev || prev.channel !== m.channel || prev.parent.id !== m.parentId) return prev
+            const replies = refreshQuotes(prev.replies, msg)
+            return replies === prev.replies ? prev : { ...prev, replies }
+          })
         }
         // Paging outlives the pane. Only a page containing this ID can
         // commit the update, even if the reader has switched to Activity.

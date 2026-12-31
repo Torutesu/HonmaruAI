@@ -60,6 +60,17 @@ it('keeps changes private to the matching earlier page until it succeeds', () =>
   expect(cache.recoverHistory('b:a', cancelled, [reply])).toEqual([reply])
   expect(cache.recoverHistory('b:a', older, [reply])).toEqual([{ ...reply, body: 'edited' }])
 })
+it('updates a delayed quote without inserting its thread-only source', () => {
+  const cache = new ChannelMessageCache()
+  const page = new AbortController()
+  const source = { ...message('1', 'edited ||secret||'), parentId: 'root' }
+  const row = { ...message('2'), replyTo: { id: '1', kind: source.kind, authorName: null, authorRef: null, excerpt: 'old', deleted: false } }
+  cache.holdForRoom(source, page)
+  const recovered = cache.recoverHistory('b:a', page, [row])
+  expect(recovered.map(item => item.id)).toEqual(['2'])
+  expect(recovered[0].replyTo?.excerpt).toBe('edited ████')
+  expect(recovered[0].replyTo?.source).toBeUndefined()
+})
 it('retries failures and refreshes stale or invalidated channels', async () => {
   const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
   const cache = new ChannelMessageCache()
