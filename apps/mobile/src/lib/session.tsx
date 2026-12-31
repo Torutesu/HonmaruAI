@@ -25,6 +25,17 @@ const RETRY_MS = [3000, 10000, 30000, 60000]
 /// counts as not reachable, and is tried again later.
 const ME_TIMEOUT_MS = 15000
 
+// The API can return null for an empty or truncated 200 response. Validate
+// the identity and workspace fields before either request can win.
+function profileFromResponse(who: Me): Me {
+  const validId = (id: unknown) => typeof id === 'string' && id.trim().length > 0
+  if (!validId(who?.userId) || (who.orgId !== null && !validId(who.orgId)) ||
+      (who.orgs !== undefined && (!Array.isArray(who.orgs) || !who.orgs.every(org => validId(org?.id))))) {
+    throw new Error('Invalid profile response')
+  }
+  return who
+}
+
 // Both requests belong to one confirmation. The first profile or explicit
 // denial wins. A transport failure cannot discard a still-useful response.
 function checkProfile(api: Api, onOriginalFailure: () => void) {
@@ -35,7 +46,7 @@ function checkProfile(api: Api, onOriginalFailure: () => void) {
   const result = new Promise<Me>((resolve, reject) => {
     let pending = 1
     const send = (original: boolean) => {
-      api.me().then(resolve, error => {
+      api.me().then(profileFromResponse).then(resolve, error => {
         pending--
         if (sessionEnded(error) || pending === 0) reject(error)
         else if (original) onOriginalFailure()
@@ -138,12 +149,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (!current()) return
       check.current = null
       if (sessionEnded(err)) {
-        const ended = stopRetrying()
+        stopRetrying()
         // The server no longer knows this session: signed out.
         client.setToken(null)
         setToken(null); setMe(null); setOrgId(null)
-        await clearDrafts()
-        if (generation.current === ended && client.getToken() === null) await SecureStore.deleteItemAsync(TOKEN_KEY)
+        // Start removal while the denied session still owns the credential.
+        // A later failed sign-in must not cancel it during draft cleanup.
+        await Promise.all([SecureStore.deleteItemAsync(TOKEN_KEY), clearDrafts()])
         return
       }
       scheduleRetry()
@@ -209,11 +221,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (!me && saved && generation.current === scope && client.getToken() === saved) void load(saved)
         throw error
       }
-      await SecureStore.deleteItemAsync(ORG_KEY)
-      await clearDrafts()
-      stopRetrying()
-      client.setToken(null)
-      setToken(null); setMe(null); setOrgId(null)
+      // Once the credential is gone, workspace cleanup cannot keep it live.
+      try {
+        await SecureStore.deleteItemAsync(ORG_KEY)
+      } finally {
+        stopRetrying()
+        client.setToken(null)
+        setToken(null); setMe(null); setOrgId(null)
+        await clearDrafts()
+      }
     },
     chooseOrg: async (next) => { await SecureStore.setItemAsync(ORG_KEY, next); setOrgId(next) },
   }

@@ -309,3 +309,61 @@ test('a denied profile cannot erase a replacement saved during draft cleanup', a
   assert.equal(app.store.get(tokenKey), 'B')
   assert.equal(app.value.me.userId, 'B')
 })
+
+for (const body of ['', '{"userId":', '{}', '{"userId":"A","orgs":[null]}', '{"userId":"A","orgId":42}']) {
+  test('invalid profile retries without publishing ' + JSON.stringify(body), async t => {
+    const app = mount(t, n => n === 1 ? new Response(body) : ok('A'))
+    await flush()
+    assert.equal(app.value.me, null)
+    assert.deepEqual(app.push, [])
+    await app.advance(3000)
+    assert.equal(app.value.me?.userId, 'A')
+    assert.deepEqual(app.push, ['A'])
+  })
+}
+
+for (const status of [200, 401, 409]) {
+  test('an empty backup cannot beat the original ' + status, async t => {
+    const first = Promise.withResolvers()
+    const app = mount(t, n => n === 1 ? first.promise : new Response(''))
+    await flush()
+    app.emit('background', 'active')
+    await app.advance(101)
+    first.resolve(status === 200 ? ok('A') : denied(status))
+    await flush()
+    await app.advance(18000)
+    assert.equal(app.value.token, status === 200 ? 'A' : null)
+    assert.deepEqual(app.push, status === 200 ? ['A'] : [])
+    assert.equal(app.calls.length, 2)
+  })
+}
+
+test('workspace deletion failure cannot keep a removed credential signed in', async t => {
+  const original = Promise.withResolvers()
+  let cleared = false
+  const app = mount(t, () => original.promise, {
+    remove: key => { if (key === orgKey) throw Error('locked') },
+    clear: () => { cleared = true },
+  })
+  await flush()
+  await assert.rejects(app.value.signOut(), /locked/)
+  original.resolve(ok('A'))
+  await flush()
+  assert.equal(app.value.token, null)
+  assert.equal(app.store.has(tokenKey), false)
+  assert.equal(cleared, true)
+  assert.deepEqual(app.push, [])
+})
+
+test('failed replacement cannot preserve a denied credential during draft cleanup', async t => {
+  const cleanup = Promise.withResolvers()
+  const app = mount(t, () => denied(401), {
+    save: () => { throw Error('locked') },
+    clear: () => cleanup.promise,
+  })
+  await flush()
+  await assert.rejects(app.value.signIn('B'), /locked/)
+  cleanup.resolve()
+  await flush()
+  assert.equal(app.store.has(tokenKey), false)
+})
