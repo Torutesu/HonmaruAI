@@ -31,10 +31,10 @@ function setup() {
 const burst = draft => Promise.all(Array.from({ length: 30 }, (_, i) =>
   draft.saveDraft('org', 'room', String(i))))
 
-test('new keys keep their first write, then only the latest queued edit', async () => {
+test('new keys keep their first write and the last two queued edits', async () => {
   const { draft, fresh, calls } = setup()
   await burst(draft)
-  assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value), ['0', '29'])
+  assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value), ['0', '28', '29'])
   assert.equal(await fresh().loadDraft('org', 'room'), '29')
   calls.length = 0
   for (let i = 0; i < 30; i++) await draft.saveDraft('org', 'room', String(i))
@@ -57,7 +57,7 @@ test('an active save, another box, send and logout each end a batch', async () =
   assert.equal(await fresh().loadDraft('org', 'room'), '')
   await draft.saveDraft('org', 'room', 'after logout')
   assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value),
-    ['started', '29', 'other', 'sent', 'before logout', 'during logout', 'after logout'])
+    ['started', '28', '29', 'other', 'sent', 'before logout', 'during logout', 'after logout'])
   assert.equal(await fresh().loadDraft('org', 'room'), 'after logout')
   assert.equal(await fresh().loadDraft('org', 'room', 'v2'), '')
 })
@@ -202,5 +202,49 @@ test('a dropped final edit and unreadable verification retain the previous valid
     await Promise.all(['a', 'ab', 'abc', 'abcd', 'last'].map(value => draft.saveDraft('org', 'room', value)))
     intercept(undefined)
     assert.equal(await fresh().loadDraft('org', 'room'), 'abcd')
+  }
+})
+
+test('unreadable verification and subsequent write failures never roll back the latest edit', async () => {
+  for (const mode of ['reject', 'drop']) {
+    const { draft, fresh, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'old')
+    let writes = 0
+    intercept((op, key) => {
+      if (key === indexKey) return
+      if (op === 'get') throw Error('unreadable')
+      if (op === 'set' && ++writes > 4) {
+        if (mode === 'drop') return 'drop'
+        throw Error('busy')
+      }
+    })
+    await Promise.all(['a', 'ab', 'abc', 'abcd'].map(value => draft.saveDraft('org', 'room', value)))
+    intercept(undefined)
+    assert.equal(await fresh().loadDraft('org', 'room'), 'abcd')
+  }
+})
+
+test('a read failure after the latest write never causes an older write', async () => {
+  for (const drop of [false, true]) {
+    const { draft, fresh, intercept } = setup()
+    await draft.saveDraft('org', 'room', 'old')
+    let attempted = false
+    const later = []
+    intercept((op, key, value) => {
+      if (key === indexKey) return
+      if (attempted && op === 'get') throw Error('read failed')
+      if (op === 'set') {
+        if (attempted) later.push(value)
+        if (value === '29') {
+          if (attempted) return 'drop'
+          attempted = true
+          if (drop) return 'drop'
+        }
+      }
+    })
+    await burst(draft)
+    intercept(undefined)
+    assert.equal(await fresh().loadDraft('org', 'room'), drop ? '28' : '29')
+    assert.ok(later.every(value => value === '29'))
   }
 })

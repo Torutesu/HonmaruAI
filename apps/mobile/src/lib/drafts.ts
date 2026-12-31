@@ -74,15 +74,25 @@ async function write(key: string, edits: string[]): Promise<void> {
       continue
     }
     const last = edits.length - 1
-    // Four or more indexed saves cost fewer calls even if we must replay
-    // every edit. A failed read cannot distinguish success from a silent drop.
     if (edits.length - i >= 4) {
-      const latest = edits[last]
-      const written = await SecureStore.setItemAsync(key, latest).then(() => true, () => false)
-      const stored = written ? await SecureStore.getItemAsync(key).catch(() => undefined) : null
-      if (stored === latest) return
-      for (let j = i; j <= last; j++) {
-        await SecureStore.setItemAsync(key, edits[j]).catch(() => {})
+      // Without readable storage we cannot detect a silent drop. Keep
+      // the original order instead of guessing which edit was accepted.
+      const read = () => SecureStore.getItemAsync(key).catch(() => undefined)
+      const save = async (value: string) => {
+        try { await SecureStore.setItemAsync(key, value) } catch { return false }
+        const stored = await read()
+        return stored === undefined ? undefined : stored === value
+      }
+      if (await read() !== undefined && await save(edits[last - 1]) !== false) {
+        // The predecessor is the fallback. Once the latest write starts,
+        // an uncertain result must never cause a rollback to older text.
+        if (await save(edits[last]) === false) {
+          await SecureStore.setItemAsync(key, edits[last]).catch(() => {})
+        }
+      } else {
+        for (let j = i; j <= last; j++) {
+          await SecureStore.setItemAsync(key, edits[j]).catch(() => {})
+        }
       }
       return
     }
