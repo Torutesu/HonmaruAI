@@ -1,7 +1,8 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { fileURLToPath } from 'node:url'
-import {readFileSync,readdirSync} from 'node:fs'
+import {readFileSync,readdirSync,writeFileSync} from 'node:fs'
+import { join } from 'node:path'
 import type {Plugin} from 'vite'
 
 // What every client shares (docs/architecture/discord-model-platform-plan.md §11).
@@ -36,8 +37,25 @@ function pdfAssets():Plugin {
   }
 }
 
+// The legacy worker may have cached only a room URL. Give its successor
+// the exact public HTML for this build even when the root is unreachable.
+function pinPublicIndex(): Plugin {
+  return {
+    name: 'pin-public-index',
+    writeBundle({ dir }) {
+      if (!dir) return
+      const path = join(dir, 'sw.js')
+      const worker = readFileSync(path, 'utf8')
+      const html = readFileSync(join(dir, 'index.html'), 'utf8')
+      const marker = "'__PUBLIC_INDEX_HTML__'"
+      if (!worker.includes(marker)) throw new Error('Missing service worker index marker')
+      writeFileSync(path, worker.replace(marker, () => JSON.stringify(html)))
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react(),pdfAssets()],
+  plugins: [react(),pdfAssets(),pinPublicIndex()],
   resolve: {
     alias: { '@honmaru/core': shared('core'), '@honmaru/protocol': shared('protocol') },
   },

@@ -20,6 +20,8 @@ const PUSH_KEY = '/push-key'
 const PRECACHE = ['/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/badge-96.png']
 const SIGN_IN_DOCUMENT = '/__honmaru_sign_in_document__'
 const APP_DOCUMENT = '/__honmaru_cached_document__'
+// Vite substitutes the final public document, never a room response.
+const PUBLIC_INDEX = '__PUBLIC_INDEX_HTML__'
 const DOCUMENT_GRACE_MS = 180
 
 self.addEventListener('install', (event) => {
@@ -84,7 +86,10 @@ async function shellAssets(document, legacyIndex = false) {
   if (document.redirected && !legacyIndex) return null
   const url = new URL(document.url)
   if (url.origin !== self.location.origin || !isAppAddress(url)) return null
-  const html = await document.clone().text()
+  return parseShellAssets(await document.clone().text())
+}
+
+function parseShellAssets(html) {
   if (!isAppShell(html)) return null
   const assets = new Set()
   let hasEntry = false
@@ -156,6 +161,21 @@ async function cachedAppDocument(cache, repairSignal, allowLegacyIndex = false, 
     const legacyIndex = allowLegacyIndex && key === '/index.html' && document?.type === 'basic'
       && (document.url === self.location.origin + '/' ||
           (!document.redirected && document.url === self.location.origin + '/index.html'))
+    // An old worker could replace / with the last shared link. Only use
+    // that entry offline as proof of an exact build match. The response
+    // carries neither the link URL nor its headers or personalized body.
+    if (allowLegacyIndex && key === '/' && document?.type === 'basic' && canSaveDocument(document)
+        && document.url.startsWith(self.location.origin + '/c/')
+        && await document.clone().text() === PUBLIC_INDEX) {
+      const pinned = parseShellAssets(PUBLIC_INDEX)
+      if (pinned && !(await missingShellAssets(cache, [...pinned.startup, ...pinned.deferred])).length) {
+        const headers = new Headers({ 'content-type': 'text/html; charset=utf-8' })
+        for (const name of ['content-security-policy', 'referrer-policy', 'permissions-policy', 'x-frame-options']) {
+          if (document.headers.has(name)) headers.set(name, document.headers.get(name))
+        }
+        return new Response(PUBLIC_INDEX, { headers })
+      }
+    }
     const assets = await shellAssets(document, legacyIndex)
     if (!assets) continue
     const required = key === SIGN_IN_DOCUMENT ? assets.startup : [...assets.startup, ...assets.deferred]

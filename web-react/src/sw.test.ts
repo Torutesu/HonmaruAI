@@ -24,6 +24,7 @@ const answer = (value: unknown) => (typeof value === 'string' ? { text: async ()
 
 function worker(opts: {
   online?: boolean
+  publicIndex?: string
   upgrading?: boolean
   windows?: Array<Record<string, unknown>>; existing?: Existing[]; cached?: Record<string, Record<string, unknown>>; subscribed?: boolean
   fetch?: (req: { url: string }, options?: { signal: AbortSignal }) => Promise<Response>
@@ -85,7 +86,7 @@ function worker(opts: {
       claim: async () => {},
     },
   }
-  new Function('self', 'caches', 'fetch', 'navigator', source)(self, caches, opts.fetch || (() => Promise.reject(new Error('offline'))), { onLine: opts.online ?? false })
+  new Function('self', 'caches', 'fetch', 'navigator', source.replace("'__PUBLIC_INDEX_HTML__'", () => JSON.stringify(opts.publicIndex ?? '')))(self, caches, opts.fetch || (() => Promise.reject(new Error('offline'))), { onLine: opts.online ?? false })
   const fire = async (name: string, event: Record<string, unknown>) => {
     let work: Promise<unknown> = Promise.resolve()
     handlers[name]({ ...event, waitUntil: (p: Promise<unknown>) => { work = p } })
@@ -411,6 +412,30 @@ describe('the offline shell', () => {
     fetch.mockRejectedValue(new Error('offline'))
     expect(await (await w.navigate('/')).text()).toBe(fresh)
   })
+
+  it.each(['complete', 'private', 'changed', 'redirect', 'vary', 'missing', 'blocked', 'login', 'other'])(
+    'recovers only the exact public build after a legacy room visit overwrites root (%s)', async reason => {
+      const room = '/c/b%3Aroom?via=demo'
+      const html = reason === 'changed' ? built + 'private query' : reason === 'login' ? '<form>Login</form>' : built
+      const legacy = Object.defineProperties(page(html, reason === 'other' ? '/?secret' : room), {
+        type: { value: 'basic' }, redirected: { value: reason === 'redirect' },
+      })
+      legacy.headers.set('x-private', 'fixture')
+      if (reason === 'private') legacy.headers.set('cache-control', 'private')
+      if (reason === 'vary') legacy.headers.set('vary', 'Cookie')
+      const cached = warmed(legacy)
+      const store = cached['honmaru-shell-v3']
+      store['/index.html'] = page(built.replace(entry, '/assets/index-gone.js'), '/index.html')
+      if (reason === 'missing') delete store[entry]
+      if (reason === 'blocked') store['/__honmaru_reauth_required__'] = new Response('1')
+      const w = worker({ cached, upgrading: true, publicIndex: built })
+      const result = await w.navigate(room)
+      expect(result.status).toBe(reason === 'complete' ? 200 : 503)
+      if (reason === 'complete') expect(await result.text()).toBe(built)
+      expect(result.url).not.toContain('via=')
+      expect(result.headers.has('x-private')).toBe(false)
+    },
+  )
 
   const legacyRedirect = (path = '/') => Object.defineProperties(page(built, path), {
     redirected: { value: true }, type: { value: 'basic' },
