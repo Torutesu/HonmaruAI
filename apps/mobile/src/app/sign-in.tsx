@@ -12,7 +12,7 @@ import { appleSignInAvailable, signInWithApple } from '../lib/apple'
 import { useSession } from '../lib/session'
 
 export default function SignIn() {
-  const { api, signIn } = useSession()
+  const { api, signIn, pushPending } = useSession()
   const { invite } = useLocalSearchParams<{ invite?: string }>()
   const inviteCode = typeof invite === 'string' && /^[0-9a-f]{16,64}$/i.test(invite) ? invite : undefined
   const [apple, setApple] = useState(false)
@@ -37,6 +37,12 @@ export default function SignIn() {
     <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <View style={styles.card}>
         <Text style={styles.title}>Honmaru</Text>
+        {pushPending && <>
+          <Text accessibilityRole="alert" style={styles.error}>Signed out on this phone. Notifications may still arrive. Turn them off in Settings before sharing this phone.</Text>
+          <Pressable accessibilityRole="button" onPress={() => void Linking.openSettings().catch(() => setError('Open your phone settings and turn off Honmaru notifications.'))}>
+            <Text style={styles.link}>Open Settings</Text>
+          </Pressable>
+        </>}
         {inviteCode ? <Text style={styles.hint}>Sign in to join the team you were invited to.</Text> : null}
         {!sent ? (
           <>

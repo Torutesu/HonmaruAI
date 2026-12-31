@@ -8,19 +8,25 @@ import { useSession } from '../lib/session'
 import { WorkspaceMenu } from '../components/WorkspaceMenu'
 
 export default function Channels() {
-  const { me, orgId, retryConfirmation, signOut } = useSession()
-  const [error, setError] = useState(false)
+  const { me, orgId, token, pushPending, logoutFailed, retryConfirmation, signOut } = useSession()
+  if (!token) return null
   if (!me) return (
     <View style={styles.footer}>
       <Text>Connecting to your workspace…</Text>
       <Pressable accessibilityRole="button" onPress={retryConfirmation}><Text style={styles.link}>Try again</Text></Pressable>
-      <Pressable accessibilityRole="button" onPress={() => { void signOut().catch(() => setError(true)) }}>
+      <Pressable accessibilityRole="button" onPress={() => { void signOut().catch(() => {}) }}>
         <Text style={styles.link}>Sign out</Text>
       </Pressable>
-      {error && <Text style={styles.error}>Could not sign out. Please try again.</Text>}
+      {logoutFailed && <Text accessibilityRole="alert" style={styles.error}>You are still signed in. Please retry sign-out.</Text>}
     </View>
   )
-  return <ConfirmedChannels key={JSON.stringify([me.userId, orgId])} />
+  return <>
+    {logoutFailed && <Text accessibilityRole="alert" style={styles.error}>You are still signed in. Please retry sign-out.</Text>}
+    {pushPending && <Pressable accessibilityRole="button" onPress={() => void Linking.openSettings().catch(() => {})}>
+      <Text accessibilityRole="alert" style={styles.error}>Notification removal is unconfirmed. Turn off Honmaru notifications in Settings before sharing this phone.</Text>
+    </Pressable>}
+    <ConfirmedChannels key={JSON.stringify([me.userId, orgId])} />
+  </>
 }
 
 function ConfirmedChannels() {

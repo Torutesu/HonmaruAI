@@ -31,7 +31,7 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, { fetchPlan, revision, post, beforeStoreRead, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
+function mount(t, { fetchPlan, revision, post, nativeReset, beforeStoreRead, readDelay = 0, initialState = 'active', beforeStoreWrite, beforeStoreDelete, unregisterDevice = async () => Response.json({ ok: true }) }) {
   const store = new Map([[tokenKey, 'A'], [orgKey, 'A'], [pushKey, 'old-device']])
   const calls = []
   const removals = []
@@ -68,7 +68,7 @@ function mount(t, { fetchPlan, revision, post, beforeStoreRead, readDelay = 0, i
       store.set(key, entry)
     },
     deleteItemAsync: async (key) => {
-      if (beforeStoreDelete) await beforeStoreDelete(key)
+      if (beforeStoreDelete && await beforeStoreDelete(key) === 'drop') return
       store.delete(key)
     },
   }
@@ -77,7 +77,7 @@ function mount(t, { fetchPlan, revision, post, beforeStoreRead, readDelay = 0, i
     'expo-device': { isDevice: Boolean(post) },
     'expo-notifications': { setNotificationHandler() {}, getPermissionsAsync: async () => ({ status: 'granted' }),
       getDevicePushTokenAsync: async () => ({ data: 'phone' }), setNotificationChannelAsync: async () => {},
-      AndroidImportance: { HIGH: 5 } },
+      unregisterForNotificationsAsync: nativeReset, AndroidImportance: { HIGH: 5 } },
     'expo-secure-store': secureStore,
     'react-native': { Platform: { OS: 'android' } },
     'expo-application': {},
@@ -489,15 +489,16 @@ test('Channels can retry a stalled restore without exposing the saved workspace'
   assert.equal(app.calls.length, 2)
 })
 
-test('a stuck removal leaves logout visibly incomplete and keeps the device record', async t => {
+test('a stuck removal permits local logout and keeps the notification warning', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const app = mount(t, { fetchPlan: () => ok('A'), unregisterDevice: () => new Promise(() => {}) })
   await app.confirmation
-  const leaving = assert.rejects(app.value.signOut(), /push/i)
+  const leaving = app.value.signOut()
   await flush()
   t.mock.timers.tick(5000)
   await leaving
-  assert.equal(app.value.token, 'A')
+  assert.equal(app.value.token, null)
+  assert.equal(app.value.pushPending, true)
   assert.equal(app.store.get(pushKey), 'device-A')
 })
 
@@ -551,13 +552,12 @@ test('a late deletion cannot schedule a repair after another logout and login', 
   })
   await app.confirmation
   await flush()
-  const leaving = assert.rejects(app.value.signOut(), /push/i)
+  const leaving = app.value.signOut()
   await flush()
   t.mock.timers.tick(5000)
   await leaving
   delayed.resolve()
   await flush()
-  await app.value.signOut()
   await app.value.signIn('A2')
   await flush()
   await app.value.signOut()
@@ -567,19 +567,20 @@ test('a late deletion cannot schedule a repair after another logout and login', 
   assert.equal(owner, 'B')
 })
 
-test('a hung push lookup keeps the token and restores confirmation on timeout', async t => {
+test('a hung push lookup permits local sign-out without resuming confirmation', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const app = mount(t, {
     fetchPlan: n => n === 1 ? new Promise(() => {}) : ok('A'),
     beforeStoreRead: key => key === pushKey ? new Promise(() => {}) : undefined,
   })
   await flush()
-  const leaving = assert.rejects(app.value.signOut(), /push/i)
+  const leaving = app.value.signOut()
   await flush()
   t.mock.timers.tick(10000)
   await leaving
   await flush()
-  assert.equal(app.value.me.userId, 'A')
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.token, null)
   assert.equal(app.removals.length, 0)
 })
 
@@ -652,4 +653,58 @@ test('a corrupt device entry still allows removal using the native device token'
   assert.equal(app.removals.length, 1)
   assert.equal(app.value.token, null)
   assert.equal(app.draftClears, 1)
+})
+
+for (const restoring of [true, false]) {
+  test('offline logout clears the local credential and shows a persistent notification warning during restore=' + restoring, async t => {
+    const app = mount(t, {
+      fetchPlan: n => restoring && n === 1 ? new Promise(() => {}) : ok('A'),
+      unregisterDevice: async () => denied(503),
+    })
+    await flush()
+    await app.value.signOut()
+    await flush()
+    assert.equal(app.value.token, null)
+    assert.equal(app.value.me, null)
+    assert.equal(app.store.has(tokenKey), false)
+    assert.equal(app.draftClears, 1)
+    assert.equal(app.calls.length, 1)
+    assert.equal(app.value.pushPending, true)
+    assert.equal(app.store.get('honmaru.pushPending'), '1')
+  })
+}
+
+test('silently ignored token deletion cannot report a successful local logout', async t => {
+  const app = mount(t, {
+    fetchPlan: () => ok('A'),
+    beforeStoreDelete: key => key === tokenKey ? 'drop' : undefined,
+  })
+  await app.confirmation
+  await assert.rejects(app.value.signOut(), /sign out/i)
+  assert.equal(app.value.token, 'A')
+  assert.equal(app.value.logoutFailed, true)
+})
+
+test('native cleanup finishes before a new account registers and clears the warning', async t => {
+  const reset = Promise.withResolvers()
+  const events = []
+  const app = mount(t, {
+    fetchPlan: (_, init) => ok(init.headers['x-session-token']),
+    post: async token => { events.push('register ' + token); return Response.json({ ok: true }) },
+    unregisterDevice: async token => { events.push('remove ' + token); return denied(503) },
+    nativeReset: async () => { events.push('reset'); await reset.promise },
+  })
+  await app.confirmation
+  await flush()
+  await app.value.signOut()
+  await app.value.signIn('B')
+  await flush()
+  assert.equal(app.value.me.userId, 'B')
+  assert.equal(app.value.pushPending, true)
+  assert.deepEqual(events, ['register A', 'remove A', 'reset'])
+  reset.resolve()
+  await flush()
+  assert.deepEqual(events, ['register A', 'remove A', 'reset', 'register B'])
+  assert.equal(app.value.pushPending, false)
+  assert.equal(app.store.has('honmaru.pushPending'), false)
 })

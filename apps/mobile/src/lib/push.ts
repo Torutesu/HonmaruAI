@@ -14,7 +14,7 @@ import * as Device from 'expo-device'
 import * as Notifications from 'expo-notifications'
 import * as SecureStore from 'expo-secure-store'
 import { Platform } from 'react-native'
-import { sessionEnded, pushTarget, type AnyPushTarget, type Api } from '@honmaru/core'
+import { pushTarget, type AnyPushTarget, type Api } from '@honmaru/core'
 import * as Application from 'expo-application'
 
 const PUSH_TOKEN_KEY = 'honmaru.pushToken'
@@ -23,13 +23,14 @@ const PUSH_TOKEN_KEY = 'honmaru.pushToken'
 /// message (`channelId`), and app.json makes it the default.
 export const MESSAGES_CHANNEL = 'messages'
 
-// At the app, a notification still shows. The Worker already holds back
-// pushes for whoever is at the app, so one that arrives is one to see.
+// Hide foreground deliveries until this session owns the registration.
+let registered = false
+let nativeReset = Promise.resolve()
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: true,
+    shouldShowBanner: registered,
+    shouldShowList: registered,
+    shouldPlaySound: registered,
     shouldSetBadge: false,
   }),
 })
@@ -52,8 +53,11 @@ function enqueue(write: () => Promise<void>) {
 export async function registerForPush(api: Api): Promise<string | null> {
   const current = ++generation
   closing = false
+  registered = false
   if (!Device.isDevice || (Platform.OS !== 'ios' && Platform.OS !== 'android')) return null
   try {
+    await Promise.all([nativeReset, writes])
+    if (closing || generation !== current) return null
     if (Platform.OS === 'android') {
       // Before asking: Android 13 shows the permission prompt only once a
       // channel exists.
@@ -63,12 +67,13 @@ export async function registerForPush(api: Api): Promise<string | null> {
       })
     }
     let { status } = await Notifications.getPermissionsAsync()
+    if (closing || generation !== current) return null
     if (status !== 'granted') status = (await Notifications.requestPermissionsAsync()).status
-    if (status !== 'granted') return null
+    if (status !== 'granted' || closing || generation !== current) return null
     const { data } = await Notifications.getDevicePushTokenAsync()
     if (typeof data !== 'string' || !data) return null
     await sendToken(api, data, current)
-    return data
+    return registered && generation === current ? data : null
   } catch (err) {
     // No Firebase config in this build (google-services.json), no APNs
     // entitlement, or the Worker unreachable: the app works without push.
@@ -89,6 +94,7 @@ async function sendToken(api: Api, deviceToken: string, current: number) {
       platform: Platform.OS === 'android' ? 'android' : 'ios',
       ...target,
     })
+    if (!closing && generation === current) registered = true
   })
 }
 
@@ -105,7 +111,7 @@ async function iosTarget(): Promise<{ appId?: string; environment: 'sandbox' | '
 /// A token reissued while the app is open goes to the Worker at once.
 export function watchPushToken(api: Api): () => void {
   const sub = Notifications.addPushTokenListener(({ data }) => {
-    if (!closing && typeof data === 'string' && data) void sendToken(api, data, generation).catch(() => {})
+    if (registered && !closing && typeof data === 'string' && data) void sendToken(api, data, generation).catch(() => {})
   })
   return () => sub.remove()
 }
@@ -123,7 +129,24 @@ async function bounded<T>(work: Promise<T>, ms: number): Promise<T | undefined> 
 /// the next person to sign in here is not sent the last one's messages.
 export async function unregisterPush(api: Api): Promise<void> {
   closing = true
+  registered = false
   generation++
+  // Clear the departing account's notification center and launch target.
+  void Notifications.dismissAllNotificationsAsync?.().catch(() => {})
+  Notifications.clearLastNotificationResponse?.()
+  try {
+    await removeRegistration(api)
+  } catch (error) {
+    // Do not retain a session credential for a future DELETE. Ask the OS to
+    // stop delivery and order a later registration behind this native call.
+    nativeReset = nativeReset.then(async () => {
+      await Notifications.unregisterForNotificationsAsync()
+    }).catch(() => {})
+    throw error
+  }
+}
+
+async function removeRegistration(api: Api) {
   if (!await bounded(writes.then(() => true), 5000)) {
     throw new Error('Push registration is still pending. Please retry sign-out.')
   }
@@ -140,13 +163,7 @@ export async function unregisterPush(api: Api): Promise<void> {
   if (!token) return
 
   const removal = enqueue(async () => {
-    try {
-      await api.unregisterDevice(token)
-    } catch (error) {
-      // An expired credential cannot be used to remove a device.
-      if (sessionEnded(error)) return
-      throw error
-    }
+    await api.unregisterDevice(token)
     await SecureStore.deleteItemAsync(PUSH_TOKEN_KEY).catch(() => {})
   })
   if (!await bounded(removal.then(() => true), 5000)) {

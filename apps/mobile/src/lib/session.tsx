@@ -18,6 +18,7 @@ import { clearDrafts } from './drafts'
 
 const TOKEN_KEY = 'honmaru.session'
 const ORG_KEY = 'honmaru.org'
+const PUSH_PENDING_KEY = 'honmaru.pushPending'
 /// How long to wait before looking again when the server could not be
 /// reached: soon at first, then once a minute.
 const RETRY_MS = [3000, 10000, 30000, 60000]
@@ -44,6 +45,8 @@ export const API_BASE: string = (Constants.expoConfig?.extra as { apiBase?: stri
   || 'https://tiktokforwork.torubj0904.workers.dev'
 
 interface SessionValue {
+  pushPending: boolean
+  logoutFailed: boolean
   ready: boolean
   api: Api
   token: string | null
@@ -75,6 +78,8 @@ function createSessionClient(clearIdentity: () => void) {
 }
 
 export function SessionProvider({ children }: { children: ReactNode }) {
+  const [pushPending, setPushPending] = useState(false)
+  const [logoutFailed, setLogoutFailed] = useState(false)
   const [ready, setReady] = useState(false)
   const [token, setToken] = useState<string | null>(null)
   const [me, setMe] = useState<Me | null>(null)
@@ -105,6 +110,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const replaceSession = useCallback((next: string | null) => {
     stopConfirming()
+    setLogoutFailed(false)
     retries.current = 0
     usedForegroundRetry.current = false
     confirmed.current = false
@@ -128,7 +134,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setOrgId(orgs.some((o) => o.id === stored) ? stored : (who.orgId || orgs[0]?.id || null))
       setMe(who)
       // The channels need not wait on a push permission prompt.
-      void registerForPush(api)
+      const version = sessionVersion.current
+      void registerForPush(api).then(device => {
+        if (!device || version !== sessionVersion.current) return
+        void persist(async () => {
+          if (version !== sessionVersion.current) return
+          await SecureStore.deleteItemAsync(PUSH_PENDING_KEY).catch(() => {})
+          setPushPending(false)
+        })
+      })
     } catch (err) {
       if (attempt.current !== current) return
       if (sessionEnded(err)) {
@@ -182,6 +196,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let live = true
     const version = sessionVersion.current
+    void SecureStore.getItemAsync(PUSH_PENDING_KEY).then(flag => {
+      if (live && version === sessionVersion.current && flag) setPushPending(true)
+    }).catch(() => {})
     void SecureStore.getItemAsync(TOKEN_KEY)
       .catch(() => null)
       .then((saved) => {
@@ -203,6 +220,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }
 
   const value: SessionValue = {
+    pushPending, logoutFailed,
     ready, api, token, me, orgId, isCurrentToken: client.isCurrentToken,
     signIn: async (next, landIn) => {
       const version = ++sessionVersion.current
@@ -258,11 +276,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const version = ++sessionVersion.current
       stopConfirming()
       await persist(async () => {
-        // Keep the departing credential until push removal finishes.
+        // Device cleanup can fail offline. Never keep an account open just
+        // to retry it, or replay its DELETE with a later user's credentials.
         try {
           await unregisterPush(api)
+        } catch {
+          setPushPending(true)
+          await SecureStore.setItemAsync(PUSH_PENDING_KEY, '1').catch(() => {})
+        }
+        try {
           await SecureStore.deleteItemAsync(TOKEN_KEY)
+          if (await SecureStore.getItemAsync(TOKEN_KEY)) throw Error('Could not sign out on this phone.')
         } catch (err) {
+          setLogoutFailed(true)
           resumeConfirmation(version)
           throw err
         }
