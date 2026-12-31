@@ -422,12 +422,12 @@ for (const deniedLogin of [false, true]) {
     await assert.rejects(deniedLogin ? app.value.signIn('expired') : app.value.signOut(), /invalid index/)
     assert.equal(app.value.ready, true)
     assert.equal(app.value.token, deniedLogin ? null : 'A')
-    assert.equal(app.store.has(tokenKey), false)
+    assert.equal(app.store.get(tokenKey), deniedLogin ? '' : undefined)
     await app.value.signIn('B')
     assert.equal(app.value.me.userId, 'B')
     assert.equal(app.store.get(tokenKey), 'B')
     await app.value.signOut()
-    assert.equal(clears, deniedLogin ? 2 : 3)
+    assert.equal(clears, 3)
     assert.equal(app.store.has(tokenKey), false)
   })
 }
@@ -554,4 +554,51 @@ test('failed manual draft removal blocks a queued login until logout succeeds', 
   assert.equal(app.value.token, null)
   await app.value.signIn('B')
   assert.deepEqual(app.calls, ['A', 'B'])
+})
+
+for (const status of [401, 409]) {
+  test('denial ' + status + ' keeps the marker through repeated failures until repair', async t => {
+    let damaged = true
+    const app = mount(t, n => n === 1 ? denied(status) : ok('B'), {
+      clear: () => { if (damaged) throw Error('invalid index') },
+    })
+    await flush()
+    assert.equal(app.store.get(tokenKey), '')
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(app.value.signIn('B'), /invalid index/)
+      assert.equal(app.store.get(tokenKey), '')
+      assert.equal(app.value.token, null)
+      assert.deepEqual(app.calls, ['A'])
+    }
+    damaged = false
+    await app.value.signIn('B')
+    assert.equal(app.value.me.userId, 'B')
+    assert.equal(app.store.get(tokenKey), 'B')
+  })
+}
+
+test('a failed restart cleanup cannot let a queued login overwrite the marker', async t => {
+  const cleanup = Promise.withResolvers()
+  const app = mount(t, () => ok('B'), { saved: '', clear: () => cleanup.promise })
+  await flush()
+  const queued = assert.rejects(app.value.signIn('B'), /damaged/)
+  cleanup.reject(Error('damaged'))
+  await queued
+  assert.equal(app.store.get(tokenKey), '')
+  assert.equal(app.value.ready, true)
+  assert.deepEqual(app.calls, [])
+})
+
+test('sign-out cancels a queued replacement without removing the marker early', async t => {
+  const cleanup = Promise.withResolvers()
+  const app = mount(t, () => ok('B'), { saved: '', clear: () => cleanup.promise })
+  await flush()
+  const queued = app.value.signIn('B')
+  const leaving = app.value.signOut()
+  await flush()
+  assert.equal(app.store.get(tokenKey), '')
+  cleanup.resolve()
+  await Promise.all([queued, leaving])
+  assert.equal(app.store.has(tokenKey), false)
+  assert.deepEqual(app.calls, [])
 })

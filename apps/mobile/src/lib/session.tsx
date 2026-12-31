@@ -115,7 +115,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [client] = useState(createSessionClient)
   const api = client.api
   const [ready, setReady] = useState(false)
-  const draftCleanup = useRef(Promise.resolve())
+  const deniedCleanup = useRef<Promise<void> | 'retry' | null>(null)
   const [token, setToken] = useState<string | null>(null)
   const [me, setMe] = useState<Me | null>(null)
   const [orgId, setOrgId] = useState<string | null>(null)
@@ -133,40 +133,41 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return generation.current
   }, [])
 
-  // Hide the outgoing screens immediately, but do not let a new session
-  // open a draft box while the previous session can still delete it.
-  const finishDeniedSession = useCallback(() => {
+  const clearDeniedDrafts = useCallback(() => {
+    if (deniedCleanup.current && deniedCleanup.current !== 'retry') return deniedCleanup.current
+    const cleanup = async () => {
+      // If marking fails, leave the old credential until drafts are gone.
+      // A failed clear must keep the marker for the next launch or sign-in.
+      await SecureStore.setItemAsync(TOKEN_KEY, CLEANUP_PENDING).catch(() => {})
+      await clearDrafts()
+      await SecureStore.deleteItemAsync(TOKEN_KEY)
+    }
+    deniedCleanup.current = cleanup().then(() => {
+      deniedCleanup.current = null
+    }, error => {
+      deniedCleanup.current = 'retry'
+      throw error
+    })
+    return deniedCleanup.current
+  }, [])
+
+  const finishDeniedSession = useCallback(async () => {
     stopRetrying()
     client.setToken(null)
     setReady(false)
     setToken(null)
     setMe(null)
     setOrgId(null)
-    const cleanup = draftCleanup.current.then(async () => {
-      // If the marker cannot be written, preserve main's ordering: the
-      // original credential remains until draft removal finishes.
-      await SecureStore.setItemAsync(TOKEN_KEY, CLEANUP_PENDING).catch(() => {})
-      try {
-        await clearDrafts()
-      } finally {
-        await SecureStore.deleteItemAsync(TOKEN_KEY)
-      }
-    })
-    // Report failure to this caller only. Future sessions wait for cleanup
-    // to finish, without inheriting its rejection after saving a new token.
-    // Slow storage must not leave the router blank. Sign-in can show while
-    // publication of the next session still waits for the cleanup barrier.
-    const reveal = setTimeout(() => {
-      if (draftCleanup.current === barrier) setReady(true)
-    }, 250)
-    const finished = () => {
+    // Slow storage must not leave the router blank. Showing the form does
+    // not let a replacement credential bypass unfinished cleanup.
+    const reveal = setTimeout(() => setReady(true), 250)
+    try {
+      await clearDeniedDrafts()
+    } finally {
       clearTimeout(reveal)
-      if (draftCleanup.current === barrier) setReady(true)
+      setReady(true)
     }
-    const barrier = cleanup.then(finished, finished)
-    draftCleanup.current = barrier
-    return cleanup
-  }, [client, stopRetrying])
+  }, [client, stopRetrying, clearDeniedDrafts])
 
   const load = useCallback(async function loadSession(next: string | null) {
     const scope = stopRetrying()
@@ -274,8 +275,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const scope = stopRetrying()
       // Even a sign-in already in flight when the form disappears must
       // wait for the previous credential deletion before writing its own.
-      if (!client.getToken()) {
-        await draftCleanup.current
+      if (deniedCleanup.current) {
+        await clearDeniedDrafts()
         if (scope !== generation.current) return
       }
       let previousOrg: string | null = null
@@ -301,12 +302,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (pending && scope === generation.current && client.getToken() === pending) void load(pending)
         throw error
       }
-      await draftCleanup.current
       if (scope === generation.current) await load(next)
     },
     signOut: async () => {
       const saved = client.getToken()
       const scope = stopRetrying()
+      if (deniedCleanup.current) return clearDeniedDrafts()
       try {
         // First, while the session can still say whose phone this was.
         await unregisterPush(api)
