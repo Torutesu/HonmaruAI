@@ -215,7 +215,13 @@ export class OrgRelay {
       if (request.method !== "POST") return new Response("not found", { status: 404 });
       let events = [];
       let deliveries = [];
-      try { ({ events = [], deliveries = [] } = await request.json()); } catch { return new Response("bad request", { status: 400 }); }
+      let cardEvents = [];
+      try { ({ events = [], deliveries = [], cardEvents = [] } = await request.json()); } catch { return new Response("bad request", { status: 400 }); }
+      // Events about a card go to that card's readers only.
+      for (const group of Array.isArray(cardEvents) ? cardEvents : []) {
+        if (!group?.card?.id || !Array.isArray(group.events)) continue;
+        for (const ev of group.events) if (ev && typeof ev === "object") await this.broadcastCard(orgId, group.card, ev);
+      }
       for (const ev of events) {
         if (!ev || typeof ev !== "object") continue;
         if (ev.name === "channel_message" && ev.value?.inboxScoped) {
@@ -1192,7 +1198,8 @@ export class OrgRelay {
         actorUserId: att.userId,
         snapshot: before || card,
       });
-      this.broadcast(orgId, notice);
+      // Who undid what on whose card is the card's readers' to know.
+      await this.broadcastCard(orgId, card, notice);
       const { forEveryone } = upsertEvents(card, { isNew: false });
       for (const ev of forEveryone) await this.broadcastCard(orgId, card, ev);
       return;

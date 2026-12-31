@@ -845,10 +845,13 @@ export async function runAgents(env, { orgId, session, user, resolved, row, memb
     try {
       // "@agent remember …": kept in the agent's own memory, no model
       // needed (harness/agents.js).
-      const remember = requestOverride == null && (harness || isDirectSourceAgent)
+      // A room webhook's text is a stranger's words posted as its creator:
+      // it may ask the agent something, never write the agent's shared
+      // memory or schedule work in someone's name without the model.
+      const remember = !roomHookSource && requestOverride == null && (harness || isDirectSourceAgent)
         ? rememberRequest(requestFor(taskText, agent, { naturalNames: harness })) : null;
       // "@agent follow up in 3 days: …": it comes back to this thread then.
-      const later = harness && requestOverride == null && !remember
+      const later = harness && !roomHookSource && requestOverride == null && !remember
         ? followupRequest(requestFor(taskText, agent, { naturalNames: true })) : null;
       if (remember) {
         const kept = await addAgentMemory(env.DB, orgId, agent.id, remember, {

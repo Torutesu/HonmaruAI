@@ -1,3 +1,5 @@
+import { mayReadCard } from "./access.js";
+
 // Append-only history of what happened to a decision card.
 //
 // Rows are never updated or deleted: a decision, a rollback, and a deletion are
@@ -62,6 +64,42 @@ export async function listOrgEvents(db, orgId, limit = 50) {
     .bind(orgId, limit)
     .all();
   return results.map(toEvent);
+}
+
+/// The card each id names, as a reader is judged against it: the card as it
+/// stands, or, once deleted, its newest snapshot. An id with neither is
+/// left out, and so is every event about it.
+export async function cardsByIdForEvents(db, orgId, cardIds) {
+  const ids = [...new Set(cardIds.filter(Boolean).map(String))];
+  const cards = new Map();
+  if (!ids.length) return cards;
+  const live = await db.prepare("SELECT card_id, data FROM cards WHERE org_id = ?1 AND card_id IN (SELECT value FROM json_each(?2))")
+    .bind(orgId, JSON.stringify(ids)).all();
+  for (const row of live.results || []) {
+    try { cards.set(row.card_id, JSON.parse(row.data)); } catch { /* unreadable: judged by its history below */ }
+  }
+  const gone = ids.filter((id) => !cards.has(id));
+  if (gone.length) {
+    const past = await db.prepare(`SELECT card_id, snapshot FROM card_events
+      WHERE org_id = ?1 AND card_id IN (SELECT value FROM json_each(?2)) AND snapshot IS NOT NULL AND snapshot != 'null'
+      ORDER BY created_at DESC, rowid DESC`).bind(orgId, JSON.stringify(gone)).all();
+    for (const row of past.results || []) {
+      if (cards.has(row.card_id)) continue;
+      try { const snap = JSON.parse(row.snapshot); if (snap && typeof snap === "object") cards.set(row.card_id, snap); } catch { /* skip */ }
+    }
+  }
+  return cards;
+}
+
+/// Only the events about cards `access` may read (access.js mayReadCard):
+/// a personal card's history is its two people's, a private room's card its
+/// members'. An event whose card cannot be judged is left out.
+export async function readableEvents(db, orgId, events, access) {
+  const cards = await cardsByIdForEvents(db, orgId, events.map((e) => e.cardId));
+  return events.filter((e) => {
+    const card = cards.get(e.cardId);
+    return Boolean(card) && mayReadCard(card, access);
+  });
 }
 
 /// The same events with the name each actor goes by, for a timeline read by

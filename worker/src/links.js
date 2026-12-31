@@ -38,6 +38,47 @@ export function linksIn(text, limit = MAX_LINKS) {
 
 /// Only the open web: no credentials in the URL, no local names, no
 /// private, loopback, link-local or reserved addresses.
+/// At most `maxBytes` of a response body, as text: the rest is never read.
+/// `res.text()` holds the whole body first, so a page that streams without
+/// end fills the isolate's memory before any slice could cut it.
+export async function readTextPrefix(res, maxBytes) {
+  const declared = Number(res.headers?.get?.("content-length"));
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks = [];
+  let seen = 0;
+  try {
+    while (seen < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const room = maxBytes - seen;
+      const part = value.byteLength > room ? value.subarray(0, room) : value;
+      chunks.push(part);
+      seen += part.byteLength;
+    }
+  } finally {
+    if (seen >= maxBytes || (Number.isFinite(declared) && declared > maxBytes)) await reader.cancel().catch(() => {});
+  }
+  const out = new Uint8Array(seen);
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.byteLength; }
+  return new TextDecoder().decode(out);
+}
+
+// A link whose address is itself the key — a signed file URL, a share or
+// sign-in link, anything with a token in its query — is read here and never
+// handed to an outside reader, which may keep what it was sent.
+const SECRET_PARAMS = /^(s|e|sig|signature|token|access_token|id_token|key|api_key|apikey|code|auth|password|secret|x-amz-signature|x-goog-signature)$/i;
+export function sendableToReader(value) {
+  let u;
+  try { u = new URL(value); } catch { return false; }
+  const host = u.hostname.toLowerCase();
+  if (host === "honmaruai.com" || host.endsWith(".honmaruai.com") || host.endsWith(".workers.dev")) return false;
+  if (u.username || u.password) return false;
+  for (const name of u.searchParams.keys()) if (SECRET_PARAMS.test(name)) return false;
+  return true;
+}
+
 export function isPublicUrl(value) {
   let u;
   try { u = new URL(value); } catch { return false; }
@@ -401,9 +442,10 @@ async function readPost(url, { user, id }) {
 
 async function readPage(url) {
   try {
+    if (!sendableToReader(url)) throw new Error("read here");
     const res = await get(`https://r.jina.ai/${url}`, { headers: { Accept: "text/plain", "X-Return-Format": "markdown" } });
     if (res.ok) {
-      const body = await res.text();
+      const body = await readTextPrefix(res, 400000);
       const title = (body.match(/^Title:\s*(.+)$/m) || [])[1] || "";
       const content = body.includes("Markdown Content:") ? body.slice(body.indexOf("Markdown Content:") + 17) : body;
       if (content.trim()) return { url, kind: "page", title: title.trim(), author: "", meta: "", text: content.trim().slice(0, MAX_TEXT), transcript: "" };
@@ -414,7 +456,7 @@ async function readPage(url) {
   try {
     const { res } = await publicFetch(url, { headers: { "User-Agent": UA, Accept: "text/html,*/*;q=0.5" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!res.ok || !/text\/html|text\/plain/.test(res.headers.get("content-type") || "")) return null;
-    const html = (await res.text()).slice(0, 400000);
+    const html = await readTextPrefix(res, 400000);
     const meta = (name) => decodeEntities((html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${name}["'][^>]*content=["']([^"']*)`, "i")) || [])[1] || "");
     const title = meta("og:title") || decodeEntities((html.match(/<title[^>]*>([^<]*)/i) || [])[1] || "");
     const body = decodeEntities(html

@@ -28,7 +28,7 @@ import {
   loadContexts, saveContext, cleanName, checkHandle, setUserName, setUserHandle, MAX_NAME_CHARS,
 } from "./db.js";
 import { enforce } from "./ratelimit.js";
-import { announceCards, evictMember, evictRoomJam, announceEvents, announceTo } from "./announce.js";
+import { announceCards, evictMember, evictRoomJam, announceEvents, announceTo, announceCardEvents } from "./announce.js";
 import { custom as customEvent } from "./agui/events.js";
 import { contextEvents } from "./agui/adapter.js";
 import { verifyMailgunWebhook, parseMailgunWebhook, inboundTokenFromAddress, userForInboundAddress, inboundAddressFor } from "./connectors/email.js";
@@ -109,7 +109,7 @@ import { connectedSources, lookupsFor, searchNotion, searchGithubIssues } from "
 import { ingestedItemForCard } from "./db.js";
 import { alert } from "./alert.js";
 import { serverText } from "./serverCopy.js";
-import { listCardEvents, listOrgEvents, appendCardEvent, withActorNames } from "./events.js";
+import { listCardEvents, listOrgEvents, appendCardEvent, withActorNames, readableEvents, cardsByIdForEvents } from "./events.js";
 import { listComments, addComment, listReactions, toggleReaction, REACTIONS, MAX_COMMENT_CHARS } from "./threads.js";
 import { useSecretKey } from "./secrets.js";
 import { useMirrorEnv } from "./store/mirror.js";
@@ -1881,8 +1881,9 @@ async function handle(request, env, url, ctx) {
         const isNew = !(user.login in existing);
         const context = { ...(existing[user.login] || {}), text: body.text };
         await saveContext(env.DB, orgId, user.login, context);
-        // Tell the workspace's open sockets, as the relay would have.
-        await announceEvents(env, orgId, contextEvents(user.login, context, { isNew }));
+        // Tell this person's own open sockets, as the relay does: "How I
+        // work" is theirs, never the workspace's.
+        await announceTo(env, orgId, contextEvents(user.login, context, { isNew }).map((event) => ({ to: user.login, event })));
         return json({ orgId, text: body.text });
       }
       const contexts = await loadContexts(env.DB, orgId);
@@ -2230,9 +2231,13 @@ async function handle(request, env, url, ctx) {
       const orgId = `${owner}/${repo}`;
       const denied = await requireMember(env, request, orgId);
       if (denied) return denied;
-      // A card gone leaves its history to the members, not to a guest.
-      { const card = await getCard(env.DB, orgId, cardId);
-        if (card ? await hiddenCard(env, request, orgId, card) : (await cardAccess(env, request, orgId)).guest) return json({ message: "no such card" }, 404); }
+      // A card gone is judged by its last snapshot: its history stays its
+      // readers', not every member's.
+      { const card = (await cardsByIdForEvents(env.DB, orgId, [cardId])).get(cardId);
+        if (card && await hiddenCard(env, request, orgId, card)) return json({ message: "no such card" }, 404);
+        if (!card && (await cardAccess(env, request, orgId)).guest) return json({ message: "no such card" }, 404);
+        // Nothing to judge it by: nothing of it is shown.
+        if (!card) return json({ events: [] }); }
       return json({ events: await withActorNames(env.DB, await listCardEvents(env.DB, orgId, cardId)) });
     }
     if (url.pathname === "/connectors" && request.method === "GET") {
@@ -2855,7 +2860,7 @@ async function handle(request, env, url, ctx) {
       // Everyone with the workspace open sees the comment now and the
       // card's count with it; everyone it concerns hears about it.
       after(ctx, async () => {
-        await announceEvents(env, orgId, [customEvent("comment", { cardId, comment })]);
+        await announceCardEvents(env, orgId, card, [customEvent("comment", { cardId, comment })]);
         await announceCards(env, orgId, [card], { isNew: false });
         if (!anyChannelConfigured(env)) return;
         const who = { author: user.login, name: user.name || null, text: comment.body };
@@ -2891,7 +2896,7 @@ async function handle(request, env, url, ctx) {
       const result = await toggleReaction(env.DB, { orgId, cardId, login: user.login, emoji: String(body.emoji || "") });
       if (result.error) return json({ message: result.error }, result.status || 400);
       after(ctx, async () => {
-        await announceEvents(env, orgId, [customEvent("reaction", { cardId, emoji: body.emoji, on: result.on, by: user.login, reactions: result.card.reactions })]);
+        await announceCardEvents(env, orgId, result.card, [customEvent("reaction", { cardId, emoji: body.emoji, on: result.on, by: user.login, reactions: result.card.reactions })]);
         await announceCards(env, orgId, [result.card], { isNew: false });
       });
       return json({ on: result.on, reactions: result.reactions, card: result.card });
@@ -2950,9 +2955,13 @@ async function handle(request, env, url, ctx) {
       if (!orgId) return json({ message: "orgId is required" }, 400);
       const denied = await requireMember(env, request, orgId);
       if (denied) return denied;
-      // A card gone leaves its history to the members, not to a guest.
-      { const card = await getCard(env.DB, orgId, cardId);
-        if (card ? await hiddenCard(env, request, orgId, card) : (await cardAccess(env, request, orgId)).guest) return json({ message: "no such card" }, 404); }
+      // A card gone is judged by its last snapshot: its history stays its
+      // readers', not every member's.
+      { const card = (await cardsByIdForEvents(env.DB, orgId, [cardId])).get(cardId);
+        if (card && await hiddenCard(env, request, orgId, card)) return json({ message: "no such card" }, 404);
+        if (!card && (await cardAccess(env, request, orgId)).guest) return json({ message: "no such card" }, 404);
+        // Nothing to judge it by: nothing of it is shown.
+        if (!card) return json({ events: [] }); }
       return json({ events: await withActorNames(env.DB, await listCardEvents(env.DB, orgId, cardId)) });
     }
 
@@ -3026,7 +3035,10 @@ async function handle(request, env, url, ctx) {
       // logged, each with a full card snapshot, in one response.
       const asked = Number.parseInt(url.searchParams.get("limit") || "", 10);
       const limit = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 200) : 50;
-      return json({ events: await listOrgEvents(env.DB, orgId, limit) });
+      // The workspace's log, as this person may read it: another person's
+      // mail card or a private room's card is not theirs to see here either.
+      const access = await cardAccess(env, request, orgId);
+      return json({ events: await readableEvents(env.DB, orgId, await listOrgEvents(env.DB, orgId, limit), access) });
     }
     // GitHub, reached through us. The app used to hold the access token and
     // call GitHub directly; it now holds a session and calls this, which
