@@ -15,7 +15,7 @@ const page = (replies: ReturnType<typeof row>[], nextCursor: string | null = nul
 const previewEdit = { ...row(5, 'Edit on first page'), contentVersion: 2 }
 const retryEdit = { ...row(5, 'Edit on retry'), contentVersion: 3 }
 
-it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'account-write', 'workspace-switch', 'reopen', 'edited preview retry', 'edited preview send'] as const)('handles thread refresh and read state during %s', async (outcome) => {
+it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'resync denied', 'live-delete', 'account-write', 'workspace-switch', 'reopen', 'edited preview retry', 'edited preview send'] as const)('handles thread refresh and read state during %s', async (outcome) => {
   vi.useFakeTimers()
   vi.setSystemTime(new Date(row(4).createdAt))
   const saved = new Map<string, string>()
@@ -181,7 +181,7 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'accou
       expect(latestReads).toBe(2)
       return
     }
-    if (outcome === 'resync') {
+    if (outcome === 'resync' || outcome === 'resync denied') {
       await act(async () => { window.dispatchEvent(new Event('honmaru:resync')); await vi.advanceTimersByTimeAsync(300) })
       expect(drawn(5)).toBe(false)
       expect(latestReads).toBe(2)
@@ -196,9 +196,9 @@ it.each(['complete', 'retry', 'denied', 'clear', 'resync', 'live-delete', 'accou
       expect(drawn(6)).toBe(true)
     }
     if (outcome === 'clear') cache.clear()
-    await act(async () => finishHistory(outcome === 'denied' || outcome === 'resync' ? new Response(null, { status: 403 }) : outcome === 'retry'
+    await act(async () => finishHistory(outcome === 'denied' || outcome === 'resync denied' ? new Response(null, { status: 403 }) : outcome === 'retry' || outcome === 'resync'
       ? new Response(null, { status: 500 }) : page([row(2, 'Missed edit')])))
-    if (outcome === 'denied' || outcome === 'clear') {
+    if (outcome === 'denied' || outcome === 'resync denied' || outcome === 'clear') {
       expect(drawn(5)).toBe(false)
       expect(threadBox()).toBeUndefined()
       expect(cache.get(channel, 'root')).toBeUndefined()

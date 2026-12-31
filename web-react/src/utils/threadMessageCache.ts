@@ -5,7 +5,7 @@ import { reconcileMessage } from './messageState'
 import { refreshQuotes } from './replies'
 
 export type ThreadSnapshot = { parent: ChannelMessage; replies: ChannelMessage[]; more?: boolean; nextCursor?: string | null }
-type ReadPage = (before?: string) => Promise<{ status: number; data: ThreadSnapshot | null; onCommit?: () => void }>
+type ReadPage = (before?: string) => Promise<{ status: number; data: ThreadSnapshot | null; onCommit?: () => void; onRoomDenied?: () => void }>
 export type ShowLatestReplies = (replies: ChannelMessage[], current: () => boolean) => void
 export type ThreadResult = ThreadSnapshot | 'denied' | 'obsolete' | null
 type PendingRead = { showLatest?: ShowLatestReplies; promise: Promise<ThreadResult>; changes: Map<string, ChannelMessage>; order: number; older: boolean; linked: boolean; superseded: boolean }
@@ -36,6 +36,7 @@ export class ThreadMessageCache {
     const entry = this.entries.get(keyOf(channel, parentId))
     return Boolean(entry && Date.now() - entry.at < FRESH_MS)
   }
+  isRevoked(channel: string) { return this.revoked.has(channel) }
   // A link needs a fresh permission-checked page. A prior hover or reconnect
   // may have started before the link and may read much more than its first page.
   loadForLink(channel: string, parentId: string, fetchThread: ReadPage, signal: AbortSignal): Promise<ThreadResult> {
@@ -135,8 +136,14 @@ export class ThreadMessageCache {
             return failed()
           }
           if (!current()) return 'obsolete'
+          // A second reconnect supersedes page contents, not a room denial.
+          // Navigation or a cleared account has already failed current().
+          if (response.onRoomDenied || response.status === 401 || response.status === 403) {
+            response.onRoomDenied?.()
+            return deny()
+          }
           if (generation !== this.generation && !signal) break
-          if ([401, 403, 404, 410].includes(response.status) || (response.data?.parent?.deleted && !response.data.parent.replyCount)) return deny()
+          if ([404, 410].includes(response.status) || (response.data?.parent?.deleted && !response.data.parent.replyCount)) return deny()
           if (request.superseded) return replacement()
           if (generation !== this.generation) break
           const data = response.data
