@@ -129,6 +129,30 @@ it.each(['success', 'cancel', 'refuse', 'replace', 'cascade'])('keeps recovery e
     expect(cache.get('b:a', 'root')).toEqual(mode === 'replace' ? snapshot() : undefined)
   }
 })
+it.each([false, true])('refreshes saved and incoming quotes without inserting the original (deleted: %s)', async deleted => {
+  const cache = new ThreadMessageCache()
+  const quoting = (id: string): ChannelMessage => ({
+    ...message(id, 'root'),
+    replyTo: { id: '1', kind: 'message', authorName: null, authorRef: null, excerpt: 'old ████', deleted: false },
+  })
+  await cache.load('b:a', 'root', async () => ok({ ...snapshot('root', [quoting('3')]), more: true, nextCursor: 'older' }))
+  const older = deferred<ReturnType<typeof ok>>()
+  const pending = cache.loadOlder('b:a', 'root', () => older.promise)
+  await Promise.resolve()
+  const publish = vi.fn()
+  cache.holdForPage({ ...message('1', 'root', 'edited ||secret||'), deleted }, publish)
+  const expected = { deleted, excerpt: deleted ? '' : 'edited ████' }
+  expect(cache.get('b:a', 'root')?.replies[0].replyTo).toMatchObject(expected)
+  older.resolve(ok(snapshot('root', [quoting('2')])))
+  await pending
+  const replies = cache.get('b:a', 'root')!.replies
+  expect(replies.map(row => row.id)).toEqual(['2', '3'])
+  for (const row of replies) {
+    expect(row.replyTo).toMatchObject(expected)
+    expect(row.replyTo?.source).toBeUndefined()
+  }
+  expect(publish).not.toHaveBeenCalled()
+})
 it('applies held updates only to replies verified by the pending page', async () => {
   const cache = new ThreadMessageCache()
   await cache.load('b:a', 'root', async () => ok(page(4, 5, 'older')))

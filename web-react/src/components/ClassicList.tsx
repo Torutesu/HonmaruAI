@@ -2056,7 +2056,12 @@ export const ClassicList: React.FC<Props> = ({
     if (cacheScope.current !== messageCache) return { status: 0, data: null }
     const applyReferences = referenceRead()
     const readReferences = (rows: ChannelMessage[]) => {
-      applyReferences(rows)
+      // Use the committed versions of this page's quotes. The wire copy
+      // can predate an edit or deletion received while the page loaded.
+      const snapshot = messageCache.threads.get(channel, parentId)
+      if (!snapshot) return
+      const pageIds = new Set(rows.map(row => row.id))
+      applyReferences([snapshot.parent, ...snapshot.replies.filter(row => pageIds.has(row.id))])
       // Only committed pages verify replies after a failed or dismissed lookup.
       // Drop any edits held before verification and resume live updates.
       for (const row of rows) {

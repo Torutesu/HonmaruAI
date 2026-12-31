@@ -40,7 +40,13 @@ export class ThreadMessageCache {
   // returned by a read already in progress. Never insert it into a page.
   private held = new WeakMap<ChannelMessage, ((verified: ChannelMessage) => void) | undefined>()
   holdForPage(message: ChannelMessage, onVerified?: (verified: ChannelMessage) => void) {
-    for (const read of this.pending.get(keyOf(message.channel, message.parentId || message.id)) || []) {
+    const key = keyOf(message.channel, message.parentId || message.id)
+    const saved = this.entries.get(key)
+    if (saved) {
+      const replies = refreshQuotes(saved.snapshot.replies, message)
+      if (replies !== saved.snapshot.replies) saved.snapshot = { ...saved.snapshot, replies }
+    }
+    for (const read of this.pending.get(key) || []) {
       if (read.superseded) continue
       const update = reconcileMessage(read.changes.get(message.id), message)
       this.held.set(update, onVerified)
@@ -189,10 +195,12 @@ export class ThreadMessageCache {
         // A refresh through what was on screen (a reconnect): how many pages it took (#845).
         if (oldest) perfSample('thread.pages', pages.length)
         let snapshot: ThreadSnapshot | undefined = { ...lastPage, replies: pages.reverse().flat() }
+        const quoteOnly: ChannelMessage[] = []
         for (const [id, update] of request.changes) {
           if (!this.held.has(update)) continue
           const row = update.parentId ? snapshot.replies.find(reply => reply.id === id) : snapshot.parent
           if (!row) {
+            quoteOnly.push(update)
             request.changes.delete(id)
             continue
           }
@@ -212,6 +220,9 @@ export class ThreadMessageCache {
           const known = new Set(baseline.replies.map(row => row.id))
           snapshot.replies = [...snapshot.replies.filter(row => !known.has(row.id)), ...baseline.replies]
         }
+        // A page may verify a quote without containing the original.
+        // Include previously loaded replies captured before the live event.
+        for (const update of quoteOnly) snapshot.replies = refreshQuotes(snapshot.replies, update)
         // Stable IDs merge live edits, arrivals and tombstones received during
         // any of the page reads, including before the first snapshot exists.
         for (const message of request.changes.values()) {
