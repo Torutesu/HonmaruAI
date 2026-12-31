@@ -264,3 +264,31 @@ test('active Remote MCP exchanges stay fast after an idle poll', async t => {
   assert.equal(finished.length, 12);
   assert.ok(finished[2] <= 3750);
 });
+
+test('idle Remote MCP stays within initialization deadline and sustained calls fit quota', async t => {
+  const { advance, now } = clock(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  let count = 0, finished = 0, firstClaim;
+  const serving = serve(async path => {
+    if (now() < 300000) count++;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    if (path === 'remote-mcp/claim' && finished < 240 && now() >= 1150 + Math.floor(finished / 3) * 3750) {
+      firstClaim ??= now();
+      return { job: { id: finished, lease: 'lease', request: {} } };
+    }
+    if (path.endsWith('/finish')) finished++;
+    return {};
+  }, { signal: stop.signal, requestRemote: async () => {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    return { status: 200, body: '{}' };
+  } });
+  await advance(0);
+  while (now() < 310000) await advance(50);
+  stop.abort();
+  for (let i = 0; i < 10; i++) await advance(50);
+  await serving;
+  assert.ok(firstClaim - 1150 < 1750, String(firstClaim));
+  assert.equal(finished, 240);
+  assert.ok(count <= 600, String(count));
+});
