@@ -30,8 +30,7 @@ export class ChannelMessageCache {
   // A room read can outlive several linked thread visits. Only that
   // request may reconcile its own returned rows with events seen meanwhile.
   private recovering = new WeakMap<AbortController, Map<string, ChannelMessage>>()
-  holdForRoom(message: ChannelMessage) {
-    const controller = this.pending.get(message.channel)?.controller
+  holdForRoom(message: ChannelMessage, controller = this.pending.get(message.channel)?.controller) {
     if (!controller || controller.signal.aborted) return
     let updates = this.recovering.get(controller)
     if (!updates) {
@@ -43,8 +42,11 @@ export class ChannelMessageCache {
   recoverRoom(channel: string, signal: AbortSignal, rows: ChannelMessage[]): ChannelMessage[] {
     const controller = this.pending.get(channel)?.controller
     if (!controller || controller.signal !== signal || signal.aborted) return rows
+    return this.recoverHistory(channel, controller, rows)
+  }
+  recoverHistory(channel: string, controller: AbortController, rows: ChannelMessage[]): ChannelMessage[] {
     const updates = this.recovering.get(controller)
-    if (!updates) return rows
+    if (!updates || controller.signal.aborted) return rows
     this.recovering.delete(controller)
     return rows.map(row => {
       if (row.channel !== channel) return row

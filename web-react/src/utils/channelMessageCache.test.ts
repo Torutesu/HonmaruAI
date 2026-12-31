@@ -49,6 +49,17 @@ it('drops held events when the room read is cancelled or denied', async () => {
     }, true)
   }
 })
+it('keeps changes private to the matching earlier page until it succeeds', () => {
+  const cache = new ChannelMessageCache()
+  const cancelled = new AbortController(), older = new AbortController()
+  const reply = { ...message('2'), parentId: '1', alsoChannel: true }
+  cache.holdForRoom({ ...reply, body: 'cancelled' }, cancelled)
+  cancelled.abort()
+  cache.holdForRoom({ ...reply, body: 'edited' }, older)
+  cache.holdForRoom(message('3', 'unseen'), older)
+  expect(cache.recoverHistory('b:a', cancelled, [reply])).toEqual([reply])
+  expect(cache.recoverHistory('b:a', older, [reply])).toEqual([{ ...reply, body: 'edited' }])
+})
 it('retries failures and refreshes stale or invalidated channels', async () => {
   const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
   const cache = new ChannelMessageCache()

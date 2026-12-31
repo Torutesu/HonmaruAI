@@ -2017,15 +2017,22 @@ export const ClassicList: React.FC<Props> = ({
       // and the place kept would be used by whatever arrived next — a jump
       // back up to where the older page was asked for.
       // A room opened during the read has its own scroll position.
+      // Only this accepted page can verify a pending linked reply outside
+      // the loaded room. Keep its quotes in sync with the reconciled row.
+      const page = messageCache.recoverHistory(channel, controller, older)
+      page.forEach((row, index) => {
+        if (row !== older[index]) referenceReads.current.receive(row)
+      })
+      const visible = page.filter(row => !row.deleted || (!row.parentId && row.replyCount))
       const log = followed.current.view === channel ? logRef.current : null
       if (log) {
         const had = new Set((messagesRef.current[channel] || []).map((m) => m.id))
-        if (older.some((m) => !had.has(m.id))) keepScroll.current = log.scrollHeight - log.scrollTop
+        if (visible.some((m) => !had.has(m.id))) keepScroll.current = log.scrollHeight - log.scrollTop
       }
       setMessages((prev) => {
         const cur = prev[channel] || []
         const known = new Set(cur.map((m) => m.id))
-        return { ...prev, [channel]: [...older.filter((m) => !known.has(m.id)), ...cur] }
+        return { ...prev, [channel]: [...visible.filter((m) => !known.has(m.id)), ...cur] }
       })
       setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
     } catch { /* try again on the next scroll */ } finally {
@@ -2303,7 +2310,10 @@ export const ClassicList: React.FC<Props> = ({
       const roomBlocked = messageCache.threads.isRevoked(m.channel)
       const key = JSON.stringify([m.channel, m.id])
       const awaitingReply = unverifiedReplies.has(key)
-      if (roomBlocked || awaitingReply || (m.deleted && !m.parentId && !m.replyCount)) messageCache.holdForRoom(msg)
+      if (roomBlocked || awaitingReply || (m.deleted && !m.parentId && !m.replyCount)) {
+        messageCache.holdForRoom(msg)
+        if (loadingOlder.current?.channel === m.channel) messageCache.holdForRoom(msg, loadingOlder.current.controller)
+      }
       if (roomBlocked && !messageCache.threads.get(m.channel, m.parentId || m.id)) {
         messageCache.threads.holdForPage(msg, verified => {
           if (cacheScope.current !== messageCache) return
@@ -2314,7 +2324,10 @@ export const ClassicList: React.FC<Props> = ({
         return
       }
       if (awaitingReply) {
-        if (!roomBlocked) updateRoomCopy(msg)
+        if (!roomBlocked) {
+          if (referenceUpdates.current.has(`${m.channel}:${m.id}`)) referenceReads.current.receive(msg)
+          updateRoomCopy(msg)
+        }
         // Paging outlives the pane. Only a page containing this ID can
         // commit the update, even if the reader has switched to Activity.
         messageCache.threads.holdForPage(msg)

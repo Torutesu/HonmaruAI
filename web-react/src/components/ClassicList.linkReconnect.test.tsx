@@ -66,7 +66,11 @@ it.each(['denied', 'shared', 'offscreen', 'edited', 'deleted', 'allowed', 'missi
       pages++
       if (pages === 3 && mode === 'deleted thread') return Response.json({ message: 'No such thread.' }, { status: 404 })
       if (pages === 3 && mode === 'thread denied') return pending
-      return Response.json({ parent, replies: [], more: true, nextCursor: 'earlier' })
+      const replies = mode === 'shared' ? [message('newer', 4, {
+        parentId: parent.id,
+        replyTo: { id: reply.id, kind: reply.kind, authorName: reply.authorName, authorRef: null, excerpt: reply.body, deleted: false, source: { channel, body: reply.body, fileName: null } },
+      })] : []
+      return Response.json({ parent, replies, more: true, nextCursor: 'earlier' })
     }
     return new Response(null, { status: 404 })
   })
@@ -99,8 +103,12 @@ it.each(['denied', 'shared', 'offscreen', 'edited', 'deleted', 'allowed', 'missi
       })
       await emit({ ...reply, body: 'shared edit', contentVersion: 2 })
       expect(cache.messages[channel].find(row => row.id === reply.id)?.body).toBe('shared edit')
-      expect(cache.threads.get(channel, parent.id)?.replies).toEqual([])
+      expect(cache.threads.get(channel, parent.id)?.replies.map(row => row.id)).toEqual(['newer'])
       expect(tree!.root.findByType(ThreadReferenceDialog).props.message).toBeUndefined()
+      const quote = () => tree!.root.findByProps({ 'data-reply-to': reply.id })
+      expect(quote().findAll(node => node.children.includes('shared edit'))).not.toHaveLength(0)
+      await emit({ ...reply, body: '', deleted: true, contentVersion: 3 })
+      expect(quote().type).toBe('div')
       await act(async () => { tree!.root.findByProps({ 'data-activity': '1' }).props.onClick() })
       await emit({ ...parent, body: '', deleted: true, replyCount: 0 })
       expect(cache.messages[channel].map(row => row.id)).toEqual(['unrelated'])
