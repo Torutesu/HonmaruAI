@@ -438,6 +438,13 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   const [annotations,setAnnotations]=useState<AppAnnotation[]>([])
   const conversationAccess=React.useMemo<AppConversationAccess>(()=>({
     version:0,nextRead:0,appliedRead:0,
+    acceptPins(read,pins){
+      // An explicit empty snapshot always clears pins within this access
+      // version. Keep the newest read number so older pins cannot return.
+      if(read<=this.appliedRead)return pins?.length===0
+      this.appliedRead=read
+      return true
+    },
     invalidatePins(){
       this.version++
       setAnnotations(previous=>previous.length?[]:previous)
@@ -479,8 +486,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
     const refreshAnnotations=()=>{
       const version=conversationAccess.version,read=++conversationAccess.nextRead
       void api.conversation(appId).then(result=>{
-        if(!active||version!==conversationAccess.version||read<=conversationAccess.appliedRead)return
-        conversationAccess.appliedRead=read
+        if(!active||version!==conversationAccess.version||!conversationAccess.acceptPins(read,result.annotations))return
         commitAnnotations(result.annotations||[])
       },error=>{
         if(!active||version!==conversationAccess.version||isTransientConversationError(error))return
