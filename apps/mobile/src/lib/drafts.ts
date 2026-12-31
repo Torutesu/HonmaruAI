@@ -85,6 +85,51 @@ function ownedChat(box: string) {
   }
 }
 
+// Independent of the page chain so a failed split cannot strand an edit.
+// Only account-qualified items may use this directory. Text stays at its
+// normal key so a later successful save cannot be shadowed by a stale copy.
+const recoveryPage = (n: number) => `honmaru.drafts.recovery.${n}`
+async function recoveryPages() {
+  const pages: Page[] = []
+  for (let n = 0; ; n++) {
+    const id = recoveryPage(n)
+    const raw = await SecureStore.getItemAsync(id)
+    if (raw === null) return pages
+    const keys: unknown = JSON.parse(raw)
+    if (!Array.isArray(keys) || !keys.every(key => typeof key === 'string'
+      && /^honmaru\.(draft|earlier)\._005b[A-Za-z0-9._-]+$/.test(key))) {
+      throw new Error('Invalid draft recovery directory')
+    }
+    pages.push({ id, keys })
+  }
+}
+
+async function recoveryKeys() {
+  return (await recoveryPages()).flatMap(page => page.keys)
+}
+
+async function rememberRecovery(key: string) {
+  const pages = await recoveryPages()
+  if (pages.some(page => page.keys.includes(key))) return
+  const room = pages.find(page => JSON.stringify([...page.keys, key]).length <= 2048)
+  await verifiedWrite(room?.id ?? recoveryPage(pages.length), JSON.stringify([...(room?.keys ?? []), key]))
+}
+
+// Keep empty pages on send so later entries stay reachable. Remove pages
+// from the end on logout for the same reason if cleanup is interrupted.
+async function forgetRecovery(key?: string) {
+  const pages = await recoveryPages()
+  for (const page of pages.reverse()) {
+    if (key) {
+      if (page.keys.includes(key)) await storePage(page, page.keys.filter(item => item !== key))
+    } else {
+      await SecureStore.deleteItemAsync(page.id).catch(() => {})
+      if (await SecureStore.getItemAsync(page.id)) await verifiedWrite(page.id, '[]')
+    }
+  }
+  return pages.flatMap(page => page.keys)
+}
+
 async function index(): Promise<string[]> {
   return (await readPages()).flatMap(page => page.keys)
 }
@@ -126,7 +171,7 @@ async function stagePage(n: number, keys: string[], next?: string) {
   }
 }
 
-async function addKey(pages: Page[], key: string, canRecover: boolean) {
+async function addKey(pages: Page[], key: string) {
   const room = pages.slice().reverse().find(page => JSON.stringify([...page.keys, key]).length <= 1980)
   if (room) return storePage(room, [...room.keys, key], true)
 
@@ -140,23 +185,12 @@ async function addKey(pages: Page[], key: string, canRecover: boolean) {
   // unowned conversation out of their reach to make room for a link.
   while (JSON.stringify([...kept, ...(last.strict ? [STRICT] : []), next]).length > 2048) {
     const movable = kept.findIndex(item => !isUnowned(item))
-    if (movable < 0 && canRecover) return
     if (movable < 0) throw new Error('No space for draft page link')
     overflow.push(...kept.splice(movable, 1))
   }
-  let child: string
-  try {
-    if (JSON.stringify(overflow).length > 2048) {
-      const tail = await stagePage(pages.length + 1, overflow.slice(1))
-      child = await stagePage(pages.length, [key], tail)
-    } else {
-      child = await stagePage(pages.length, overflow)
-    }
-  } catch (error) {
-    // Older account-qualified chats can still be recovered by their own key.
-    if (canRecover) return
-    throw error
-  }
+  const split = JSON.stringify(overflow).length > 2048
+  const tail = split ? await stagePage(pages.length + 1, overflow.slice(1)) : undefined
+  const child = await stagePage(pages.length, split ? [key] : overflow, tail)
   await storePage({ ...last, next: child }, kept, true)
 }
 
@@ -179,6 +213,7 @@ export async function loadDraft(orgId: string, channel: string, ...store: Store)
     const pages = await readPages()
     return pages.some(page => page.keys.includes(key))
       || (!pages[0].strict && !store.length && ownedChat(channel))
+      || ((!!store.length || ownedChat(channel)) && (await recoveryKeys()).includes(key))
   }
   const [listed, item] = await Promise.all([readable().catch(() => null), readItem()])
   const needsRestore = () => signOut === cleanup && !current.has(key)
@@ -239,39 +274,53 @@ export function saveDraft(orgId: string, channel: string, text: string, ...store
 
 async function write(key: string, edits: string[], accountChat: boolean): Promise<void> {
   if (edits[0]) {
-    const pages = await readPages().catch(() => readPages())
-    const indexed = pages.some(page => page.keys.includes(key))
-    if (!indexed) {
-      // Register before writing text so an interruption cannot hide the edit.
-      // After logout, never re-register stale text left by a dropped deletion.
-      if (pages[0].strict) {
-        const readOld = () => SecureStore.getItemAsync(key)
-        if (await readOld().catch(readOld)) await verifiedWrite(key, '')
+    let indexed = false
+    let fallback = false
+    try {
+      const pages = await readPages().catch(() => readPages())
+      indexed = pages.some(page => page.keys.includes(key))
+      if (!indexed) {
+        // Do not expose a previous logout's leftover text by registering it.
+        if (pages[0].strict) {
+          const readOld = () => SecureStore.getItemAsync(key)
+          if (await readOld().catch(readOld) && !(await recoveryKeys()).includes(key)) {
+            await verifiedWrite(key, '')
+          }
+        }
+        await addKey(pages, key)
       }
-      await addKey(pages, key, accountChat && !pages[0].strict)
+    } catch (error) {
+      if (!accountChat && !key.startsWith('honmaru.earlier.')) throw error
+      if (!checkedCleanup && await SecureStore.getItemAsync(CLEANUP)) throw error
+      fallback = true
     }
     // Usually one write. If the newest text exceeds the native limit,
     // walk back to the latest accepted edit without changing the live box.
     for (let i = edits.length - 1; i >= 0; i--) {
       const text = edits[i]
-      try {
-        await SecureStore.setItemAsync(key, text)
-      } catch {
-        continue
-      }
-      // A silent drop also needs fallback. A failed verification read
-      // must not overwrite a potentially successful write with older text.
-      if (!indexed || i > 0) {
+      // Keep the newest queued edit pending until a rejection or silent
+      // drop is confirmed twice. Never replace an uncertain read with older text.
+      const persist = async () => {
+        try {
+          await SecureStore.setItemAsync(key, text)
+        } catch {
+          return false
+        }
+        if (indexed && i === 0) return true
         const readBack = () => SecureStore.getItemAsync(key)
-        if (await readBack().catch(readBack) !== text) continue
+        return await readBack().catch(readBack) === text
       }
+      const newestQueued = i > 0 && i === edits.length - 1
+      if (!await persist() && (!newestQueued || !await persist())) continue
+      if (fallback) await rememberRecovery(key)
       return
     }
   } else {
     // A sent draft should stay hidden if its item deletion stalls or fails.
     const pages = await readPages().catch(() => null)
     const page = pages?.find(p => p.keys.includes(key))
-    if (pages && !pages[0].strict) {
+    const forgotten = await forgetRecovery(key).then(() => true, () => false)
+    if (!forgotten || (pages && !pages[0].strict)) {
       await SecureStore.setItemAsync(key, '').catch(() => {})
     }
     if (pages && !page) {
@@ -319,7 +368,12 @@ async function clearStoredDrafts(knownKeys: string[]): Promise<boolean> {
     }
     if (!pages || legacyKeys.size) return false
   }
-  const keys = new Set([...knownKeys, ...pages.flatMap(page => page.keys)])
+  const recovered = await forgetRecovery().catch(() => null)
+  if (!recovered) {
+    await verifiedWrite(CLEANUP, 'pending')
+    return false
+  }
+  const keys = new Set([...knownKeys, ...recovered, ...pages.flatMap(page => page.keys)])
   const revoked = await revokeIndex().catch(() => false)
   if (revoked) {
     await SecureStore.deleteItemAsync(CLEANUP).catch(() => {})

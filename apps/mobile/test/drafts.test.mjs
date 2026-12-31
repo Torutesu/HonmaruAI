@@ -835,3 +835,71 @@ test('when neither child verifies, keep the original root and recover only owned
   await fresh().clearDrafts()
   assert.equal(await fresh().loadDraft('org', box), '')
 })
+
+for (const failure of ['initial reads', 'queued reads', 'both pages', 'parent drops', 'text drop', 'text rejection']) {
+  test(`owned drafts survive ${failure} and still clear on send and logout`, async () => {
+    for (const action of ['send', 'logout']) {
+      const { draft, fresh, disk, intercept } = setup()
+      const box = JSON.stringify(['alice', 'new', null])
+      const key = chatKey('org', box)
+      const old = chatKey('org', 'kept')
+      const root = [old, 'honmaru.draft.org_7cgeneral', 'honmaru.drafts.indexed']
+      root.push('honmaru.draft.' + 'x'.repeat(2048 - JSON.stringify(root).length - 17))
+      disk.set(indexKey, JSON.stringify(root))
+      disk.set(old, 'old')
+      let faults = 0
+      intercept((op, id, value) => {
+        if (op === 'set' && Buffer.byteLength(value) > 2048) throw Error('too large')
+        if (op === 'get' && id === indexKey && faults < 2 &&
+          (failure === 'initial reads' || (failure === 'queued reads' && disk.has(key)))) {
+          faults++
+          throw Error('locked')
+        }
+        if (failure === 'both pages' && op === 'get' && [indexKey + '.1', indexKey + '-1'].includes(id)) {
+          faults++
+          throw Error('locked')
+        }
+        if (failure === 'parent drops' && op === 'set' && id === indexKey) {
+          faults++
+          return 'drop'
+        }
+        if (failure.startsWith('text') && op === 'set' && id === key && !faults++) {
+          if (failure === 'text drop') return 'drop'
+          throw Error('busy')
+        }
+      })
+      const saves = []
+      for (let i = 0; i < 30; i++) {
+        saves.push(draft.saveDraft('org', box, String(i)))
+        if (failure === 'queued reads' && !i) await Promise.resolve()
+      }
+      await Promise.all(saves)
+      assert.ok(faults > 0)
+      intercept(undefined)
+      assert.equal(await fresh().loadDraft('org', box), '29')
+      assert.equal(await fresh().loadDraft('org', JSON.stringify(['bob', 'new', null])), '')
+      assert.equal(await fresh().loadDraft('org', 'kept'), 'old')
+      if (action === 'send') await fresh().saveDraft('org', box, '')
+      else await fresh().clearDrafts()
+      assert.equal(await fresh().loadDraft('org', box), '')
+      assert.equal(await fresh().loadDraft('org', 'kept'), action === 'send' ? 'old' : '')
+    }
+  })
+}
+
+test('post-logout recovery spans multiple pages and keeps later rooms after earlier sends', async () => {
+  const { draft, disk, fresh, intercept } = setup()
+  await draft.clearDrafts()
+  intercept((op, key, value) => {
+    if (op === 'set' && key === indexKey) return 'drop'
+    if (op === 'set' && Buffer.byteLength(value) > 2048) throw Error('too large')
+  })
+  const rooms = Array.from({ length: 22 }, (_, i) => JSON.stringify(['alice', 'room-rrrrr' + i, null]))
+  for (const box of rooms) await draft.saveDraft('org', box, box)
+  intercept(undefined)
+  for (const box of rooms) assert.equal(await fresh().loadDraft('org', box), box)
+  for (const box of rooms.slice(0, 15)) await fresh().saveDraft('org', box, '')
+  for (const box of rooms.slice(15)) assert.equal(await fresh().loadDraft('org', box), box)
+  await fresh().clearDrafts()
+  assert.deepEqual([...disk], [[indexKey, revokedIndex]])
+})
