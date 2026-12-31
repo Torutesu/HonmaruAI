@@ -31,10 +31,10 @@ function setup() {
 const burst = draft => Promise.all(Array.from({ length: 30 }, (_, i) =>
   draft.saveDraft('org', 'room', String(i))))
 
-test('30 queued edits share one text write, spaced edits keep their original cost', async () => {
+test('new keys keep their first write, then only the latest queued edit', async () => {
   const { draft, fresh, calls } = setup()
   await burst(draft)
-  assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value), ['29'])
+  assert.deepEqual(calls.filter(c => c.operation === 'set' && c.key !== indexKey).map(c => c.value), ['0', '29'])
   assert.equal(await fresh().loadDraft('org', 'room'), '29')
   calls.length = 0
   for (let i = 0; i < 30; i++) await draft.saveDraft('org', 'room', String(i))
@@ -72,7 +72,7 @@ test('read outages cannot prevent a first edit or a queued save from reaching st
   }
 })
 
-test('rejected and silently dropped writes use only the original queue budget', async () => {
+test('rejected and silently dropped writes cost at most one speculative write beyond the original queue', async () => {
   for (const fault of ['reject', 'drop']) for (const target of ['text', 'index']) {
     const { draft, fresh, calls, intercept } = setup()
     let faults = 0
@@ -83,7 +83,7 @@ test('rejected and silently dropped writes use only the original queue budget', 
     })
     await burst(draft)
     assert.ok(calls.filter(c => c.operation === 'get').length <= 30)
-    assert.ok(calls.filter(c => c.operation === 'set' && c.key !== indexKey).length <= 30)
+    assert.ok(calls.filter(c => c.operation === 'set' && c.key !== indexKey).length <= 31)
     assert.equal(await fresh().loadDraft('org', 'room'), '29')
     await fresh().clearDrafts()
     assert.equal(await fresh().loadDraft('org', 'room'), '')
@@ -105,4 +105,62 @@ test('oversized edits preserve the last accepted draft without undoing send', as
     await Promise.all([save('sent'), save(''), save(full + '!')])
     assert.equal(await fresh().loadDraft('org', 'room'), '')
   }
+})
+
+test('every interruption preserves the original logout boundary for an earlier conversation', async () => {
+  for (const count of [2, 3, 30]) for (const failure of ['none', 'reject', 'drop']) {
+    const { draft, fresh, disk, intercept } = setup()
+    const snapshots = []
+    let attempted = false
+    intercept((op, key) => {
+      snapshots.push(new Map(disk))
+      if (op === 'set' && key === indexKey && !attempted) {
+        attempted = true
+        if (failure === 'reject') throw Error('busy')
+        if (failure === 'drop') return 'drop'
+      }
+    })
+    await Promise.all(Array.from({ length: count }, (_, i) => draft.saveDraft('org', 'room', String(i), 'v2')))
+    intercept(undefined)
+    assert.equal(await fresh().loadDraft('org', 'room', 'v2'), String(count - 1))
+    snapshots.push(new Map(disk))
+    for (const [completed, snapshot] of snapshots.entries()) {
+      disk.clear()
+      for (const [key, value] of snapshot) disk.set(key, value)
+      await fresh().clearDrafts()
+      const remaining = await fresh().loadDraft('org', 'room', 'v2')
+      // As on main, text is unregistered between its write and the first
+      // successful index update (operation 3, or 6 if the first failed).
+      const unregistered = completed >= 2 && completed < (failure === 'none' ? 3 : 6)
+      assert.equal(Boolean(remaining), unregistered, failure + ' after ' + completed)
+    }
+  }
+})
+
+test('persistent rejection of final small edits preserves the newest accepted predecessor', async () => {
+  for (const mode of ['reject', 'drop']) for (const count of [2, 3, 4, 30]) {
+    for (const existing of [false, true]) {
+      const { draft, fresh, intercept } = setup()
+      if (existing) await draft.saveDraft('org', 'room', 'old')
+      intercept((op, key, value) => {
+        if (op !== 'set' || key === indexKey || !value.startsWith('bad')) return
+        if (mode === 'drop') return 'drop'
+        throw Error('rejected')
+      })
+      const edits = Array.from({ length: count }, (_, i) => i < Math.ceil(count / 2) ? String(i) : 'bad' + i)
+      await Promise.all(edits.map(value => draft.saveDraft('org', 'room', value)))
+      assert.equal(await fresh().loadDraft('org', 'room'), String(Math.ceil(count / 2) - 1))
+    }
+  }
+})
+
+test('a temporary outage followed by a rejected final value preserves the preceding edit', async () => {
+  const { draft, fresh, intercept } = setup()
+  await draft.saveDraft('org', 'room', 'old')
+  let failures = 0
+  intercept((op, key, value) => {
+    if (op === 'set' && key !== indexKey && (failures++ < 4 || value === '29')) return 'drop'
+  })
+  await burst(draft)
+  assert.equal(await fresh().loadDraft('org', 'room'), '28')
 })

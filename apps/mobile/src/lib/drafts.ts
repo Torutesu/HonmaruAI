@@ -58,34 +58,40 @@ export function saveDraft(orgId: string, channel: string, text: string, store: S
 }
 
 async function write(key: string, edits: string[]): Promise<void> {
-  const kept = await index()
-  const latest = edits[edits.length - 1]
-  if (latest) {
-    // Spend only the queued saves' original opportunities. If the latest
-    // write fails, let the remaining saves run in order, ending on latest.
-    let readsLeft = edits.length - 1
-    const saved = await SecureStore.setItemAsync(key, latest).then(() => true, () => false)
-    if (readsLeft > 0) {
-      if (saved) readsLeft--
-      const stored = saved ? await SecureStore.getItemAsync(key).catch(() => undefined) : null
-      if (stored !== latest) {
-        for (let i = 1; i < edits.length; i++) {
-          // A failed read may hide a successful write. Never roll it back.
-          const value = stored === undefined ? latest : edits[i]
-          await SecureStore.setItemAsync(key, value).catch(() => {})
-        }
-      }
+  for (let i = 0; i < edits.length; i++) {
+    const kept = await index()
+    const text = edits[i]
+    if (!text) {
+      await SecureStore.deleteItemAsync(key).catch(() => {})
+      if (kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key))).catch(() => {})
+      return
     }
+    // Preserve main's text-then-index ordering until a later save actually
+    // sees the key. A dropped registration leaves the next edit independent.
     if (!kept.includes(key)) {
-      const value = JSON.stringify([...kept, key])
-      for (let left = readsLeft; left >= 0; left--) {
-        await SecureStore.setItemAsync(INDEX_KEY, value).catch(() => {})
-        if (!left || (await index()).includes(key)) break
-      }
+      await SecureStore.setItemAsync(key, text).catch(() => {})
+      await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify([...kept, key])).catch(() => {})
+      continue
     }
-  } else {
-    await SecureStore.deleteItemAsync(key).catch(() => {})
-    if (kept.includes(key)) await SecureStore.setItemAsync(INDEX_KEY, JSON.stringify(kept.filter((k) => k !== key))).catch(() => {})
+    const last = edits.length - 1
+    if (last - i >= 2) {
+      // Discard the queue only after verifying the latest value. If storage
+      // rejected it, replay the original edits in order, including the last.
+      const latest = edits[last]
+      const written = await SecureStore.setItemAsync(key, latest).then(() => true, () => false)
+      const stored = written ? await SecureStore.getItemAsync(key).catch(() => undefined) : null
+      if (stored === latest) return
+      // An unreadable result might already be current. Never roll it back.
+      if (stored === undefined) {
+        await SecureStore.setItemAsync(key, latest).catch(() => {})
+        return
+      }
+      for (let j = i; j <= last; j++) {
+        await SecureStore.setItemAsync(key, edits[j]).catch(() => {})
+      }
+      return
+    }
+    await SecureStore.setItemAsync(key, text).catch(() => {})
   }
 }
 
