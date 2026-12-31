@@ -156,10 +156,11 @@ export async function recipientsOf(db, orgId, row, members, { askedBy = null } =
   const audience = await audienceOf(db, orgId, key);
   if (audience) for (const login of [...out.keys()]) if (!audience.includes(login)) out.delete(login);
   if (!out.size) return [];
-  const marks = [...out.keys()].map((_, i) => `?${i + 3}`).join(", ");
+  // The logins as one JSON value: an @channel names everyone, and one bound
+  // value per person passed D1's limit of 100 in a workspace that size.
   const { results: prefs } = await db.prepare(
-    `SELECT login, level FROM channel_prefs WHERE org_id = ?1 AND channel = ?2 AND login IN (${marks})`
-  ).bind(orgId, key, ...out.keys()).all();
+    `SELECT login, level FROM channel_prefs WHERE org_id = ?1 AND channel = ?2 AND login IN (SELECT value FROM json_each(?3))`
+  ).bind(orgId, key, JSON.stringify([...out.keys()])).all();
   for (const p of prefs || []) {
     const reason = out.get(p.login);
     if ((p.level === "mute" && !explicitMentions.has(p.login)) || (p.level === "mentions" && reason === "thread")) out.delete(p.login);
