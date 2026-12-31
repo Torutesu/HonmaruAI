@@ -1957,6 +1957,10 @@ export const ClassicList: React.FC<Props> = ({
       })
       .then((data) => {
         if (!data || !isCurrent() || cacheScope.current !== messageCache) return false
+        // A replacement link may still need the room read. Leaving the room
+        // cancels recovery even if its independent history request completes.
+        if (messageCache.threads.isRevoked(channel) && shownNow.current.view !== channel) return false
+        data.messages = messageCache.recoverRoom(channel, signal, data.messages || [])
         // What is still on its way, or did not go, is only here: kept —
         // and what did not go before this page loaded, back where it was.
         const snapshot = (data.messages || []) as ChannelMessage[]
@@ -2283,6 +2287,7 @@ export const ClassicList: React.FC<Props> = ({
       // Denial evicts all threads. A retry can verify one starter and its
       // replies before the room itself is readable again.
       const roomBlocked = messageCache.threads.isRevoked(m.channel)
+      if (roomBlocked) messageCache.holdForRoom(msg)
       if (roomBlocked && !messageCache.threads.get(m.channel, m.parentId || m.id)) {
         messageCache.threads.holdForPage(msg, verified => {
           if (cacheScope.current !== messageCache) return

@@ -27,6 +27,33 @@ export class ChannelMessageCache {
   /// (#845, finding 7) from one that was due anyway.
   private lastRead = new Map<string, { at: number; generation: number }>()
   private sequence = 0
+  // A room read can outlive several linked thread visits. Only that
+  // request may reconcile its own returned rows with events seen meanwhile.
+  private recovering = new WeakMap<AbortController, Map<string, ChannelMessage>>()
+  holdForRoom(message: ChannelMessage) {
+    const controller = this.pending.get(message.channel)?.controller
+    if (!controller || controller.signal.aborted) return
+    let updates = this.recovering.get(controller)
+    if (!updates) {
+      updates = new Map()
+      this.recovering.set(controller, updates)
+    }
+    updates.set(message.id, reconcileMessage(updates.get(message.id), message))
+  }
+  recoverRoom(channel: string, signal: AbortSignal, rows: ChannelMessage[]): ChannelMessage[] {
+    const controller = this.pending.get(channel)?.controller
+    if (!controller || controller.signal !== signal || signal.aborted) return rows
+    const updates = this.recovering.get(controller)
+    if (!updates) return rows
+    this.recovering.delete(controller)
+    return rows.map(row => {
+      if (row.channel !== channel) return row
+      const starter = row.parentId ? updates.get(row.parentId) : undefined
+      if (starter?.deleted && !starter.parentId && !starter.replyCount) return { ...row, deleted: true, body: '' }
+      const update = updates.get(row.id)
+      return update && (update.parentId ?? null) === (row.parentId ?? null) ? reconcileMessage(row, update) : row
+    })
+  }
   remember(messages: Record<string, ChannelMessage[]>, more: Record<string, boolean>) {
     for (const [channel, rows] of Object.entries(messages)) {
       const saved = rows.filter((m) => !isTemp(m))

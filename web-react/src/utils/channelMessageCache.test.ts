@@ -13,6 +13,42 @@ it('fetches a channel once across repeated switches and coalesces concurrent req
   await cache.load('a', load, true)
   expect(load).toHaveBeenCalledTimes(3)
 })
+it('reconciles only matching room rows independently of the thread page', async () => {
+  const cache = new ChannelMessageCache()
+  const shared = { ...message('2'), parentId: '1', alsoChannel: true }
+  cache.forget('b:a')
+  await cache.load('b:a', async (_, signal) => {
+    cache.holdForRoom({ ...shared, body: 'edited', contentVersion: 2 })
+    cache.holdForRoom({ ...shared, body: 'stale', contentVersion: 1 })
+    cache.holdForRoom(message('3', 'not returned'))
+    cache.holdForRoom({ ...message('4'), parentId: 'other' })
+    expect(cache.messages['b:a']).toBeUndefined()
+    expect(cache.recoverRoom('b:a', signal, [shared, message('4')])).toEqual([
+      { ...shared, body: 'edited', contentVersion: 2 }, message('4'),
+    ])
+    return true
+  })
+  await cache.load('b:a', async (_, signal) => {
+    cache.holdForRoom({ ...message('1'), deleted: true, replyCount: 0 })
+    expect(cache.recoverRoom('b:a', signal, [shared])[0]).toMatchObject({ deleted: true, body: '' })
+    return true
+  }, true)
+})
+it('drops held events when the room read is cancelled or denied', async () => {
+  const cache = new ChannelMessageCache()
+  for (const cancel of [() => cache.invalidate(), () => cache.forget('b:a')]) {
+    await cache.load('b:a', async (_, signal) => {
+      cache.holdForRoom(message('1', 'private'))
+      cancel()
+      expect(cache.recoverRoom('b:a', signal, [message('1')])).toEqual([message('1')])
+      return false
+    }, true)
+    await cache.load('b:a', async (_, signal) => {
+      expect(cache.recoverRoom('b:a', signal, [message('1')])).toEqual([message('1')])
+      return true
+    }, true)
+  }
+})
 it('retries failures and refreshes stale or invalidated channels', async () => {
   const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
   const cache = new ChannelMessageCache()
