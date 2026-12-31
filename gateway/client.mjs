@@ -343,33 +343,41 @@ async function processExecutionJob(call, { signal, run = runIsolated, runWorkflo
 
 const CLAIM_INTERVAL_MS = 5000;
 
-export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, requestRemote = requestRemoteMcp, runAcpAgent = runAcp, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
+export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, requestRemote = requestRemoteMcp, runAcpAgent = runAcp, runWorkflow = runWorkflowIsolated, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
   // Two gateways can share 600 edge requests in five minutes. Estimate
   // each node's share over the last 30s with one spare request for bursts.
   // Only empty MCP polls yield to execution traffic. Never delay a result,
   // charge state reads to the next execution, or slow an active exchange.
   const executionRequests = [];
-  let lastSummary = -Infinity;
-  const idlePollSpacing = () => {
+
+  const recentExecutionTraffic = () => {
     const cutoff = performance.now() - 30000;
     while (executionRequests.length && executionRequests[0] <= cutoff) executionRequests.shift();
-    return 30000 / Math.max(6, 29 - executionRequests.length);
+    return executionRequests.length;
   };
-  const metered = send => async (path, ...args) => {
-    if (!path.startsWith('remote-mcp/')) {
+  const idlePollSpacing = () => 30000 / Math.max(6, 29 - recentExecutionTraffic());
+  const meteredJob = send => {
+    // Give every job a fresh pair of summaries. Long turns can keep
+    // reporting without a token stream flooding the shared quota.
+    let summaries = 0, resetAt = 0;
+    return async (path, ...args) => {
+      // A burst of workflow state reads does not predict future job
+      // arrivals and must not delay an unrelated MCP initialization.
+      if (path.endsWith('/state')) return send(path, ...args);
       const now = performance.now();
       if (path.endsWith('/progress')) {
-        if (now - lastSummary < 30000) return {};
-        lastSummary = now;
+        if (now >= resetAt) {
+          resetAt = now + 30000;
+          summaries = 0;
+        }
+        if (++summaries > 2) return {};
       }
       // Six idle polls per 30 seconds is the minimum even during bursts.
       if (executionRequests.length === 23) executionRequests.shift();
       executionRequests.push(now);
-    }
-    return send(path, ...args);
+      return send(path, ...args);
+    };
   };
-  call = metered(call);
-  if (document) document = { ...document, call: metered(document.call) };
   let preferDocument=false;
   // Target four starts per 30s with both queues enabled. Never wait
   // longer after a job than the original five-second polling interval.
@@ -393,13 +401,13 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
         await beforeClaim();
         if (!signal?.aborted) {
           const executionAttempt = async () => {
-            const outcome = await processExecutionJob(call, { signal, acpAgents, runAcpAgent });
+            const outcome = await processExecutionJob(meteredJob(call), { signal, acpAgents, runAcpAgent, runWorkflow });
             finished = outcome === 'finished';
             return outcome !== 'empty';
           };
           const documentAttempt = async () => {
             if (!document) return false;
-            try { return await documentRun(document.call, { image: document.image, signal }); }
+            try { return await documentRun(meteredJob(document.call), { image: document.image, signal }); }
             catch (error) {
               if ([401, 403].includes(error.status)) throw error;
               pollFailed = true;
@@ -423,6 +431,9 @@ export async function serve(call, { signal, once = false, onError = () => {}, be
       let delay = CLAIM_INTERVAL_MS;
       if (finished && !pollFailed) {
         nextClaimAt = Math.min(now + CLAIM_INTERVAL_MS, Math.max(nextClaimAt + cadence, started));
+        // After three six-request turns (claim, two summaries, two tools,
+        // finish), return to the normal delay to leave room for idle polls.
+        if (enableRemoteMcpEgress && recentExecutionTraffic() >= 18) nextClaimAt = now + CLAIM_INTERVAL_MS;
         delay = Math.ceil(nextClaimAt - now);
       } else {
         nextClaimAt = now - cadence;

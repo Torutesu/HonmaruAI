@@ -358,3 +358,69 @@ test('idle rounds never accumulate a delay for a later burst', async t => {
   await serving;
   assert.deepEqual(starts, [60000, 60000]);
 });
+
+test('each consecutive job can publish thinking and reply progress', async t => {
+  const { advance } = clock(t);
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const updates = [];
+  let claims = 0;
+  const serving = serve(async (path, body) => {
+    if (path === 'claim') return { job: { id: ++claims, lease: 'lease', payload: { acp: true } } };
+    if (path.endsWith('/progress')) updates.push([path, body.progress.kind]);
+    if (path === 'jobs/2/finish') stop.abort();
+    return {};
+  }, {
+    signal: stop.signal,
+    runAcpAgent: async (_, { onProgress }) => {
+      await onProgress({ kind: 'thinking' });
+      await onProgress({ kind: 'reply' });
+      return { status: 'succeeded', stdout: 'done' };
+    },
+  });
+  await advance(0);
+  stop.abort();
+  await serving;
+  assert.deepEqual(updates, [1, 2].flatMap(id => ['thinking', 'reply'].map(kind => ['jobs/' + id + '/progress', kind])));
+});
+
+for (const [reads, latency, queuedAt] of [[16, 200, 5000], [64, 50, 6200], [64, 200, 15000]]) {
+  test('13s MCP initialization after ' + reads + ' workflow reads at ' + latency + 'ms latency', async t => {
+    const { advance, now } = clock(t);
+    const stop = new AbortController();
+    t.after(() => stop.abort());
+    let claimed = false, started = false, finishedAt, completedReads = 0;
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const serving = serve(async path => {
+      await delay(latency);
+      if (path === 'claim' && !claimed) {
+        claimed = true;
+        return { job: { id: 1, lease: 'lease', workflow: true, payload: { workflowProgram: true } } };
+      }
+      if (path.endsWith('/state')) completedReads++;
+      if (path === 'remote-mcp/claim' && now() > queuedAt && !started) {
+        started = true;
+        return { job: { id: 2, lease: 'lease', request: {} } };
+      }
+      if (path === 'remote-mcp/jobs/2/finish') finishedAt = now();
+      return {};
+    }, {
+      signal: stop.signal,
+      runWorkflow: async (_, { stateOperation, signal }) => {
+        for (let i = 0; i < reads; i++) await stateOperation('state.get', {}, { signal });
+        return { status: 'succeeded', stdout: 'ok' };
+      },
+      requestRemote: async () => {
+        await delay(13000);
+        return { status: 200, body: '{}' };
+      },
+    });
+    await advance(0);
+    while (now() < queuedAt + 21000) await advance(10);
+    stop.abort();
+    await advance(latency);
+    await serving;
+    assert.equal(completedReads, reads);
+    assert.ok(finishedAt - queuedAt <= 14750, String(finishedAt - queuedAt));
+  });
+}
