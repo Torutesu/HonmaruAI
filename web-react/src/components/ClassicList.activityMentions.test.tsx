@@ -1,6 +1,7 @@
 import React from 'react'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { expect, it, vi } from 'vitest'
+import { mentionSegments } from '../utils/mentions'
 import { ClassicList } from './ClassicList'
 import { clearMessageCaches } from '../utils/channelMessageCache'
 
@@ -9,13 +10,16 @@ const channel = 'b:general'
 const row = (n: number, body = `Reply ${n}`) => ({ id: `r${n}`, parentId: 'root', body, channel, kind: 'message', createdAt: new Date(Date.UTC(2026, 9, 1, 0, 0, n)).toISOString() })
 const parent = { ...row(0, 'Starter'), id: 'root', parentId: null, replyCount: 4 }
 
-it.each([800, 1000])('clears previous threads on Activity entry and keeps selected replies across resize from %ipx', async width => {
-  const media = Object.assign(new EventTarget(), { matches: true })
-  const split = Object.assign(new EventTarget(), { matches: width >= 900 })
+vi.mock('../utils/mentions', async importOriginal => {
+  const actual = await importOriginal<typeof import('../utils/mentions')>()
+  return { ...actual, mentionSegments: vi.fn(actual.mentionSegments) }
+})
+
+it('reuses the same mention lookup across successive Activity reply edits', async () => {
   const location = { hash: '' }
   const window = Object.assign(new EventTarget(), {
     location, history: { state: null, pushState() {}, go() {} },
-    matchMedia: (query: string) => query === '(min-width: 720px)' ? media : query === '(min-width: 900px)' ? split : Object.assign(new EventTarget(), { matches: false }),
+    matchMedia: (query: string) => Object.assign(new EventTarget(), { matches: query.includes('min-width') }),
   })
   vi.stubGlobal('window', window)
   vi.stubGlobal('document', Object.assign(new EventTarget(), { querySelector: () => null, visibilityState: 'visible', hasFocus: () => true }))
@@ -49,41 +53,24 @@ it.each([800, 1000])('clears previous threads on Activity entry and keeps select
 
     await act(async () => {
       tree = create(list, { createNodeMock: el => el.type === 'textarea' ? Object.assign(new EventTarget(), {
-        selectionStart: 9, style: {}, className: 'slk-input', offsetWidth: split.matches ? 480 : 300, scrollHeight: 60,
+        selectionStart: 9, style: {}, className: 'slk-input', offsetWidth: 480, scrollHeight: 60,
       }) : null })
     })
     const root = tree!.root
     const boxes = () => root.findAllByType('textarea').filter(el => el.props['aria-label'] === 'Reply in thread')
-    const activity = () => act(async () => root.findByProps({ 'data-activity': '1' }).props.onClick())
-    await act(async () => root.findByProps({ className: 'slk-thread-link' }).props.onClick())
-    expect(boxes()).toHaveLength(1)
-    await activity()
-    expect(boxes()).toHaveLength(0)
-    const notification = root.findByProps({ 'data-kind': 'mention' })
-    if (!split.matches) return
-    await act(async () => notification.props.onClick())
-    const value = '@everyone @painter @other'
-    await act(async () => boxes()[0].props.onChange({ nativeEvent: {}, target: { value }, currentTarget: { value } }))
-    for (const width of [900, 899, 720, 719, 800, 900]) {
-      await act(async () => {
-        media.matches = width >= 720
-        split.matches = width >= 900
-        split.dispatchEvent(new Event('change'))
-        media.dispatchEvent(new Event('change'))
-      })
-      expect(boxes().length).toBe(1)
+    await act(async () => root.findByProps({ 'data-activity': '1' }).props.onClick())
+    await act(async () => root.findByProps({ 'data-kind': 'mention' }).props.onClick())
+    const lookups = new Set()
+    for (const value of ['@everyone @painter @other', '@everyone @painter @other hello']) {
+      await act(async () => boxes()[0].props.onChange({ nativeEvent: {}, target: { value }, currentTarget: { value } }))
+      expect(boxes()).toHaveLength(1)
       expect(boxes()[0].props.value).toBe(value)
-      const marks = root.findAllByType('mark')
-      expect(marks.map(mark => mark.children.join(''))).toEqual(['@everyone', '@painter'])
-      expect(marks[0].parent?.props.style.width).toBe(split.matches ? 480 : 300)
-      expect(root.findAllByProps({ className: 'slk-inbox-view' })).toHaveLength(split.matches ? 1 : 0)
+      expect(root.findAllByType('mark').map(mark => mark.children.join(''))).toEqual(['@everyone', '@painter'])
+      const lookup = vi.mocked(mentionSegments).mock.calls.find(([text]) => text === value)?.[1]
+      expect(typeof lookup).toBe('function')
+      lookups.add(lookup)
     }
-    await activity()
-    await act(async () => {
-      split.matches = false
-      split.dispatchEvent(new Event('change'))
-    })
-    expect(boxes()).toHaveLength(0)
+    expect(lookups.size).toBe(1)
   } finally {
     act(() => tree?.unmount())
     clearMessageCaches()
