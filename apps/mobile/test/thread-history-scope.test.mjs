@@ -14,7 +14,7 @@ export default function createLoader(bindings) {
   const {
     api, here, channel, thread, threadId, token, isCurrentToken, selected, generation,
     focused, pendingRead, pending, history, setMessages, setMore, setCursor, setError, setLoading,
-    setAction, setThread, setKeepHistoryPosition, ApiError, coversOldest, threadRows, threadCursor,
+    setSentPreview, setAction, setThread, setKeepHistoryPosition, ApiError, coversOldest, threadRows, threadCursor,
     firstReplyLimit, olderReplyLimit, useCallback, useLayoutEffect, useFocusEffect
   } = bindings
   ${source.slice(start, end)}
@@ -42,7 +42,7 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function opened(here = 'workspace-a', replyCount, inbox = async () => ({ thread: null })) {
+function opened(here = 'workspace-a', replyCount, directory = async () => ({ threads: [{ parent, unread: false }] })) {
   const state = { messages: [parent, recent], cursor: 'older-cursor', error: null, keepHistoryPosition: false }
   const thread = { id: parent.id, fromReply: false, replyCount }
   const requests = []
@@ -51,7 +51,7 @@ function opened(here = 'workspace-a', replyCount, inbox = async () => ({ thread:
   const load = createLoader({
     ...paging, ApiError, here, channel: 'b:room', thread, threadId: thread.id, token: activeToken,
     api: { request: (path, options) => {
-      if (path === '/channels/inbox-thread') return inbox(options)
+      if (path === '/channels/room-threads') return directory(options)
       const answer = deferred()
       requests.push({ path, options, ...answer })
       return answer.promise
@@ -59,6 +59,7 @@ function opened(here = 'workspace-a', replyCount, inbox = async () => ({ thread:
     isCurrentToken: token => token === activeToken,
     selected: { current: thread }, generation: { current: 0 }, focused: { current: true },
     pendingRead: { current: null }, pending: { current: null }, history: { current: { cursor: state.cursor, expanded: false, oldest: recent } },
+    setSentPreview: update => { state.preview = typeof update === 'function' ? update(state.preview) : update },
     setMessages: update => { state.messages = typeof update === 'function' ? update(state.messages) : update },
     setCursor: value => { state.cursor = value },
     setError: value => { state.error = value },
@@ -255,7 +256,7 @@ for (const count of [100, 101, 1000]) {
   test('one unread reply in ' + count + ' opens immediately and clears only after full coverage', async () => {
     const status = deferred()
     const view = opened('workspace-a', count, options => {
-      assert.deepEqual(options.query, { orgId: 'workspace-a', channel: 'b:room', parentId: parent.id })
+      assert.equal(options.query.limit, 1)
       return status.promise
     })
     const replies = Array.from({ length: count }, (_, i) => ({ ...recent, id: String(i) }))
@@ -266,7 +267,7 @@ for (const count of [100, 101, 1000]) {
     await Promise.resolve()
     assert.equal(view.state.messages.length, 31)
     assert.equal(view.requests.length, 1)
-    status.resolve({ thread: { parent, unread: true, lastReplyAt: recent.createdAt } })
+    status.resolve({ threads: [{ parent, unread: true }] })
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(view.requests[1]?.path, '/channels/thread')
     assert.equal(view.requests[1].options.query.limit, undefined)
@@ -277,21 +278,21 @@ for (const count of [100, 101, 1000]) {
   })
 }
 
-test('a late inbox response cannot open history under a new credential', async () => {
+test('a late directory response cannot open history under a new credential', async () => {
   const status = deferred()
   const view = opened('workspace-a', 100, () => status.promise)
   const load = view.load()
   view.requests[0].resolve({ parent, replies: [recent], more: true, nextCursor: 'c' })
   await Promise.resolve()
   view.replaceToken('B')
-  status.resolve({ thread: { parent, unread: true } })
+  status.resolve({ threads: [{ parent, unread: true }] })
   await load
   assert.equal(view.requests.length, 1)
 })
 
 test('a sent reply displaced by a burst triggers recovery after the latest page is visible', async () => {
   const view = opened()
-  const load = view.load({ sent: true, messageId: 'sent' })
+  const load = view.load({ sent: true, message: { id: 'sent', parentId: parent.id, mine: true } })
   const replies = Array.from({ length: 32 }, (_, i) => ({ ...recent, id: String(i) }))
   view.requests[0].resolve({ parent, replies, more: true, nextCursor: 'c' })
   await new Promise(resolve => setImmediate(resolve))
@@ -302,11 +303,11 @@ test('a sent reply displaced by a burst triggers recovery after the latest page 
   assert.equal(view.state.messages[1].id, 'sent')
 })
 
-test('a read thread stays paged and a denied inbox check clears the visible window', async () => {
+test('a read thread stays paged and a denied directory check clears the visible window', async () => {
   for (const denied of [false, true]) {
     const view = opened('workspace-a', 1000, async () => {
       if (denied) throw new ApiError(403)
-      return { thread: { parent, unread: false } }
+      return { threads: [{ parent, unread: false }] }
     })
     const load = view.load()
     view.requests[0].resolve({ parent, replies: [recent], more: true, nextCursor: 'c' })
@@ -317,7 +318,7 @@ test('a read thread stays paged and a denied inbox check clears the visible wind
 })
 
 test('unread history failure preserves the newest page without a receipt', async () => {
-  const view = opened('workspace-a', 1000, async () => ({ thread: { parent, unread: true } }))
+  const view = opened('workspace-a', 1000, async () => ({ threads: [{ parent, unread: true }] }))
   const load = view.load()
   view.requests[0].resolve({ parent, replies: [recent], more: true, nextCursor: 'c' })
   await new Promise(resolve => setImmediate(resolve))
@@ -326,4 +327,52 @@ test('unread history failure preserves the newest page without a receipt', async
   assert.deepEqual(view.state.messages, [parent, recent])
   assert.equal(view.state.error.all, true)
   assert.equal(view.requests.length, 2)
+})
+
+for (const kind of ['send', 'scroll']) {
+  test(kind + ' during unread lookup still completes the thread', async () => {
+    const status = deferred()
+    const view = opened('workspace-a', 1000, () => status.promise)
+    const first = view.load()
+    const root = { ...parent, replyCount: 1000 }
+    view.requests[0].resolve({ parent: root, replies: [recent], more: true, nextCursor: 'c' })
+    await Promise.resolve()
+    const changed = view.load(kind === 'send' ? { sent: true } : { before: 'c' })
+    view.requests[1].resolve({ parent: root, replies: [kind === 'send' ? recent : older], more: true, nextCursor: 'd' })
+    status.resolve({ threads: [{ parent, unread: true }] })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(view.requests[2]?.path, '/channels/thread')
+    view.requests[2].resolve(complete)
+    await Promise.all([first, changed])
+    assert.equal(view.requests.at(-1).options.body.at, recent.createdAt)
+  })
+}
+
+test('a displaced server-confirmed reply stays visible if recovery fails', async () => {
+  const view = opened()
+  const sent = { ...older, id: 'sent', parentId: parent.id, mine: true, body: 'sent text' }
+  const load = view.load({ sent: true, messageId: sent.id, message: sent })
+  view.requests[0].resolve({ parent, replies: [recent], more: true, nextCursor: 'c' })
+  await new Promise(resolve => setImmediate(resolve))
+  view.requests[1].reject(Error('offline'))
+  await load
+  assert.equal(view.state.preview?.body, 'sent text')
+  assert.equal(view.requests.length, 2)
+})
+
+test('an absent room summary still recovers 100 replies without downloading the first window twice', async () => {
+  const view = opened('workspace-a', 100, async () => ({ threads: [] }))
+  const root = { ...parent, replyCount: 100 }
+  const replies = Array.from({ length: 100 }, (_, index) => ({ ...recent, id: String(index) }))
+  replies[70].id = recent.id
+  const load = view.load()
+  for (const [i, start, end] of [[0, 70, 100], [1, 20, 70], [2, 0, 20]]) {
+    assert.equal(view.requests[i].options.query.limit, i ? 50 : 30)
+    assert.equal(view.requests[i].options.query.before, i ? String(end) : undefined)
+    view.requests[i].resolve({ parent: root, replies: replies.slice(start, end), more: start > 0, nextCursor: String(start) })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(view.state.messages.slice(1), replies.slice(start))
+  }
+  await load
+  assert.equal(view.requests[3].path, '/channels/read')
 })

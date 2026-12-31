@@ -25,7 +25,7 @@ const t = (text: 'Load more' | 'Load all replies', locale?: string | null) =>
   (text === 'Load more' ? loadMore : loadAllReplies).get(locale?.split('-')[0] ?? '') ?? text
 
 type ThreadSelection = { id: string; fromReply: boolean; replyCount?: number }
-type HistoryRequest = { before: ChatMessage | string } | { all: true } | { sent: true; messageId?: string }
+type HistoryRequest = { before: ChatMessage | string } | { all: true } | { sent: true; message?: ChatMessage }
 
 export default function Channel() {
   const { channel, name, org, earlier } = useLocalSearchParams<{ channel: string; name?: string; org?: string; earlier?: string }>()
@@ -64,6 +64,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
   const selected = useRef<ThreadSelection | null>(null)
   const [shared, setShared] = useState(false)
   const [action, setAction] = useState<{ message: ChatMessage; profile: boolean }>()
+  const [sentPreview, setSentPreview] = useState<ChatMessage>()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [more, setMore] = useState(false)
   const [cursor, setCursor] = useState<string | null>(null)
@@ -75,7 +76,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
   const pendingRead = useRef<AbortController | null>(null)
   const scrolled = useRef<ThreadSelection | null>(null)
   const pending = useRef<'page' | 'complete' | null>(null)
-  const history = useRef<{ cursor: string | null; expanded: boolean; oldest?: ChatMessage; newestAt?: string; count?: number; finishOnOlder?: boolean }>({ cursor: null, expanded: false })
+  const history = useRef<{ cursor: string | null; expanded: boolean; oldest?: ChatMessage; newestAt?: string; count?: number; finishOnOlder?: boolean; recovering?: boolean }>({ cursor: null, expanded: false })
   const listRows = useMemo(() => threadId ? messages.slice(1) : messages, [threadId, messages])
   const bottom = useSafeAreaInsets().bottom
   const title = name ? (channel.startsWith('b:') ? '# ' : '') + name : channel
@@ -94,6 +95,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
     cancelRead()
     selected.current = next
     history.current = { cursor: null, expanded: false }
+    setSentPreview(undefined)
     setKeepHistoryPosition(false)
     setMessages([]); setLoading(true); setMore(false); setCursor(null); setError(null); setAction(undefined); setThread(next)
   }
@@ -101,6 +103,8 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
   const load = useCallback(async function loadHistory(intent?: HistoryRequest): Promise<void> {
     const sent = Boolean(intent && 'sent' in intent)
     if (!focused.current || thread !== selected.current || !isCurrentToken(token) || (intent && !sent && pending.current)) return
+    const posted = intent && 'sent' in intent ? intent.message : undefined
+    if (thread && posted?.mine && posted.parentId === thread.id) setSentPreview(posted)
     const before = intent && 'before' in intent ? intent.before : undefined
     const all = Boolean(intent && 'all' in intent)
     const olderCursor = typeof before === 'string' ? before : undefined
@@ -122,14 +126,14 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
       let at: string | undefined
       if (thread) {
         const query = { ...scope, messageId: thread.id }
-        const finish = Boolean(olderCursor && previous.finishOnOlder)
+        const finish = Boolean(olderCursor && previous.finishOnOlder && !previous.recovering)
         const pageCursor = finish ? undefined : olderCursor
         // A thread just over 30 can still fit in one page. The count is only
         // a size hint. Only the authorized response can establish coverage.
         const size = thread.replyCount ?? 0
         const initial = size > firstReplyLimit && size <= olderReplyLimit ? olderReplyLimit : firstReplyLimit
         const count = (previous.count ?? 0) + (sent ? 2 : 0)
-        const full = complete || finish || thread.fromReply || previous.expanded
+        const full = complete || finish || thread.fromReply || (!pageCursor && previous.expanded)
         const limit = pageCursor ? olderReplyLimit : full ? undefined : Math.min(olderReplyLimit, Math.max(initial, count))
         let page = await api.request<ThreadPage>('/channels/thread', { signal: controller.signal, query: { ...query, limit, before: pageCursor } })
         if (!isCurrent()) return
@@ -155,29 +159,37 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
         }
         setMessages(current => threadRows(page, current, pageCursor))
         setCursor(nextCursor)
+        setSentPreview(current => !nextCursor || page.replies.some(row => row.id === current?.id) ? undefined : current)
         if (!nextCursor) {
           at = newestAt
-        } else if (!full && !olderCursor) {
-          // The thread endpoint has no read position. Show the first page
-          // immediately and leave paging available during the inbox check.
+        } else if (!full) {
+          // A send or a scroll can supersede the lookup. Carry that unfinished
+          // work forward instead of treating its cancellation as "already read".
+          const displaced = posted && !page.replies.some(row => row.id === posted.id)
+          history.current.recovering = Boolean(previous.recovering || displaced)
           pending.current = null
           setLoading(false)
-          const sentId = intent && 'sent' in intent ? intent.messageId : undefined
-          let needsHistory = Boolean(sentId && !page.replies.some(reply => reply.id === sentId))
-          if (!sent) {
+          if (!history.current.recovering && !sent && !olderCursor) {
+            history.current.recovering = true
+            // The personal inbox omits nonparticipants. The room directory
+            // covers everyone and needs only one summary near this reply.
+            const time = Date.parse(newestAt ?? '')
+            const boundary = Number.isFinite(time) && /^[\w-]{1,80}$/.test(thread.id)
+              ? { before: new Date(time + 1).toISOString(), beforeId: thread.id } : {}
             const status = await api.request<{
-              thread: { parent: { id: string }; unread: boolean } | null
-              items?: { unread: boolean; message: { parentId?: string } }[]
-            }>('/channels/inbox-thread', {
-              signal: controller.signal, query: { ...scope, parentId: thread.id },
+              threads: { parent: { id: string }; unread: boolean }[]
+            }>('/channels/room-threads', {
+              signal: controller.signal, query: { ...scope, limit: 1, ...boundary },
             })
             if (!isCurrent()) return
-            needsHistory = (status.thread?.parent.id === thread.id && status.thread.unread === true) ||
-              Boolean(status.items?.some(item => item.unread && item.message?.parentId === thread.id))
+            history.current.recovering = status.threads.find(row => row.parent.id === thread.id)?.unread !== false
           }
-          // A boolean cannot locate the first unread reply. Never advance
-          // other devices until all older replies have actually loaded.
-          if (needsHistory) await loadHistory({ all: true })
+          if (history.current.recovering) {
+            // For medium threads fetch only the missing rows. A single full
+            // snapshot avoids a long sequence of requests for large threads.
+            const pageOlder = olderCursor ? previous.finishOnOlder : remaining > 0 && remaining <= 2 * olderReplyLimit
+            await loadHistory(pageOlder ? { before: nextCursor } : { all: true })
+          }
         }
       } else {
         const row = typeof before === 'string' ? undefined : before
@@ -196,6 +208,7 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
       const denied = e instanceof ApiError && [401, 403, 404, 409, 410].includes(e.status)
       if (denied) {
         history.current = { cursor: null, expanded: false }
+        setSentPreview(undefined)
         setCursor(null); setMore(false); setMessages([]); setAction(undefined)
       }
       setError({
@@ -291,9 +304,13 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
         }}
         ListEmptyComponent={loading || error || (thread && messages.length) ? null : <Text style={styles.empty}>No messages yet.</Text>}
       />
+      {thread && sentPreview && <View style={styles.row}>
+        <Text style={styles.deleted}>Sent</Text>
+        <Text style={styles.body} numberOfLines={3}>{sentPreview.body || sentPreview.files.map(file => file.name).join(', ')}</Text>
+      </View>}
       {error && !error.before && <Text style={styles.error} onPress={() => void load(error.all ? { all: true } : undefined)}>{error.message} · Retry</Text>}
       {thread && (!messages.length || messages[0].deleted) ? <View style={{ height: bottom }} /> :
-        <ChatComposer key={JSON.stringify(threadId)} org={here} channel={channel} thread={threadId} sent={messageId => void load({ sent: true, messageId })} />}
+        <ChatComposer key={JSON.stringify(threadId)} org={here} channel={channel} thread={threadId} sent={message => void load({ sent: true, message })} />}
       {action && <MessageActions org={here} {...action} close={() => setAction(undefined)} refresh={() => void load()}
         reply={thread ? undefined : () => change(action.message.parentId || action.message.id, Boolean(action.message.parentId), action.message.replyCount)} />}
     </KeyboardAvoidingView>
