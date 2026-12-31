@@ -19,12 +19,12 @@ function keyOf(orgId: string, channel: string, store: Store) {
   return prefix + JSON.stringify(parts).replace(/[^A-Za-z0-9.-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
 }
 
-// Keep the original array format and reserve space for a link to the
-// next page. All keys are ASCII, so encoded length is also byte length.
+// Read links written by earlier builds, but keep new overflow out of the root.
 const pageKey = (n: number, alternate = false) => `${INDEX_KEY}${alternate ? '-' : '.'}${n}`
 // Older clients could write a chat item after the index reached its limit.
 // Only those installations may recover account-qualified items outside it.
 const STRICT = 'honmaru.drafts.indexed'
+let separateMarker = false
 const CLEANUP = 'honmaru.drafts.cleanup'
 type Page = { id: string, keys: string[], next?: string, strict?: boolean }
 let recovery: Promise<boolean> | undefined
@@ -57,7 +57,8 @@ async function readPages(resume = true): Promise<Page[]> {
   }
   if (resume && !checkedCleanup && !recovery) {
     recovery = SecureStore.getItemAsync(CLEANUP).then(async pending => {
-      if (!pending) return false
+      separateMarker = pending === STRICT
+      if (!pending || separateMarker) return false
       if (!await clearStoredDrafts([])) throw new Error('Draft cleanup pending')
       return true
     })
@@ -72,6 +73,7 @@ async function readPages(resume = true): Promise<Page[]> {
       if (recovery === attempt) recovery = undefined
     }
   }
+  if (separateMarker) pages[0].strict = true
   return pages
 }
 
@@ -148,50 +150,29 @@ async function verifiedWrite(id: string, value: string, registration = false) {
   await attempt(false).catch(() => attempt(true))
 }
 
-function storePage(page: Page, keys: string[], registration = false) {
+async function storePage(page: Page, keys: string[], registration = false) {
   const items = [...keys]
-  if (page.strict) items.push(STRICT)
   if (page.next) items.push(page.next)
+  if (page.strict && !separateMarker) {
+    if (JSON.stringify([...items, STRICT]).length <= 2048) items.push(STRICT)
+    else {
+      // Preserve the old client's full 2048 bytes. Commit the logout
+      // marker elsewhere before removing it from the original array.
+      await verifiedWrite(CLEANUP, STRICT)
+      separateMarker = true
+    }
+  }
   return verifiedWrite(page.id, JSON.stringify(items), registration)
 }
 
-// A new page is unreachable until its parent is committed. If its storage
-// slot cannot be verified, stage the same contents in a separate slot.
-// Both names have equal length so the parent still fits the byte limit.
-async function stagePage(n: number, keys: string[], next?: string) {
-  const id = pageKey(n)
-  try {
-    await storePage({ id, keys, next }, keys)
-    return id
-  } catch {
-    await SecureStore.deleteItemAsync(id).catch(() => {})
-    const alternate = pageKey(n, true)
-    await storePage({ id: alternate, keys, next }, keys)
-    return alternate
-  }
-}
-
+// The previous client can only clear keys listed directly in the root.
+// Never evict one to add a page link. Existing linked pages remain readable.
 async function addKey(pages: Page[], key: string) {
-  const room = pages.slice().reverse().find(page => JSON.stringify([...page.keys, key]).length <= 1980)
-  if (room) return storePage(room, [...room.keys, key], true)
-
-  // Old roots can be too full even for a link. Copy the overflow first,
-  // then switch the parent in one write, leaving the original intact on failure.
-  const last = pages[pages.length - 1]
-  const next = pageKey(pages.length)
-  const kept = [...last.keys]
-  const overflow = [key]
-  // Rollback clients clear only the root on logout. Never move an
-  // unowned conversation out of their reach to make room for a link.
-  while (JSON.stringify([...kept, ...(last.strict ? [STRICT] : []), next]).length > 2048) {
-    const movable = kept.findIndex(item => !isUnowned(item))
-    if (movable < 0) throw new Error('No space for draft page link')
-    overflow.push(...kept.splice(movable, 1))
-  }
-  const split = JSON.stringify(overflow).length > 2048
-  const tail = split ? await stagePage(pages.length + 1, overflow.slice(1)) : undefined
-  const child = await stagePage(pages.length, split ? [key] : overflow, tail)
-  await storePage({ ...last, next: child }, kept, true)
+  const root = pages[0]
+  const items = [...root.keys, key]
+  if (root.next) items.push(root.next)
+  if (JSON.stringify(items).length <= 2048) return storePage(root, [...root.keys, key], true)
+  await rememberRecovery(key)
 }
 
 type DraftCleanup = { done: Promise<boolean>, retry?: () => Promise<boolean> }
@@ -213,7 +194,7 @@ export async function loadDraft(orgId: string, channel: string, ...store: Store)
     const pages = await readPages()
     return pages.some(page => page.keys.includes(key))
       || (!pages[0].strict && !store.length && ownedChat(channel))
-      || ((!!store.length || ownedChat(channel)) && (await recoveryKeys()).includes(key))
+      || (await recoveryKeys()).includes(key)
   }
   const [listed, item] = await Promise.all([readable().catch(() => null), readItem()])
   const needsRestore = () => signOut === cleanup && !current.has(key)
@@ -264,7 +245,14 @@ export function saveDraft(orgId: string, channel: string, text: string, ...store
         signOut.done = retry()
         await signOut.done
       }
-      return write(key, entry.edits, !store.length && ownedChat(channel))
+      if (!entry.edits[0]) return write(key, entry.edits, false)
+      // Coalesce only once registration succeeds. A failed first request
+      // must not consume a newer queued save. Each gets one index read.
+      const accountChat = !store.length && ownedChat(channel)
+      const prepared = await register(key, accountChat).catch(() => null)
+      if (prepared === null && entry.edits.length === 1) return
+      const indexed = prepared ?? await register(key, accountChat)
+      return write(key, entry.edits, indexed)
     }).catch(() => {}),
   }
   if (text) pending.set(key, entry)
@@ -272,28 +260,31 @@ export function saveDraft(orgId: string, channel: string, text: string, ...store
   return line
 }
 
-async function write(key: string, edits: string[], accountChat: boolean): Promise<void> {
-  if (edits[0]) {
-    let indexed = false
-    let fallback = false
-    try {
-      const pages = await readPages().catch(() => readPages())
-      indexed = pages.some(page => page.keys.includes(key))
-      if (!indexed) {
-        // Do not expose a previous logout's leftover text by registering it.
-        if (pages[0].strict) {
-          const readOld = () => SecureStore.getItemAsync(key)
-          if (await readOld().catch(readOld) && !(await recoveryKeys()).includes(key)) {
-            await verifiedWrite(key, '')
-          }
+async function register(key: string, accountChat: boolean) {
+  let indexed = false
+  try {
+    const pages = await readPages()
+    indexed = pages.some(page => page.keys.includes(key))
+    if (!indexed) {
+      if (pages[0].strict) {
+        const readOld = () => SecureStore.getItemAsync(key)
+        if (await readOld().catch(readOld) && !(await recoveryKeys()).includes(key)) {
+          await verifiedWrite(key, '')
         }
-        await addKey(pages, key)
       }
-    } catch (error) {
-      if (!accountChat && !key.startsWith('honmaru.earlier.')) throw error
-      if (!checkedCleanup && await SecureStore.getItemAsync(CLEANUP)) throw error
-      fallback = true
+      await addKey(pages, key)
     }
+  } catch (error) {
+    if (!accountChat && !key.startsWith('honmaru.earlier.')) throw error
+    if (!checkedCleanup && await SecureStore.getItemAsync(CLEANUP) === 'pending') throw error
+    // Make the key discoverable before writing any text.
+    await rememberRecovery(key)
+  }
+  return indexed
+}
+
+async function write(key: string, edits: string[], indexed: boolean): Promise<void> {
+  if (edits[0]) {
     // Usually one write. If the newest text exceeds the native limit,
     // walk back to the latest accepted edit without changing the live box.
     for (let i = edits.length - 1; i >= 0; i--) {
@@ -312,7 +303,6 @@ async function write(key: string, edits: string[], accountChat: boolean): Promis
       }
       const newestQueued = i > 0 && i === edits.length - 1
       if (!await persist() && (!newestQueued || !await persist())) continue
-      if (fallback) await rememberRecovery(key)
       return
     }
   } else {
@@ -369,13 +359,17 @@ async function clearStoredDrafts(knownKeys: string[]): Promise<boolean> {
     if (!pages || legacyKeys.size) return false
   }
   const recovered = await forgetRecovery().catch(() => null)
+  const keys = new Set([...knownKeys, ...(recovered ?? []), ...pages.flatMap(page => page.keys)])
   if (!recovered) {
-    await verifiedWrite(CLEANUP, 'pending')
+    // Keep the index for resumed cleanup, but don't leave known text
+    // readable by an older client while the overflow directory is locked.
+    await verifiedWrite(CLEANUP, 'pending').catch(() => {})
+    for (const key of keys) await deleteDraft(key, false).catch(() => {})
     return false
   }
-  const keys = new Set([...knownKeys, ...recovered, ...pages.flatMap(page => page.keys)])
   const revoked = await revokeIndex().catch(() => false)
   if (revoked) {
+    separateMarker = false
     await SecureStore.deleteItemAsync(CLEANUP).catch(() => {})
     if (await SecureStore.getItemAsync(CLEANUP)) await verifiedWrite(CLEANUP, '')
     checkedCleanup = true

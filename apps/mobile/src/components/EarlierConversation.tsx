@@ -25,16 +25,17 @@ export function EarlierConversation({ here, channel, name }: { here: string; cha
   const box = JSON.stringify([channel, threadId])
   const owner = me?.userId
   // What was half-written here is back in the box, and kept as it changes.
-  // Nothing is written until what was kept has been read.
-  const draftFor = useRef<string | null>(null)
+  // An edit made while storage is loading takes precedence over restoration.
+  const draftFor = useRef<{ at: string, initial: boolean, ready: boolean } | null>(null)
   useEffect(() => {
     draftFor.current = null
     if (!here || !owner) return
-    const at = `${here}|${box}`
+    const entry = { at: JSON.stringify([owner, here, box]), initial: true, ready: false }
+    draftFor.current = entry
     let live = true
     const restore = (kept: string) => {
-      if (!live) return
-      draftFor.current = at
+      if (!live || entry.ready) return
+      entry.ready = true
       setDraft(kept)
       setAlsoChannel(false)
     }
@@ -44,9 +45,19 @@ export function EarlierConversation({ here, channel, name }: { here: string; cha
     return () => { live = false }
   }, [here, box, owner])
   useEffect(() => {
-    if (!here || !owner || draftFor.current !== `${here}|${box}`) return
+    const entry = draftFor.current
+    if (!here || !owner || !entry || entry.at !== JSON.stringify([owner, here, box])) return
+    if (entry.initial) {
+      entry.initial = false
+      if (!entry.ready) return
+    }
+    entry.ready = true
     void saveDraft(here, box, draft, 'v2', owner)
   }, [draft, here, box, owner])
+  const editDraft = (value: string) => {
+    if (draftFor.current) draftFor.current.ready = true
+    setDraft(value)
+  }
   const shown = useMemo(() => inConversation(state.messages), [state.messages])
   const replies = useMemo(() => replyStats(state.messages), [state.messages])
   const thread = threadId ? threadOf(state.messages, threadId) : null
@@ -111,7 +122,7 @@ export function EarlierConversation({ here, channel, name }: { here: string; cha
         </View>
       ) : null}
       <View style={[styles.composer, { paddingBottom: Math.max(insets.bottom, 8) }]}>
-        <TextInput style={styles.input} value={draft} onChangeText={setDraft} placeholder={thread ? 'Reply…' : 'Message'} multiline />
+        <TextInput style={styles.input} value={draft} onChangeText={editDraft} placeholder={thread ? 'Reply…' : 'Message'} multiline />
         <Pressable onPress={send} disabled={!draft.trim()} style={styles.send}><Text style={styles.sendText}>Send</Text></Pressable>
       </View>
     </KeyboardAvoidingView>

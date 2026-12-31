@@ -527,7 +527,7 @@ test('logout blanks unowned rollback data when deletion silently fails', async (
 const chatKey = (org, box) => 'honmaru.draft.' + JSON.stringify([org, box])
   .replace(/[^A-Za-z0-9.-]/g, c => '_' + c.charCodeAt(0).toString(16).padStart(4, '0'))
 
-for (const boundary of ['root', 'new page', 'link', 'existing page']) {
+for (const boundary of ['root', 'new page', 'existing page']) {
   test(`burst survives one rejected or silently dropped index write at ${boundary}`, async () => {
     for (const fault of ['reject', 'drop']) {
       const { draft, fresh, disk, intercept } = setup()
@@ -538,15 +538,16 @@ for (const boundary of ['root', 'new page', 'link', 'existing page']) {
         disk.set(old, 'kept')
       }
       if (boundary === 'existing page') {
-        disk.set(indexKey, JSON.stringify([prefix + 'x'.repeat(1940), indexKey + '.1']))
+        disk.set(indexKey, JSON.stringify([prefix + 'x'.repeat(2000), indexKey + '.1']))
         disk.set(indexKey + '.1', JSON.stringify([chatKey('org', 'first')]))
         disk.set(chatKey('org', 'first'), 'first')
+        disk.set(indexKey + '.recovery.0', JSON.stringify([chatKey('org', 'second')]))
       }
       let failed = false
       intercept((op, key, value) => {
         if (op !== 'set') return
         if (Buffer.byteLength(value) > 2048) throw Error('too large')
-        const target = ['root', 'link'].includes(boundary) ? indexKey : indexKey + '.1'
+        const target = boundary === 'root' ? indexKey : indexKey + '.recovery.0'
         if (failed || key !== target) return
         failed = true
         if (fault === 'drop') return 'drop'
@@ -782,8 +783,8 @@ test('an entirely unowned full root stays intact while owned chat uses overflow 
   assert.equal(disk.has(old), false)
 })
 
-for (const boundary of ['child', 'tail', 'child with tail']) {
-  test(`unreadable overflow ${boundary} preserves the burst without linking an unverified page`, async () => {
+for (const boundary of ['child', 'tail']) {
+  test(`a full root stays byte-identical without reading or publishing a ${boundary}`, async () => {
     for (const strict of [false, true]) {
       const { draft, fresh, disk, intercept } = setup()
       const legacy = 'honmaru.draft.org_7cgeneral'
@@ -806,7 +807,8 @@ for (const boundary of ['child', 'tail', 'child with tail']) {
         }
       })
       await Promise.all(Array.from({ length: 30 }, (_, i) => draft.saveDraft('org', box, String(i))))
-      assert.equal(faults, 2)
+      assert.equal(faults, 0)
+      assert.equal(disk.get(indexKey), JSON.stringify(root))
       assert.equal(await fresh().loadDraft('org', box), '29')
       assert.equal(await fresh().loadDraft('org', old), 'old')
       assert.equal(await fresh().loadDraft('org', JSON.stringify(['bob', 'new', null])), '')
@@ -836,7 +838,7 @@ test('when neither child verifies, keep the original root and recover only owned
   assert.equal(await fresh().loadDraft('org', box), '')
 })
 
-for (const failure of ['initial reads', 'queued reads', 'both pages', 'parent drops', 'text drop', 'text rejection']) {
+for (const failure of ['initial reads', 'queued reads', 'overflow lookup', 'parent drops', 'text drop', 'text rejection']) {
   test(`owned drafts survive ${failure} and still clear on send and logout`, async () => {
     for (const action of ['send', 'logout']) {
       const { draft, fresh, disk, intercept } = setup()
@@ -844,7 +846,7 @@ for (const failure of ['initial reads', 'queued reads', 'both pages', 'parent dr
       const key = chatKey('org', box)
       const old = chatKey('org', 'kept')
       const root = [old, 'honmaru.draft.org_7cgeneral', 'honmaru.drafts.indexed']
-      root.push('honmaru.draft.' + 'x'.repeat(2048 - JSON.stringify(root).length - 17))
+      if (failure !== 'parent drops') root.push('honmaru.draft.' + 'x'.repeat(2048 - JSON.stringify(root).length - 17))
       disk.set(indexKey, JSON.stringify(root))
       disk.set(old, 'old')
       let faults = 0
@@ -855,7 +857,7 @@ for (const failure of ['initial reads', 'queued reads', 'both pages', 'parent dr
           faults++
           throw Error('locked')
         }
-        if (failure === 'both pages' && op === 'get' && [indexKey + '.1', indexKey + '-1'].includes(id)) {
+        if (failure === 'overflow lookup' && op === 'get' && id === indexKey + '.recovery.0' && faults === 0) {
           faults++
           throw Error('locked')
         }
@@ -902,4 +904,92 @@ test('post-logout recovery spans multiple pages and keeps later rooms after earl
   for (const box of rooms.slice(15)) assert.equal(await fresh().loadDraft('org', box), box)
   await fresh().clearDrafts()
   assert.deepEqual([...disk], [[indexKey, revokedIndex]])
+})
+
+test('a delayed earlier restore cannot replace an edit', async () => {
+  const { draft, fresh, intercept } = setup()
+  const box = JSON.stringify(['room', null])
+  const hold = Promise.withResolvers()
+  intercept((op, key) => op === 'get' && key === indexKey ? hold.promise : undefined)
+  const component = readFileSync(new URL('../src/components/EarlierConversation.tsx', import.meta.url), 'utf8')
+  const code = stripTypeScriptTypes(component.slice(component.indexOf('  const draftFor'), component.indexOf('  const shown')))
+  const render = new Function('useRef', 'useEffect', 'loadDraft', 'saveDraft', 'setDraft', 'setAlsoChannel', 'here', 'box', 'owner', 'draft', code)
+  const effects = []
+  const ref = { current: null }
+  let text = ''
+  const draw = () => render(() => ref, effect => effects.push(effect), draft.loadDraft, draft.saveDraft,
+    value => { text = value }, () => {}, 'org', box, 'alice', text)
+  draw()
+  effects[0]()
+  effects[1]()
+  await new Promise(resolve => setImmediate(resolve))
+  text = 'typed'
+  draw()
+  effects.at(-1)()
+  hold.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(text, 'typed')
+  assert.equal(await fresh().loadDraft('org', box, 'v2', 'alice'), text)
+})
+
+test('downgrade logout removes the same 15 chats as the original client', async () => {
+  for (const count of [15, 22]) {
+    const { draft, fresh, disk } = setup()
+    await draft.clearDrafts()
+    const boxes = Array.from({ length: count }, (_, i) => JSON.stringify(['alice', 'room-rrrrr' + i, null]))
+    for (const box of boxes) await draft.saveDraft('org', box, 'mine')
+    const expected = boxes.slice(0, 15).map(box => chatKey('org', box))
+    assert.equal(disk.get(indexKey), JSON.stringify(expected))
+    for (const key of JSON.parse(disk.get(indexKey))) disk.delete(key)
+    disk.delete(indexKey)
+    for (const [i, box] of boxes.entries()) assert.equal(await fresh().loadDraft('org', box), i < 15 ? '' : 'mine')
+    assert.equal(boxes.filter(box => disk.has(chatKey('org', box))).length, count - 15)
+  }
+})
+
+for (const failure of ['three reads', 'directory read', 'directory drop', 'item verification', 'parent and directory']) {
+  test(`cold restart immediately after writing text survives ${failure}`, async () => {
+    const { draft, fresh, disk, intercept } = setup()
+    await draft.clearDrafts()
+    const api = fresh()
+    const box = JSON.stringify(['alice', 'room', null])
+    const key = chatKey('org', box)
+    let snapshot
+    let reads = 0, roots = 0, directory = 0, item = 0
+    intercept((op, id) => {
+      if (disk.has(key) && !snapshot) snapshot = new Map(disk)
+      if (failure === 'three reads') {
+        if (op === 'get' && reads++ < 3) throw Error('busy')
+        return
+      }
+      if (failure === 'parent and directory') {
+        if (id === indexKey && op === 'set' && roots++ < 2) return 'drop'
+      } else if (op === 'get' && id === indexKey && roots++ < 2) throw Error('busy')
+      if (id === indexKey + '.recovery.0') {
+        if (failure === 'directory drop' && op === 'set' && directory++ < 2) return 'drop'
+        if (failure.includes('directory') && failure !== 'directory drop' && op === 'get' && !directory++) throw Error('busy')
+      }
+      if (failure === 'item verification' && id === key && op === 'get' && item++ < 2) throw Error('busy')
+    })
+    await Promise.all(Array.from({ length: 30 }, (_, i) => api.saveDraft('org', box, String(i))))
+    intercept(undefined)
+    assert.equal(await fresh().loadDraft('org', box), '29')
+    assert.ok(snapshot)
+    disk.clear()
+    for (const [id, value] of snapshot) disk.set(id, value)
+    assert.equal(await fresh().loadDraft('org', box), '29')
+  })
+}
+
+test('logout still deletes indexed text when the independent directory cannot be read', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  const box = JSON.stringify(['alice', 'room', null])
+  await draft.saveDraft('org', box, 'private')
+  intercept((op, id) => {
+    if (op === 'get' && id === indexKey + '.recovery.0') throw Error('busy')
+  })
+  await fresh().clearDrafts()
+  assert.ok(!disk.get(chatKey('org', box)))
+  intercept(undefined)
+  assert.equal(await fresh().loadDraft('org', box), '')
 })
