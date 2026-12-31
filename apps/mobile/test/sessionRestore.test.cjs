@@ -130,7 +130,7 @@ for (const winner of [1, 2]) {
     assert.deepEqual(app.calls, ['A', 'A'])
     pending[winner - 1].resolve(ok('A'))
     await flush()
-    pending[2 - winner].resolve(denied(401))
+    pending[2 - winner].resolve(denied(503))
     await flush()
     assert.equal(app.value.me.userId, 'A')
     assert.deepEqual(app.push, ['A'])
@@ -314,7 +314,7 @@ test('a denied profile cannot erase a replacement saved during draft cleanup', a
   assert.equal(app.value.me.userId, 'B')
 })
 
-for (const body of ['', '{"userId":', '{}', '{"userId":"A","orgs":[null]}', '{"userId":"A","orgId":42}']) {
+for (const body of ['{"userId":"A","orgId":"A","locale":42}', '{"userId":"A","orgId":"A","orgs":[{"id":"A","name":{}}]}', '', '{"userId":', '{}', '{"userId":"A","orgs":[null]}', '{"userId":"A","orgId":42}']) {
   test('invalid profile retries without publishing ' + JSON.stringify(body), async t => {
     const app = mount(t, n => n === 1 ? new Response(body) : ok('A'))
     await flush()
@@ -443,3 +443,51 @@ for (const failedKey of [orgKey, tokenKey]) {
     assert.equal(app.store.get(orgKey), 'A')
   })
 }
+
+for (const status of [401, 409]) {
+  for (const next of [null, 'A', 'B']) {
+    test('late ' + status + ' after backup success, replacement ' + next, async t => {
+      const first = Promise.withResolvers()
+      const app = mount(t, n => n === 1 ? first.promise : ok(n === 2 ? 'A' : next))
+      await flush()
+      app.emit('background', 'active')
+      await app.advance(100)
+      assert.equal(app.value.me.userId, 'A')
+      if (next) await app.value.signIn(next)
+      first.resolve(denied(status))
+      await flush()
+      assert.equal(app.value.token, next)
+      assert.equal(app.value.me?.userId ?? null, next)
+      assert.equal(app.store.get(tokenKey) ?? null, next)
+    })
+  }
+}
+
+test('invalid backup locale cannot replace a healthy original profile', async t => {
+  const first = Promise.withResolvers()
+  const app = mount(t, n => n === 1 ? first.promise : Response.json({ ...profile('A'), locale: 42 }))
+  await flush()
+  app.emit('background', 'active')
+  await app.advance(100)
+  assert.equal(app.value.me, null)
+  first.resolve(Response.json({ ...profile('A'), locale: 'ja' }))
+  await flush()
+  assert.equal(app.value.me.locale, 'ja')
+  assert.deepEqual(app.push, ['A'])
+})
+
+test('stalled cleanup shows sign-in without opening a draft or saving a restart credential', async t => {
+  const cleanup = Promise.withResolvers()
+  const app = mount(t, n => n === 1 ? denied(401) : ok('B'), { clear: () => cleanup.promise })
+  await flush()
+  await app.advance(250)
+  assert.equal(app.value.ready, true)
+  assert.equal(app.value.token, null)
+  const switching = app.value.signIn('B')
+  await app.advance(61000)
+  assert.equal(app.store.has(tokenKey), false)
+  assert.deepEqual(app.calls, ['A'])
+  cleanup.resolve()
+  await switching
+  assert.equal(app.value.me.userId, 'B')
+})

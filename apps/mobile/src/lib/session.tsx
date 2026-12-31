@@ -29,24 +29,37 @@ const ME_TIMEOUT_MS = 15000
 // the identity and workspace fields before either request can win.
 function profileFromResponse(who: Me): Me {
   const validId = (id: unknown) => typeof id === 'string' && id.trim().length > 0
+  const text = (value: unknown) => value == null || typeof value === 'string'
+  const validWorkspace = (org: NonNullable<Me['orgs']>[number]) =>
+    validId(org?.id) && text(org.name) && text(org.icon) &&
+    (org.memberCount == null || typeof org.memberCount === 'number')
   if (!validId(who?.userId) || (who.orgId !== null && !validId(who.orgId)) ||
-      (who.orgs !== undefined && (!Array.isArray(who.orgs) || !who.orgs.every(org => validId(org?.id))))) {
+      !text(who.locale) || !text(who.login) || !text(who.name) || !text(who.handle) || !text(who.avatarUrl) ||
+      (who.orgs !== undefined && (!Array.isArray(who.orgs) || !who.orgs.every(validWorkspace)))) {
     throw new Error('Invalid profile response')
   }
   return who
 }
 
-// Both requests belong to one confirmation. The first profile or explicit
-// denial wins. A transport failure cannot discard a still-useful response.
-function checkProfile(api: Api, onOriginalFailure: () => void) {
+// A profile can open the app immediately, but a denial from the other
+// request is still authoritative for this same confirmation.
+function checkProfile(api: Api, onOriginalFailure: () => void, onLateDenial: () => void) {
   let wakeTimer: ReturnType<typeof setTimeout> | undefined
   let deadline: ReturnType<typeof setTimeout>
   let cancel!: () => void
   let resume!: () => void
   const result = new Promise<Me>((resolve, reject) => {
     let pending = 1
+    let succeeded = false
     const send = (original: boolean) => {
-      api.me().then(profileFromResponse).then(resolve, error => {
+      api.me().then(profileFromResponse).then(who => {
+        succeeded = true
+        resolve(who)
+      }, error => {
+        if (succeeded) {
+          if (sessionEnded(error)) onLateDenial()
+          return
+        }
         pending--
         if (sessionEnded(error) || pending === 0) reject(error)
         else if (original) onOriginalFailure()
@@ -129,7 +142,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     const cleanup = draftCleanup.current.then(clearDrafts)
     // Report failure to this caller only. Future sessions wait for cleanup
     // to finish, without inheriting its rejection after saving a new token.
+    // Slow storage must not leave the router blank. Sign-in can show while
+    // publication of the next session still waits for the cleanup barrier.
+    const reveal = setTimeout(() => {
+      if (draftCleanup.current === barrier) setReady(true)
+    }, 250)
     const finished = () => {
+      clearTimeout(reveal)
       if (draftCleanup.current === barrier) setReady(true)
     }
     const barrier = cleanup.then(finished, finished)
@@ -154,11 +173,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       retries.current += 1
       retryTimer.current = setTimeout(() => { if (current()) void loadSession(next) }, wait)
     }
+    const deny = async () => {
+      if (current()) await Promise.all([finishSession(), SecureStore.deleteItemAsync(TOKEN_KEY)])
+    }
     try {
-      check.current = checkProfile(api, scheduleRetry)
+      check.current = checkProfile(api, scheduleRetry, () => { void deny().catch(() => {}) })
       const who = await check.current.result
       if (!current()) return
-      stopRetrying()
+      // Keep the generation valid for a pending denial until the next
+      // session operation. Do not issue another foreground request.
+      check.current = null
+      if (retryTimer.current !== null) clearTimeout(retryTimer.current)
+      retryTimer.current = null
       retries.current = 0
       setMe(who)
       const orgs = who.orgs || []
@@ -170,9 +196,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (!current()) return
       check.current = null
       if (sessionEnded(err)) {
-        // Begin removing the denied credential before another sign-in can
-        // supersede this check. Draft cleanup gates publication separately.
-        await Promise.all([finishSession(), SecureStore.deleteItemAsync(TOKEN_KEY)])
+        await deny()
         return
       }
       scheduleRetry()
@@ -217,6 +241,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     signIn: async (next, landIn) => {
       const pending = !me && client.getToken()
       const scope = stopRetrying()
+      // A visible sign-in form may precede the end of a slow logout. Do
+      // not persist a restart credential from it until drafts are safe.
+      if (ready && !client.getToken()) {
+        await draftCleanup.current
+        if (scope !== generation.current) return
+      }
       let previousOrg: string | null = null
       let changedOrg = false
       try {
