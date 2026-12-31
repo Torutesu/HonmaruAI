@@ -21,7 +21,7 @@ function keyOf(orgId: string, channel: string, store: Store) {
 
 // Keep the original array format and reserve space for a link to the
 // next page. All keys are ASCII, so encoded length is also byte length.
-const pageKey = (n: number) => n === 0 ? INDEX_KEY : `${INDEX_KEY}.${n}`
+const pageKey = (n: number, alternate = false) => `${INDEX_KEY}${alternate ? '-' : '.'}${n}`
 // Older clients could write a chat item after the index reached its limit.
 // Only those installations may recover account-qualified items outside it.
 const STRICT = 'honmaru.drafts.indexed'
@@ -34,8 +34,8 @@ const isUnowned = (key: string) => key.startsWith('honmaru.draft.') && key.inclu
 
 async function readPages(resume = true): Promise<Page[]> {
   const pages: Page[] = []
+  let id = INDEX_KEY
   for (let n = 0; ; n++) {
-    const id = pageKey(n)
     const stored = await SecureStore.getItemAsync(id)
     let entries: unknown
     try { entries = JSON.parse(stored ?? '[]') } catch { entries = null }
@@ -46,13 +46,14 @@ async function readPages(resume = true): Promise<Page[]> {
     for (const key of keys) {
       if (isUnowned(key)) legacyKeys.add(key)
     }
-    const next = items.includes(pageKey(n + 1)) ? pageKey(n + 1) : undefined
+    const next = [pageKey(n + 1), pageKey(n + 1, true)].find(candidate => items.includes(candidate))
     // Older clients may leave no index or [] after sending all listed chats.
     // Only an explicit logout marker or damaged index disables recovery.
     const damaged = stored !== null && !Array.isArray(entries)
     const strict = n === 0 && (damaged || items.includes(STRICT))
     pages.push({ id, keys, next, strict })
     if (!next) break
+    id = next
   }
   if (resume && !checkedCleanup && !recovery) {
     recovery = SecureStore.getItemAsync(CLEANUP).then(async pending => {
@@ -109,6 +110,22 @@ function storePage(page: Page, keys: string[], registration = false) {
   return verifiedWrite(page.id, JSON.stringify(items), registration)
 }
 
+// A new page is unreachable until its parent is committed. If its storage
+// slot cannot be verified, stage the same contents in a separate slot.
+// Both names have equal length so the parent still fits the byte limit.
+async function stagePage(n: number, keys: string[], next?: string) {
+  const id = pageKey(n)
+  try {
+    await storePage({ id, keys, next }, keys)
+    return id
+  } catch {
+    await SecureStore.deleteItemAsync(id).catch(() => {})
+    const alternate = pageKey(n, true)
+    await storePage({ id: alternate, keys, next }, keys)
+    return alternate
+  }
+}
+
 async function addKey(pages: Page[], key: string, canRecover: boolean) {
   const room = pages.slice().reverse().find(page => JSON.stringify([...page.keys, key]).length <= 1980)
   if (room) return storePage(room, [...room.keys, key], true)
@@ -127,14 +144,20 @@ async function addKey(pages: Page[], key: string, canRecover: boolean) {
     if (movable < 0) throw new Error('No space for draft page link')
     overflow.push(...kept.splice(movable, 1))
   }
-  if (JSON.stringify(overflow).length > 2048) {
-    const tail = pageKey(pages.length + 1)
-    await storePage({ id: tail, keys: overflow.slice(1) }, overflow.slice(1))
-    await storePage({ id: next, keys: [key], next: tail }, [key])
-  } else {
-    await storePage({ id: next, keys: overflow }, overflow)
+  let child: string
+  try {
+    if (JSON.stringify(overflow).length > 2048) {
+      const tail = await stagePage(pages.length + 1, overflow.slice(1))
+      child = await stagePage(pages.length, [key], tail)
+    } else {
+      child = await stagePage(pages.length, overflow)
+    }
+  } catch (error) {
+    // Older account-qualified chats can still be recovered by their own key.
+    if (canRecover) return
+    throw error
   }
-  await storePage({ ...last, next }, kept, true)
+  await storePage({ ...last, next: child }, kept, true)
 }
 
 type DraftCleanup = { done: Promise<boolean>, retry?: () => Promise<boolean> }

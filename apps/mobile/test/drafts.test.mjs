@@ -781,3 +781,57 @@ test('an entirely unowned full root stays intact while owned chat uses overflow 
   assert.equal(await fresh().loadDraft('org', box), '')
   assert.equal(disk.has(old), false)
 })
+
+for (const boundary of ['child', 'tail', 'child with tail']) {
+  test(`unreadable overflow ${boundary} preserves the burst without linking an unverified page`, async () => {
+    for (const strict of [false, true]) {
+      const { draft, fresh, disk, intercept } = setup()
+      const legacy = 'honmaru.draft.org_7cgeneral'
+      const box = JSON.stringify(['alice', 'new', null])
+      const old = 'x'.repeat(boundary === 'child' ? 980 : 1890)
+      const kept = chatKey('org', old)
+      const root = [kept, legacy, ...(strict ? JSON.parse(revokedIndex) : [])]
+      root.push('honmaru.draft.' + 'z'.repeat(2048 - JSON.stringify(root).length - 17))
+      assert.equal(JSON.stringify(root).length, 2048)
+      disk.set(indexKey, JSON.stringify(root))
+      disk.set(kept, 'old')
+      disk.set(legacy, 'private')
+      const failed = indexKey + (boundary === 'tail' ? '.2' : '.1')
+      let faults = 0
+      intercept((op, id, value) => {
+        if (op === 'set' && Buffer.byteLength(value) > 2048) throw Error('too large')
+        if (op === 'get' && id === failed) {
+          faults++
+          throw Error('unreadable page')
+        }
+      })
+      await Promise.all(Array.from({ length: 30 }, (_, i) => draft.saveDraft('org', box, String(i))))
+      assert.equal(faults, 2)
+      assert.equal(await fresh().loadDraft('org', box), '29')
+      assert.equal(await fresh().loadDraft('org', old), 'old')
+      assert.equal(await fresh().loadDraft('org', JSON.stringify(['bob', 'new', null])), '')
+      assert.ok(JSON.parse(disk.get(indexKey)).includes(legacy))
+      await fresh().clearDrafts()
+      assert.equal(await fresh().loadDraft('org', box), '')
+      assert.equal(disk.has(legacy), false)
+    }
+  })
+}
+
+test('when neither child verifies, keep the original root and recover only owned chat', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  const box = JSON.stringify(['alice', 'room', null])
+  const old = chatKey('org', 'x'.repeat(1950))
+  const root = JSON.stringify([old, 'honmaru.draft.org_7cgeneral'])
+  disk.set(indexKey, root)
+  disk.set(old, 'kept')
+  intercept((op, id) => {
+    if (op === 'get' && [indexKey + '.1', indexKey + '-1'].includes(id)) throw Error('locked')
+  })
+  await Promise.all(Array.from({ length: 30 }, (_, i) => draft.saveDraft('org', box, String(i))))
+  assert.equal(disk.get(indexKey), root)
+  assert.equal(await fresh().loadDraft('org', box), '29')
+  assert.equal(await fresh().loadDraft('org', 'x'.repeat(1950)), 'kept')
+  await fresh().clearDrafts()
+  assert.equal(await fresh().loadDraft('org', box), '')
+})
