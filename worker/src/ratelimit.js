@@ -147,9 +147,14 @@ async function verifySessionToken(env, token) {
 }
 
 /// Returns null when the caller may proceed, or a 429 Response when they may not.
-export async function enforce(env, request, bucket) {
+///
+/// `byAddress`: always the connecting address, for the routes that sign
+/// someone in or up. Each sign-up returns a session, so keying those on the
+/// session let one machine buy a fresh budget per account it made.
+export async function enforce(env, request, bucket, { byAddress = false } = {}) {
   const limit = LIMITS[bucket];
   if (!limit) return null;
+  if (byAddress) return enforceSubject(env, bucket, subjectFor(request, null));
 
   const verified = await verifySessionToken(env, request.headers.get("x-session-token"));
   return enforceSubject(env, bucket, subjectFor(request, verified));

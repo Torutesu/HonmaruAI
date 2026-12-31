@@ -594,7 +594,7 @@ async function handle(request, env, url, ctx) {
     }
 
         if (url.pathname === "/auth/signup" && request.method === "POST") {
-      const limited = await enforce(env, request, "oauth/token");
+      const limited = await enforce(env, request, "oauth/token", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       // Named fields only. Spreading the body let a caller send
@@ -614,7 +614,7 @@ async function handle(request, env, url, ctx) {
     // one mails a code, one trades it for a session. Together they are the
     // only way in that needs nothing you had to have set up beforehand.
     if (url.pathname === "/auth/otp/request" && request.method === "POST") {
-      const limited = await enforce(env, request, "otp/request");
+      const limited = await enforce(env, request, "otp/request", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       const result = await requestCode(env, {
@@ -633,7 +633,7 @@ async function handle(request, env, url, ctx) {
     }
 
     if (url.pathname === "/auth/otp/verify" && request.method === "POST") {
-      const limited = await enforce(env, request, "oauth/token");
+      const limited = await enforce(env, request, "oauth/token", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       const result = await verifyCode(env, {
@@ -651,7 +651,7 @@ async function handle(request, env, url, ctx) {
     // Sign in with Apple, from the phone app (src/apple.js). Same budget as
     // the other ways of trading a credential for a session.
     if (url.pathname === "/auth/apple" && request.method === "POST") {
-      const limited = await enforce(env, request, "oauth/token");
+      const limited = await enforce(env, request, "oauth/token", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       const { signInWithApple } = await import("./apple.js");
@@ -669,7 +669,7 @@ async function handle(request, env, url, ctx) {
     }
 
     if (url.pathname === "/auth/login" && request.method === "POST") {
-      const limited = await enforce(env, request, "oauth/token");
+      const limited = await enforce(env, request, "oauth/token", { byAddress: true });
       if (limited) return limited;
       const body = await request.json().catch(() => ({}));
       const result = await login(env, { email: body.email, password: body.password, inviteCode: body.inviteCode });
@@ -704,7 +704,7 @@ async function handle(request, env, url, ctx) {
     // member" and not a hex string. The code is the credential, so an
     // unknown, expired or spent one is answered exactly like a guess.
     if (url.pathname === "/invites/peek" && request.method === "GET") {
-      const limited = await enforce(env, request, "invites/peek");
+      const limited = await enforce(env, request, "invites/peek", { byAddress: true });
       if (limited) return limited;
       const peek = await peekInvite(env, url.searchParams.get("code") || "");
       if (!peek) return json({ message: "That invite code is not valid." }, 404);

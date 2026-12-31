@@ -118,6 +118,8 @@ test("an invitation is spent on the way in", async () => {
   const now = new Date();
   await env.DB.prepare("INSERT INTO invites (code, org_id, created_by, role, created_at, expires_at, max_uses) VALUES (?1, 'team:acme', 'x', 'member', ?2, ?3, 5)")
     .bind(code, now.toISOString(), new Date(now.getTime() + 86400000).toISOString()).run();
+  // Made by someone still in the workspace: a link is good only while they are.
+  await env.DB.prepare("INSERT INTO memberships (org_id, user_github_id, role, created_at) VALUES ('team:acme', 'x', 'admin', ?1)").bind(now.toISOString()).run();
   const r = await signIn({ identityToken: await appleToken("n"), nonce: "n", inviteCode: code });
   expect(r.status).toBe(200);
   expect(r.body.orgId).toBe("team:acme");

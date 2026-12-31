@@ -285,6 +285,17 @@ async function readInvite(db, code) {
     .first();
   if (!row) return null;
   if (row.expires_at && new Date(row.expires_at) < new Date()) return null;
+  // A link speaks for the person who made it, so it is good only while they
+  // could still make it: removed, it admits nobody; demoted, it raises no
+  // one above their new role (createInvite's own rules).
+  const maker = await db.prepare("SELECT role FROM memberships WHERE org_id = ?1 AND user_github_id = ?2")
+    .bind(row.org_id, String(row.created_by)).first();
+  if (!maker) return null;
+  const makerRole = String(maker.role || "member").toLowerCase();
+  const offered = String(row.role || "member").toLowerCase();
+  if (makerRole === "guest") return null;
+  if ((ROLE_RANK.get(offered) ?? 0) > (ROLE_RANK.get(makerRole) ?? 0)) return null;
+  if (offered === "admin" && makerRole !== "owner" && !String(row.org_id).includes("/")) return null;
   return row;
 }
 
