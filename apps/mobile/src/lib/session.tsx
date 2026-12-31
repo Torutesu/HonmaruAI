@@ -126,11 +126,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setToken(null)
     setMe(null)
     setOrgId(null)
-    const cleanup: Promise<void> = draftCleanup.current.then(clearDrafts).finally(() => {
-      if (draftCleanup.current !== cleanup) return
-      setReady(true)
-    })
-    draftCleanup.current = cleanup
+    const cleanup = draftCleanup.current.then(clearDrafts)
+    // Report failure to this caller only. Future sessions wait for cleanup
+    // to finish, without inheriting its rejection after saving a new token.
+    const finished = () => {
+      if (draftCleanup.current === barrier) setReady(true)
+    }
+    const barrier = cleanup.then(finished, finished)
+    draftCleanup.current = barrier
     return cleanup
   }, [client, stopRetrying])
 
@@ -214,10 +217,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     signIn: async (next, landIn) => {
       const pending = !me && client.getToken()
       const scope = stopRetrying()
+      let previousOrg: string | null = null
+      let changedOrg = false
       try {
+        // Store the restart credential last so an invitation that fails to
+        // save its workspace cannot silently switch accounts on next launch.
+        if (landIn) {
+          previousOrg = await SecureStore.getItemAsync(ORG_KEY)
+          if (scope !== generation.current) return
+          await SecureStore.setItemAsync(ORG_KEY, landIn)
+          changedOrg = true
+          if (scope !== generation.current) return
+        }
         await SecureStore.setItemAsync(TOKEN_KEY, next)
-        if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
       } catch (error) {
+        if (changedOrg && scope === generation.current) {
+          const restore = previousOrg === null
+            ? SecureStore.deleteItemAsync(ORG_KEY)
+            : SecureStore.setItemAsync(ORG_KEY, previousOrg)
+          await restore.catch(() => {})
+        }
         if (pending && scope === generation.current && client.getToken() === pending) void load(pending)
         throw error
       }

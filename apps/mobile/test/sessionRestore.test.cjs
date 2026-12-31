@@ -410,3 +410,36 @@ test('failed replacement during workspace lookup resumes the saved profile', asy
   assert.deepEqual(app.calls, ['A'])
   assert.equal(app.value.me.userId, 'A')
 })
+
+for (const deniedLogin of [false, true]) {
+  test('failed draft cleanup only rejects the operation that started it, denial=' + deniedLogin, async t => {
+    let clears = 0
+    const app = mount(t, (n) => deniedLogin && n === 2 ? denied(401) : ok(n === 1 ? 'A' : 'B'), {
+      clear: () => { if (++clears === 1) throw Error('invalid index') },
+    })
+    await flush()
+    await assert.rejects(deniedLogin ? app.value.signIn('expired') : app.value.signOut(), /invalid index/)
+    assert.equal(app.value.ready, true)
+    assert.equal(app.value.token, null)
+    assert.equal(app.store.has(tokenKey), false)
+    await app.value.signIn('B')
+    assert.equal(app.value.me.userId, 'B')
+    assert.equal(app.store.get(tokenKey), 'B')
+    await app.value.signOut()
+    assert.equal(clears, 2)
+    assert.equal(app.store.has(tokenKey), false)
+  })
+}
+
+for (const failedKey of [orgKey, tokenKey]) {
+  test('a failed invitation save keeps the previous restart account and workspace, failure=' + failedKey, async t => {
+    const app = mount(t, () => ok('A'), {
+      save: key => { if (key === failedKey) throw Error('locked') },
+    })
+    await flush()
+    await assert.rejects(app.value.signIn('B', 'new-org'), /locked/)
+    assert.equal(app.value.token, 'A')
+    assert.equal(app.store.get(tokenKey), 'A')
+    assert.equal(app.store.get(orgKey), 'A')
+  })
+}
