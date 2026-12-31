@@ -213,19 +213,39 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       try {
         await persist(async () => {
           if (sessionVersion.current !== version) return
+          const previousToken = client.getToken()
           const previousOrg = landIn ? await SecureStore.getItemAsync(ORG_KEY) : null
+          if (sessionVersion.current !== version) return
           if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
-          // Commit the credential last so a failed preference write leaves the old session.
+          let committed = false
           try {
+            if (sessionVersion.current !== version) return
             await SecureStore.setItemAsync(TOKEN_KEY, next)
-          } catch (err) {
-            if (landIn) {
+            if (sessionVersion.current !== version) {
+              // A newer sign-in or logout arrived during the native write.
+              // Undo it before the queued operation can read or fail.
+              try {
+                if (previousToken) await SecureStore.setItemAsync(TOKEN_KEY, previousToken)
+                else await SecureStore.deleteItemAsync(TOKEN_KEY)
+              } catch {
+                // If the old credential cannot be restored, sign out rather
+                // than leaving the superseded account ready for restart.
+                replaceSession(null)
+                await SecureStore.deleteItemAsync(TOKEN_KEY)
+                  .catch(() => SecureStore.setItemAsync(TOKEN_KEY, ''))
+              }
+              return
+            }
+            // Publish inside the storage queue, with no await after the check.
+            replaceSession(next)
+            committed = true
+          } finally {
+            if (!committed && landIn) {
               const restore = previousOrg === null
                 ? SecureStore.deleteItemAsync(ORG_KEY)
                 : SecureStore.setItemAsync(ORG_KEY, previousOrg)
               await restore.catch(() => {})
             }
-            throw err
           }
         })
       } catch (err) {
@@ -235,7 +255,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         throw err
       }
       if (sessionVersion.current !== version) return
-      replaceSession(next)
       await confirm(next)
     },
     signOut: async () => {

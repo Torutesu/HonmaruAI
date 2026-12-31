@@ -560,3 +560,60 @@ test('a hung push lookup keeps the token and restores confirmation on timeout', 
   assert.equal(app.value.me.userId, 'A')
   assert.equal(app.removals.length, 0)
 })
+
+test('a superseded credential cannot become the restart account when the next save fails', async t => {
+  for (const failure of [tokenKey, orgKey, null]) {
+    await t.test(failure ?? 'newest succeeds', async t => {
+      const begun = Promise.withResolvers()
+      const release = Promise.withResolvers()
+      const app = mount(t, {
+        fetchPlan: (_, init) => ok(init.headers['x-session-token']),
+        beforeStoreWrite: async (key, entry) => {
+          if (key === tokenKey && entry === 'B') {
+            begun.resolve()
+            await release.promise
+          }
+          if (key === failure && entry === 'C') throw Error('storage unavailable')
+        },
+      })
+      await app.confirmation
+      const first = app.value.signIn('B', 'B')
+      await begun.promise
+      const last = app.value.signIn('C', 'C')
+      release.resolve()
+      await Promise.all([first, failure ? assert.rejects(last, /storage unavailable/) : last])
+      await flush()
+      const expected = failure ? 'A' : 'C'
+      assert.equal(app.value.token, expected)
+      assert.equal(app.value.me.userId, expected)
+      assert.equal(app.value.orgId, expected)
+      assert.equal(app.store.get(tokenKey), expected)
+      assert.equal(app.store.get(orgKey), expected)
+      assert.deepEqual(app.push, failure ? ['A'] : ['A', 'C'])
+      assert.equal(app.calls.some(call => call.token === 'B'), false)
+    })
+  }
+})
+
+test('failed credential rollback clears the superseded account before the next failure', async t => {
+  const begun = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const app = mount(t, {
+    fetchPlan: () => ok('A'),
+    beforeStoreWrite: async (key, entry) => {
+      if (key !== tokenKey) return
+      if (entry !== 'B') throw Error('storage unavailable')
+      begun.resolve()
+      await release.promise
+    },
+  })
+  await app.confirmation
+  const first = app.value.signIn('B')
+  await begun.promise
+  const last = assert.rejects(app.value.signIn('C'), /storage unavailable/)
+  release.resolve()
+  await Promise.all([first, last])
+  assert.equal(app.value.token, null)
+  assert.equal(app.value.me, null)
+  assert.equal(app.store.has(tokenKey), false)
+})
