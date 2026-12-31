@@ -2315,7 +2315,7 @@ export const ClassicList: React.FC<Props> = ({
       // A live event is shared by the room: whose reactions are yours is
       // read from the refs, not from a flag set for somebody else.
       const reactions = (m.reactions || []).map((r) => ({ ...r, mine: myRef ? r.refs.includes(myRef) : r.mine }))
-      const msg = { ...m, mine, reactions }
+      const msg = { ...messageCache.threads.refreshPendingQuote(m), mine, reactions }
       // Denial evicts all threads. A retry can verify one starter and its
       // replies before the room itself is readable again.
       const roomBlocked = messageCache.threads.isRevoked(m.channel)

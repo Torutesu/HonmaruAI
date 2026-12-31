@@ -140,13 +140,17 @@ it.each([false, true])('refreshes saved and incoming quotes without inserting th
   const pending = cache.loadOlder('b:a', 'root', () => older.promise)
   await Promise.resolve()
   const publish = vi.fn()
+  cache.change({ ...quoting('2'), body: 'edited quoting reply', contentVersion: 2 })
   cache.holdForPage({ ...message('1', 'root', 'edited ||secret||'), deleted }, publish)
   const expected = { deleted, excerpt: deleted ? '' : 'edited ████' }
   expect(cache.get('b:a', 'root')?.replies[0].replyTo).toMatchObject(expected)
+  expect(cache.refreshPendingQuote(quoting('4')).replyTo).toMatchObject(expected)
+  cache.change(quoting('4'))
   older.resolve(ok(snapshot('root', [quoting('2')])))
   await pending
   const replies = cache.get('b:a', 'root')!.replies
-  expect(replies.map(row => row.id)).toEqual(['2', '3'])
+  expect(cache.refreshPendingQuote(quoting('4')).replyTo?.excerpt).toBe('old ████')
+  expect(replies.map(row => row.id)).toEqual(['2', '3', '4'])
   for (const row of replies) {
     expect(row.replyTo).toMatchObject(expected)
     expect(row.replyTo?.source).toBeUndefined()

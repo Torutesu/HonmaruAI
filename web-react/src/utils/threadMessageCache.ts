@@ -53,6 +53,17 @@ export class ThreadMessageCache {
       read.changes.set(message.id, update)
     }
   }
+  // A live reply may quote a source edited earlier in the same read.
+  // Keep the open pane from writing its old excerpt back over the page.
+  refreshPendingQuote(message: ChannelMessage): ChannelMessage {
+    if (!message.parentId || !message.replyTo || this.isRevoked(message.channel)) return message
+    for (const read of this.pending.get(keyOf(message.channel, message.parentId)) || []) {
+      if (!read.older || read.superseded) continue
+      const source = read.changes.get(message.replyTo.id)
+      if (source && this.held.has(source)) return refreshQuotes([message], source)[0]
+    }
+    return message
+  }
   isRevoked(channel: string) { return this.revoked.has(channel) }
   // A link needs a fresh permission-checked page. A prior hover or reconnect
   // may have started before the link and may read much more than its first page.
@@ -220,9 +231,6 @@ export class ThreadMessageCache {
           const known = new Set(baseline.replies.map(row => row.id))
           snapshot.replies = [...snapshot.replies.filter(row => !known.has(row.id)), ...baseline.replies]
         }
-        // A page may verify a quote without containing the original.
-        // Include previously loaded replies captured before the live event.
-        for (const update of quoteOnly) snapshot.replies = refreshQuotes(snapshot.replies, update)
         // Stable IDs merge live edits, arrivals and tombstones received during
         // any of the page reads, including before the first snapshot exists.
         for (const message of request.changes.values()) {
@@ -240,6 +248,9 @@ export class ThreadMessageCache {
           }
         }
         this.remember(channel, snapshot.parent, snapshot.replies, !older)
+        // Live replies can replace page rows with stale quotes during replay.
+        // Refresh only their excerpts when the source itself was never loaded.
+        for (const update of quoteOnly) snapshot.replies = refreshQuotes(snapshot.replies, update)
         this.entries.get(key)!.snapshot = snapshot
         for (const accept of acceptPages) accept()
         return snapshot
