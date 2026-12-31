@@ -25,6 +25,7 @@ const pageKey = (n: number) => n === 0 ? INDEX_KEY : `${INDEX_KEY}.${n}`
 // Older clients could write a chat item after the index reached its limit.
 // Only those installations may recover account-qualified items outside it.
 const STRICT = 'honmaru.drafts.indexed'
+const OVERFLOW = 'honmaru.drafts.overflow'
 const CLEANUP = 'honmaru.drafts.cleanup'
 type Page = { id: string, keys: string[], next?: string, strict?: boolean }
 let recovery: Promise<boolean> | undefined
@@ -46,7 +47,8 @@ async function readPages(resume = true): Promise<Page[]> {
       if (key.startsWith('honmaru.draft.') && key.includes('_7c')) legacyKeys.add(key)
     }
     const next = items.includes(pageKey(n + 1)) ? pageKey(n + 1) : undefined
-    const strict = n === 0 && (!keys.length && !next || items.includes(STRICT))
+    const empty = !keys.length && !next && !items.includes(OVERFLOW)
+    const strict = n === 0 && (empty || items.includes(STRICT))
     pages.push({ id, keys, next, strict })
     if (!next) break
   }
@@ -96,6 +98,9 @@ function storePage(page: Page, keys: string[]) {
   const items = [...keys]
   if (page.strict) items.push(STRICT)
   if (page.next) items.push(page.next)
+  // Sending the last indexed chat must not disable old overflow recovery.
+  // Logout still revokes recovery by deleting the root or writing [].
+  if (page.id === INDEX_KEY && !items.length) items.push(OVERFLOW)
   return verifiedWrite(page.id, JSON.stringify(items))
 }
 
@@ -217,7 +222,10 @@ async function write(key: string, edits: string[]): Promise<void> {
       }
       // A silent drop also needs fallback. A failed verification read
       // must not overwrite a potentially successful write with older text.
-      if ((!indexed || i > 0) && await SecureStore.getItemAsync(key) !== text) continue
+      if (!indexed || i > 0) {
+        const readBack = () => SecureStore.getItemAsync(key)
+        if (await readBack().catch(readBack) !== text) continue
+      }
       if (!indexed && pages[0].strict) {
         await addKey(pages, key)
           .catch(() => SecureStore.deleteItemAsync(key))

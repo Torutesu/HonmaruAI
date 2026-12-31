@@ -635,3 +635,36 @@ test('send and logout retry failed index updates when deletion is dropped', asyn
     assert.ok(!disk.get(indexKey).includes('honmaru.draft.'))
   }
 })
+
+test('sending all 15 indexed drafts keeps the seven overflow drafts readable after restart', async () => {
+  const { draft, fresh, disk, intercept } = setup()
+  const boxes = Array.from({ length: 22 }, (_, i) => JSON.stringify(['alice', 'room-rrrrr' + i, null]))
+  const keys = boxes.map(box => chatKey('org', box))
+  for (const key of keys) disk.set(key, 'old')
+  disk.set(indexKey, JSON.stringify(keys.slice(0, 15)))
+  intercept((op, key, value) => {
+    if (op === 'set' && Buffer.byteLength(value) > 2048) throw Error('too large')
+  })
+  for (const box of boxes.slice(0, 15)) await draft.saveDraft('org', box, '')
+  const restarted = fresh()
+  for (const box of boxes.slice(15)) assert.equal(await restarted.loadDraft('org', box), 'old')
+  for (const box of boxes.slice(0, 15)) assert.equal(await restarted.loadDraft('org', box), '')
+  await restarted.clearDrafts()
+  for (const box of boxes.slice(15)) assert.equal(await fresh().loadDraft('org', box), '')
+})
+
+test('one failed verification read preserves the first burst without rewriting it', async () => {
+  const { draft, fresh, calls, intercept } = setup()
+  const key = chatKey('org', 'room')
+  let failed = false
+  intercept((op, id) => {
+    if (op === 'get' && id === key && !failed) {
+      failed = true
+      throw Error('locked')
+    }
+  })
+  await Promise.all(Array.from({ length: 30 }, (_, i) => draft.saveDraft('org', 'room', String(i))))
+  assert.equal(failed, true)
+  assert.equal(await fresh().loadDraft('org', 'room'), '29')
+  assert.equal(calls.filter(call => call.operation === 'set' && call.key === key).length, 1)
+})
