@@ -1193,6 +1193,7 @@ export const ClassicList: React.FC<Props> = ({
     })), mentionsIn))
   }, [everything, mentionsIn, members, onPlaces])
   const openActivity = () => {
+    setThread(null)
     forgetWanted()
     setOpenKey(null)
     setLaterOpen(false)

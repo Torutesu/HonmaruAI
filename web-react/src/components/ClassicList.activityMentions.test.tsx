@@ -9,9 +9,9 @@ const channel = 'b:general'
 const row = (n: number, body = `Reply ${n}`) => ({ id: `r${n}`, parentId: 'root', body, channel, kind: 'message', createdAt: new Date(Date.UTC(2026, 9, 1, 0, 0, n)).toISOString() })
 const parent = { ...row(0, 'Starter'), id: 'root', parentId: null, replyCount: 4 }
 
-it('keeps one thread composer and a live mention overlay when Activity changes width', async () => {
+it.each([800, 1000])('clears previous threads on Activity entry and keeps selected replies across resize from %ipx', async width => {
   const media = Object.assign(new EventTarget(), { matches: true })
-  const split = Object.assign(new EventTarget(), { matches: true })
+  const split = Object.assign(new EventTarget(), { matches: width >= 900 })
   const location = { hash: '' }
   const window = Object.assign(new EventTarget(), {
     location, history: { state: null, pushState() {}, go() {} },
@@ -53,12 +53,18 @@ it('keeps one thread composer and a live mention overlay when Activity changes w
       }) : null })
     })
     const root = tree!.root
-    await act(async () => root.findByProps({ 'data-activity': '1' }).props.onClick())
-    await act(async () => root.findByProps({ 'data-kind': 'mention' }).props.onClick())
     const boxes = () => root.findAllByType('textarea').filter(el => el.props['aria-label'] === 'Reply in thread')
+    const activity = () => act(async () => root.findByProps({ 'data-activity': '1' }).props.onClick())
+    await act(async () => root.findByProps({ className: 'slk-thread-link' }).props.onClick())
+    expect(boxes()).toHaveLength(1)
+    await activity()
+    expect(boxes()).toHaveLength(0)
+    const notification = root.findByProps({ 'data-kind': 'mention' })
+    if (!split.matches) return
+    await act(async () => notification.props.onClick())
     const value = '@everyone @painter @other'
     await act(async () => boxes()[0].props.onChange({ nativeEvent: {}, target: { value }, currentTarget: { value } }))
-    for (const width of [1000, 800, 600, 800, 1000]) {
+    for (const width of [900, 899, 720, 719, 800, 900]) {
       await act(async () => {
         media.matches = width >= 720
         split.matches = width >= 900
@@ -72,6 +78,12 @@ it('keeps one thread composer and a live mention overlay when Activity changes w
       expect(marks[0].parent?.props.style.width).toBe(split.matches ? 480 : 300)
       expect(root.findAllByProps({ className: 'slk-inbox-view' })).toHaveLength(split.matches ? 1 : 0)
     }
+    await activity()
+    await act(async () => {
+      split.matches = false
+      split.dispatchEvent(new Event('change'))
+    })
+    expect(boxes()).toHaveLength(0)
   } finally {
     act(() => tree?.unmount())
     clearMessageCaches()
