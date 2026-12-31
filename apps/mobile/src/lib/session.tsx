@@ -135,7 +135,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   // Hide the outgoing screens immediately, but do not let a new session
   // open a draft box while the previous session can still delete it.
-  const finishSession = useCallback((denied = false) => {
+  const finishDeniedSession = useCallback(() => {
     stopRetrying()
     client.setToken(null)
     setReady(false)
@@ -143,7 +143,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setMe(null)
     setOrgId(null)
     const cleanup = draftCleanup.current.then(async () => {
-      if (!denied) return clearDrafts()
       // If the marker cannot be written, preserve main's ordering: the
       // original credential remains until draft removal finishes.
       await SecureStore.setItemAsync(TOKEN_KEY, CLEANUP_PENDING).catch(() => {})
@@ -187,7 +186,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       retryTimer.current = setTimeout(() => { if (current()) void loadSession(next) }, wait)
     }
     const deny = async () => {
-      if (current()) await finishSession(true)
+      if (current()) await finishDeniedSession()
     }
     try {
       check.current = checkProfile(api, scheduleRetry, () => { void deny().catch(() => {}) })
@@ -214,7 +213,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       }
       scheduleRetry()
     }
-  }, [api, client, finishSession, stopRetrying])
+  }, [api, client, finishDeniedSession, stopRetrying])
 
   // Back in the foreground with the session not yet confirmed: look now
   // rather than wait out the timer.
@@ -240,19 +239,37 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     void SecureStore.getItemAsync(TOKEN_KEY)
       .then((saved) => {
         if (scope !== generation.current) return
-        if (saved === CLEANUP_PENDING) return finishSession(true)
+        if (saved === CLEANUP_PENDING) return finishDeniedSession()
         const loading = load(saved)
         setReady(true)
         return loading
       })
       .catch(() => { if (generation.current === scope) setReady(true) })
-  }, [finishSession, load])
+  }, [finishDeniedSession, load])
 
   useEffect(() => (token ? watchPushToken(api) : undefined), [api, token])
+
+  // Manual logout keeps the current account on screen until its drafts
+  // are gone. A queued sign-in must observe the same cleanup failure.
+  const manualCleanup = useRef<Promise<void> | 'retry' | null>(null)
+  const finishManualLogout = () => {
+    if (manualCleanup.current && manualCleanup.current !== 'retry') return manualCleanup.current
+    stopRetrying()
+    manualCleanup.current = clearDrafts().then(() => {
+      manualCleanup.current = null
+      client.setToken(null)
+      setToken(null); setMe(null); setOrgId(null)
+    }, error => {
+      manualCleanup.current = 'retry'
+      throw error
+    })
+    return manualCleanup.current
+  }
 
   const value: SessionValue = {
     ready, api, token, me, orgId,
     signIn: async (next, landIn) => {
+      if (manualCleanup.current) await finishManualLogout()
       const pending = !me && client.getToken()
       const scope = stopRetrying()
       // Even a sign-in already in flight when the form disappears must
@@ -299,11 +316,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (!me && saved && generation.current === scope && client.getToken() === saved) void load(saved)
         throw error
       }
-      // Once the credential is gone, workspace cleanup cannot keep it live.
+      // A failed workspace removal must still attempt draft cleanup.
       try {
         await SecureStore.deleteItemAsync(ORG_KEY)
       } finally {
-        await finishSession()
+        await finishManualLogout()
       }
     },
     chooseOrg: async (next) => { await SecureStore.setItemAsync(ORG_KEY, next); setOrgId(next) },
