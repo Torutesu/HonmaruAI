@@ -52,3 +52,11 @@ test("a page that redirects to a private address makes no card", async () => {
   fetchMock.get("https://short.example.com").intercept({ path: "/x", method: "GET" }).reply(302, "", { headers: { location: "http://10.0.0.5/admin" } });
   expect(await previewOf("https://short.example.com/x")).toBeNull();
 });
+
+test("a card's picture is never an address inside someone's network", async () => {
+  fetchMock.get("https://blog.example.com").intercept({ path: "/router", method: "GET" }).reply(200,
+    `<html><head><meta property="og:title" content="Router"><meta property="og:image" content="https://10.0.0.5/reboot"><link rel="icon" href="http://localhost/x.ico"></head></html>`,
+    { headers: { "content-type": "text/html" } });
+  const card = await previewOf("https://blog.example.com/router");
+  expect(card).toMatchObject({ title: "Router", image: null, icon: null });
+});
