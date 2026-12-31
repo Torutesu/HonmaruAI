@@ -33,7 +33,7 @@ import { displayName } from '../utils/names'
 import { bringForward, pageShowing } from '../utils/desktop'
 import { useRoute, useDesktop, useMinWidth, hashForCard, hashForMode, hashForScreen, hashForView, hashForWorkflow, hashForApp } from '../utils/route'
 import { loadCardCache, saveCardCache } from '../utils/cardCache'
-import { reconnectWatch, wakeWatch } from '../utils/resync'
+import { wakeWatch } from '../utils/resync'
 import { needsLocalizing } from '../utils/language'
 import { aiHeaders } from '../utils/aiKey'
 import type { Screen, Mode } from '../utils/route'
@@ -512,10 +512,9 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       }
     }
     wsClient.onToolCallResult = (toolCallId) => { if (!ignore) addDebugLog(`Tool result: ${toolCallId}`) }
-    // Back after a drop: what was said in the channels meanwhile did not
-    // come over the socket, and the join does not replay it. The list reads
-    // it again.
-    const back = reconnectWatch()
+    wsClient.onReconnectResync = (joinWaitMs, socketIsCurrent) => {
+      if (!ignore) window.dispatchEvent(new CustomEvent('honmaru:resync', { detail: { joinWaitMs, socketIsCurrent } }))
+    }
     wsClient.onConnectionChange = (connected) => {
       if (ignore) return
       setIsConnected(connected)
@@ -530,7 +529,6 @@ export const Dashboard: React.FC<Props> = ({ userId, orgId, relayUrl, sessionTok
       if (connected) connectionRecovered('relay')
       else void connectionFailed('relay', relayUrl.replace(/^ws/, 'http'))
       addDebugLog(connected ? `Connected to ${relayUrl}` : 'Disconnected — will retry')
-      if (back(connected)) window.dispatchEvent(new Event('honmaru:resync'))
     }
     setSynced(false)
     jamSnapshot.reset()

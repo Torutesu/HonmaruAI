@@ -1,17 +1,29 @@
-// When the list should read everything again. The relay's join sends the
-// cards afresh but not what was said in the channels meanwhile, so a socket
-// that dropped, or a tab that slept, would never show those messages until
-// somebody switched conversations. Dashboard asks these and says so with a
-// 'honmaru:resync' window event; the list listens.
-
-/// Back online: true only when a socket that had dropped connects again.
-/// The first connect is not one — what was loaded then is already current.
-export function reconnectWatch(): (connected: boolean) => boolean {
-  let was: boolean | null = null
-  return (connected) => {
-    const back = connected && was === false
-    was = connected
-    return back
+/// Waking and reconnecting can ask for the same refresh. A confirmed join
+/// has already spent some or all of the debounce waiting for the relay.
+export function listenForRoomResync(target: EventTarget, refresh: () => void): () => void {
+  const debounceMs = 300
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let pendingIndependentRefresh = false
+  const on = (event: Event) => {
+    clearTimeout(timer)
+    const detail = event.type === 'honmaru:resync' && event instanceof CustomEvent ? event.detail : undefined
+    const waited = detail?.joinWaitMs
+    const socketIsCurrent = typeof detail?.socketIsCurrent === 'function' ? detail.socketIsCurrent : undefined
+    pendingIndependentRefresh ||= !socketIsCurrent
+    const delay = Number.isFinite(waited) && waited >= 0 ? Math.max(0, debounceMs - waited) : debounceMs
+    timer = setTimeout(() => {
+      // A wake or membership change still needs its refresh if a retry drops.
+      const shouldRefresh = pendingIndependentRefresh || socketIsCurrent?.()
+      pendingIndependentRefresh = false
+      if (shouldRefresh) refresh()
+    }, delay)
+  }
+  target.addEventListener('honmaru:resync', on)
+  target.addEventListener('honmaru:members-changed', on)
+  return () => {
+    target.removeEventListener('honmaru:resync', on)
+    target.removeEventListener('honmaru:members-changed', on)
+    clearTimeout(timer)
   }
 }
 
