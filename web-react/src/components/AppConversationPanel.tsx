@@ -38,6 +38,7 @@ export interface AppConversationAccess {
  version:number
  nextRead:number
  appliedRead:number
+ acceptPins:(read:number,pins?:AppAnnotation[])=>boolean
  invalidatePins:()=>void
  denyPanel?:()=>void
 }
@@ -110,16 +111,16 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   try {
    const data=await api.conversation(appId,{tableId,rowId})
    // A transient failure of a newer read must not discard a live reply.
-   if(generation!==epoch.current||version!==historyVersion.current||read<=appliedRead.current)return
+   if(generation!==epoch.current||version!==historyVersion.current)return
+   if(!rowId&&!tableId&&(access?access.acceptPins(pinRead,data.annotations):read>appliedRead.current)){
+    annotationsChanged.current?.(data.annotations||[])
+   }
+   if(read<=appliedRead.current)return
    appliedRead.current=read
    setDenied(false)
    setMessages(previous=>mergeMessages(previous,data.messages))
    setSource(data.source||null);setAIReplies(data.aiReplies||[]);setProposals(data.proposals||[])
    setCanEditRecord(Boolean(data.canEditRecord))
-   if(!rowId&&!tableId&&(!access||pinRead>access.appliedRead)){
-    if(access)access.appliedRead=pinRead
-    annotationsChanged.current?.(data.annotations||[])
-   }
    if(!historyLoaded.current)setHasMore(data.hasMore)
    setError('')
   }catch(e){

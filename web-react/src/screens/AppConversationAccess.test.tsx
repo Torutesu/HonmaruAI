@@ -141,3 +141,20 @@ test('403 editing a record still allows reading its history',async()=>{
  await act(async()=>refresh())
  expect(rows()).toHaveLength(2)
 })
+
+test('a delayed empty chat snapshot clears pins without allowing an intervening stale pin back',async()=>{
+ const request=await mount()
+ let clear!:(response:Response)=>void,stale!:(response:Response)=>void
+ request.mockImplementationOnce(()=>new Promise(resolve=>{clear=resolve}))
+  .mockImplementationOnce(()=>new Promise(resolve=>{stale=resolve}))
+ act(()=>{refresh();refresh()})
+ await act(async()=>{refresh()})
+ expect(pins()).toHaveLength(1)
+ await act(async()=>clear(Response.json({messages:[],annotations:[]})))
+ expect(pins()).toHaveLength(0)
+ expect(rows()).toHaveLength(1)
+ await act(async()=>stale(ok()))
+ expect(pins()).toHaveLength(0)
+ await act(async()=>{refresh()})
+ expect(pins()).toHaveLength(1)
+})
