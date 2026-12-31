@@ -213,3 +213,21 @@ it('finishes loading unrelated Activity when one room is denied', async () => {
     expect(JSON.stringify(tree.toJSON())).not.toContain('Loading…')
   }, async url => url.includes('/channels/activity?') ? pending : new Response(null, { status: 404 }))
 })
+
+it('prepends a late quote page without undoing a full 150-row refresh', async () => {
+  const quote = message('quote', 2, { replyTo: { id: 'before', kind: 'message', authorName: 'Mate', authorRef: null, excerpt: 'original', deleted: false } })
+  const rows = [quote, ...Array.from({ length: 148 }, (_, i) => message('row' + i, i + 3))]
+  const newest = vi.fn().mockResolvedValueOnce(Response.json({ messages: [...rows, message('removed', 151)], more: true }))
+    .mockResolvedValueOnce(Response.json({ messages: [...rows, message('missed', 152)], more: true }))
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(done => { finish = done })
+  await inRoom(url => url.includes('before=') ? pending : newest(), async ({ tree, rows, visibility }) => {
+    await act(async () => { tree.root.findByProps({ 'data-reply-to': 'before' }).props.onClick() })
+    await visibility('hidden', 101_000)
+    await visibility('visible', 122_000)
+    await act(async () => finish(history(message('before', 1))))
+    expect(rows('before')).toHaveLength(1)
+    expect(rows('missed')).toHaveLength(1)
+    expect(rows('removed')).toHaveLength(0)
+  })
+})
