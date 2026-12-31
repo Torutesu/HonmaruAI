@@ -99,6 +99,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [client] = useState(createSessionClient)
   const api = client.api
   const [ready, setReady] = useState(false)
+  const draftCleanup = useRef(Promise.resolve())
   const [token, setToken] = useState<string | null>(null)
   const [me, setMe] = useState<Me | null>(null)
   const [orgId, setOrgId] = useState<string | null>(null)
@@ -115,6 +116,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     retryTimer.current = null
     return generation.current
   }, [])
+
+  // Hide the outgoing screens immediately, but do not let a new session
+  // open a draft box while the previous session can still delete it.
+  const finishSession = useCallback(() => {
+    stopRetrying()
+    client.setToken(null)
+    setReady(false)
+    setToken(null)
+    setMe(null)
+    setOrgId(null)
+    const cleanup: Promise<void> = draftCleanup.current.then(clearDrafts).finally(() => {
+      if (draftCleanup.current !== cleanup) return
+      setReady(true)
+    })
+    draftCleanup.current = cleanup
+    return cleanup
+  }, [client, stopRetrying])
 
   const load = useCallback(async function loadSession(next: string | null) {
     const scope = stopRetrying()
@@ -149,18 +167,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (!current()) return
       check.current = null
       if (sessionEnded(err)) {
-        stopRetrying()
-        // The server no longer knows this session: signed out.
-        client.setToken(null)
-        setToken(null); setMe(null); setOrgId(null)
-        // Start removal while the denied session still owns the credential.
-        // A later failed sign-in must not cancel it during draft cleanup.
-        await Promise.all([SecureStore.deleteItemAsync(TOKEN_KEY), clearDrafts()])
+        // Begin removing the denied credential before another sign-in can
+        // supersede this check. Draft cleanup gates publication separately.
+        await Promise.all([finishSession(), SecureStore.deleteItemAsync(TOKEN_KEY)])
         return
       }
       scheduleRetry()
     }
-  }, [api, client, stopRetrying])
+  }, [api, client, finishSession, stopRetrying])
 
   // Back in the foreground with the session not yet confirmed: look now
   // rather than wait out the timer.
@@ -190,7 +204,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         setReady(true)
         return loading
       })
-      .finally(() => setReady(true))
+      .catch(() => { if (generation.current === scope) setReady(true) })
   }, [load])
 
   useEffect(() => (token ? watchPushToken(api) : undefined), [api, token])
@@ -198,15 +212,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const value: SessionValue = {
     ready, api, token, me, orgId,
     signIn: async (next, landIn) => {
-      const pending = check.current || retryTimer.current
+      const pending = !me && client.getToken()
       const scope = stopRetrying()
       try {
         await SecureStore.setItemAsync(TOKEN_KEY, next)
         if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)
       } catch (error) {
-        if (pending && scope === generation.current) void load(client.getToken())
+        if (pending && scope === generation.current && client.getToken() === pending) void load(pending)
         throw error
       }
+      await draftCleanup.current
       if (scope === generation.current) await load(next)
     },
     signOut: async () => {
@@ -225,10 +240,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       try {
         await SecureStore.deleteItemAsync(ORG_KEY)
       } finally {
-        stopRetrying()
-        client.setToken(null)
-        setToken(null); setMe(null); setOrgId(null)
-        await clearDrafts()
+        await finishSession()
       }
     },
     chooseOrg: async (next) => { await SecureStore.setItemAsync(ORG_KEY, next); setOrgId(next) },

@@ -27,7 +27,7 @@ const profile = (userId) => ({ userId, orgId: userId, orgs: [{ id: userId }] })
 const ok = (userId) => Response.json(profile(userId))
 const denied = (status) => Response.json({}, { status })
 
-function mount(t, fetchPlan, { save, logout, remove, clear } = {}) {
+function mount(t, fetchPlan, { read, save, logout, remove, clear } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const store = new Map([[tokenKey, 'A'], [orgKey, 'A']])
   const calls = []
@@ -45,7 +45,7 @@ function mount(t, fetchPlan, { save, logout, remove, clear } = {}) {
     return fetchPlan(calls.length)
   })
   const secureStore = {
-    getItemAsync: async key => store.get(key) ?? null,
+    getItemAsync: async key => { await read?.(key); return store.get(key) ?? null },
     setItemAsync: async (key, entry) => {
       await save?.(key, entry)
       store.set(key, entry)
@@ -303,9 +303,13 @@ test('a denied profile cannot erase a replacement saved during draft cleanup', a
   const cleanup = Promise.withResolvers()
   const app = mount(t, n => n === 1 ? denied(401) : ok('B'), { clear: () => cleanup.promise })
   await flush()
-  await app.value.signIn('B')
-  cleanup.resolve()
+  const switching = app.value.signIn('B')
   await flush()
+  assert.equal(app.value.me, null)
+  assert.equal(app.value.ready, false)
+  assert.deepEqual(app.calls, ['A'])
+  cleanup.resolve()
+  await switching
   assert.equal(app.store.get(tokenKey), 'B')
   assert.equal(app.value.me.userId, 'B')
 })
@@ -366,4 +370,43 @@ test('failed replacement cannot preserve a denied credential during draft cleanu
   cleanup.resolve()
   await flush()
   assert.equal(app.store.has(tokenKey), false)
+})
+
+for (const locked of [false, true]) {
+  test('same-account return waits for draft cleanup, workspace locked=' + locked, async t => {
+    const cleanup = Promise.withResolvers()
+    const app = mount(t, () => ok('A'), {
+      clear: () => cleanup.promise,
+      remove: key => { if (locked && key === orgKey) throw Error('locked') },
+    })
+    await flush()
+    const leaving = app.value.signOut()
+    await flush()
+    assert.equal(app.value.ready && !app.value.token, false)
+    const returning = app.value.signIn('A')
+    await flush()
+    assert.deepEqual(app.calls, ['A'])
+    assert.deepEqual(app.push, ['A'])
+    cleanup.resolve()
+    if (locked) await assert.rejects(leaving, /locked/)
+    else await leaving
+    await returning
+    assert.equal(app.value.ready, true)
+    assert.equal(app.value.me.userId, 'A')
+    assert.deepEqual(app.calls, ['A', 'A'])
+  })
+}
+
+test('failed replacement during workspace lookup resumes the saved profile', async t => {
+  const lookup = Promise.withResolvers()
+  const app = mount(t, () => ok('A'), {
+    read: key => key === orgKey ? lookup.promise : undefined,
+    save: () => { throw Error('locked') },
+  })
+  await flush()
+  await assert.rejects(app.value.signIn('B'), /locked/)
+  lookup.resolve()
+  await flush()
+  assert.deepEqual(app.calls, ['A'])
+  assert.equal(app.value.me.userId, 'A')
 })
