@@ -376,3 +376,16 @@ test('an absent room summary still recovers 100 replies without downloading the 
   await load
   assert.equal(view.requests[3].path, '/channels/read')
 })
+
+test('an arrival after sending is acknowledged only once the unseen gap is loaded', async () => {
+  const view = opened('workspace-a', 1000, async () => ({ threads: [{ parent, unread: true }] }))
+  const sent = { ...older, parentId: parent.id, mine: true }
+  const load = view.load({ sent: true, message: sent })
+  view.requests[0].resolve({ parent, replies: [sent, recent], more: true, nextCursor: 'c' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(view.requests[1]?.path, '/channels/thread')
+  assert.deepEqual(view.state.messages, [parent, sent, recent])
+  view.requests[1].resolve({ parent, replies: [{ ...older, id: 'gap' }, sent, recent] })
+  await load
+  assert.equal(view.requests[2].options.body.at, recent.createdAt)
+})

@@ -169,7 +169,10 @@ function ChannelConversation({ here, channel, name }: { here: string; channel: s
           history.current.recovering = Boolean(previous.recovering || displaced)
           pending.current = null
           setLoading(false)
-          if (!history.current.recovering && !sent && !olderCursor) {
+          // A reply can arrive between posting and refreshing. Only skip
+          // the room lookup when our own reply still ends the window.
+          const sentLast = posted?.mine && posted.id === page.replies.at(-1)?.id
+          if (!history.current.recovering && !sentLast && !olderCursor) {
             history.current.recovering = true
             // The personal inbox omits nonparticipants. The room directory
             // covers everyone and needs only one summary near this reply.
