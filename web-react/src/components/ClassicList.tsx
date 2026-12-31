@@ -966,8 +966,7 @@ export const ClassicList: React.FC<Props> = ({
   // or getting a transient error cannot authorize an unseen reply.
   type UnverifiedReply = {
     parentId?: string | null
-    live?: ChannelMessage
-    preview?: ReturnType<typeof unresolvedQuote>
+    preview: ReturnType<typeof unresolvedQuote>
   }
   const unverifiedReplies = useMemo(() => new Map<string, UnverifiedReply | undefined>(), [messageCache])
   const messageLink = useRef<MessageLink | null>(null)
@@ -2329,6 +2328,10 @@ export const ClassicList: React.FC<Props> = ({
       if (original?.preview && original.parentId === m.parentId) msg.replyTo = original.preview.quote
       const key = JSON.stringify([m.channel, m.id])
       const awaitingReply = unverifiedReplies.has(key)
+      // Reject a delayed edit before it reaches the room, pane or either cache.
+      const previous = unverifiedReplies.get(key)?.preview
+      const preview = awaitingReply && !roomBlocked ? unresolvedQuote(msg, previous) : undefined
+      if (preview && preview === previous && !msg.deleted) return
       if (roomBlocked || awaitingReply || (m.deleted && !m.parentId && !m.replyCount)) {
         messageCache.holdForRoom(msg)
         if (loadingOlder.current?.channel === m.channel) messageCache.holdForRoom(msg, loadingOlder.current.controller)
@@ -2357,13 +2360,11 @@ export const ClassicList: React.FC<Props> = ({
         // Paging outlives the pane. Only a page containing this ID can
         // commit the update, even if the reader has switched to Activity.
         messageCache.threads.holdForPage(msg)
-        const previous = unverifiedReplies.get(key)
-        const shown = threadOwner.current === messageCache && shownNow.current.thread === m.parentId
-        if (shown || !roomBlocked) unverifiedReplies.set(key, {
-          parentId: m.parentId,
-          live: shown ? reconcileMessage(previous?.live, msg) : undefined,
-          preview: roomBlocked ? undefined : unresolvedQuote(msg, previous?.preview),
-        })
+        if (preview) unverifiedReplies.set(key, { parentId: m.parentId, preview })
+        const pending = referenceAsk.current
+        if (pending?.key === key && pending.parentId === m.parentId) {
+          pending.live = reconcileMessage(pending.live, msg)
+        }
         return
       }
       messageCache.threads.change(msg)
@@ -3076,14 +3077,15 @@ export const ClassicList: React.FC<Props> = ({
   // answer that comes back after a newer ask, or after the pane was closed
   // (another conversation, another workspace), is not drawn and reads nothing.
   const [threadReference, setThreadReference] = useState<{ id: string; message?: ChannelMessage; failed?: boolean } | null>(null)
-  const referenceAsk = useRef(0)
-  useEffect(() => { referenceAsk.current++; setThreadReference(null) }, [thread?.parent.id, messageCache])
+  // Only an in-flight lookup needs a full live row to reconcile its response.
+  const referenceAsk = useRef<{ token: symbol; key: string; parentId: string; live?: ChannelMessage } | null>(null)
+  useEffect(() => { referenceAsk.current = null; setThreadReference(null) }, [thread?.parent.id, messageCache])
   useEffect(() => {
     const changed = (event: Event) => {
       const message = (event as CustomEvent<ChannelMessage>).detail
       if (!message || message.channel !== thread?.channel) return
       if (message.id === threadReference?.id && !threadReference.message) return
-      if (message.id === threadReference?.id || (message?.deleted && message.id === thread?.parent.id)) referenceAsk.current++
+      if (message.id === threadReference?.id || (message?.deleted && message.id === thread?.parent.id)) referenceAsk.current = null
       setThreadReference(previous => previous && message && (message.id === previous.id || (message.deleted && message.id === thread?.parent.id)) ? { id: previous.id, message: message.deleted ? undefined : message, failed: Boolean(message.deleted) } : previous)
     }
     window.addEventListener('honmaru:channel-message', changed)
@@ -3096,7 +3098,7 @@ export const ClassicList: React.FC<Props> = ({
       if (link?.pane === threadAsk.current) {
         link.controller.abort()
         messageLink.current = null
-        referenceAsk.current++
+        referenceAsk.current = null
         setThreadReference(null)
       }
       threadAsk.current++
@@ -3800,8 +3802,9 @@ export const ClassicList: React.FC<Props> = ({
     if (cacheScope.current !== messageCache || threadOwner.current !== messageCache) return
     const pane = threadAsk.current
     if (link) link.reference = id
-    const ask = ++referenceAsk.current
+    const ask = Symbol()
     const key = JSON.stringify([channel, id])
+    referenceAsk.current = { token: ask, key, parentId }
     if (!unverifiedReplies.has(key)) unverifiedReplies.set(key, undefined)
     setThreadReference({ id })
     const readReferences = referenceRead()
@@ -3809,6 +3812,8 @@ export const ClassicList: React.FC<Props> = ({
     const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders, signal: link?.controller.signal }).catch(() => null)
     const data = response?.ok || response?.status === 404 ? await response.json().catch(() => null) : null
     if (cacheScope.current !== messageCache) return
+    const pending = referenceAsk.current
+    if (pending?.token === ask) referenceAsk.current = null
     // Reconnecting again supersedes the text, but a denial still belongs
     // to this visit until navigation closes or replaces the link.
     if (link ? link.controller.signal.aborted || messageLink.current !== link || link.pane !== threadAsk.current
@@ -3821,11 +3826,13 @@ export const ClassicList: React.FC<Props> = ({
       setToast(t('That message is not somewhere you can read.'))
       return
     }
-    if (ask !== referenceAsk.current || pane !== threadAsk.current) return
+    if (pending?.token !== ask || pane !== threadAsk.current) return
     const source = response?.ok ? data?.reference as ChannelMessage | undefined : undefined
     const message = source?.id === id && source.channel === channel && source.parentId === parentId
-      ? reconcileMessage(unverifiedReplies.get(key)?.live, source) : undefined
-    const available = message !== undefined && !message.deleted
+      ? reconcileMessage(pending.live, source) : undefined
+    const preview = unverifiedReplies.get(key)?.preview
+    const available = message !== undefined && !message.deleted && !preview?.quote.deleted
+      && (message.contentVersion || 0) >= (preview?.version || 0)
     if (available) {
       unverifiedReplies.delete(key)
       readReferences([message])
@@ -3987,7 +3994,7 @@ export const ClassicList: React.FC<Props> = ({
   // signals at once; a moment's wait makes them one.
   const resyncNow = useRef<() => void>(() => {})
   resyncNow.current = () => {
-    referenceAsk.current++; setThreadReference(null)
+    referenceAsk.current = null; setThreadReference(null)
     messageCache.invalidate()
     setChannelsTick((n) => n + 1)
     if (view) void loadMessages(view)
@@ -6874,7 +6881,7 @@ export const ClassicList: React.FC<Props> = ({
       )}
       {threadReference && <ThreadReferenceDialog message={threadReference.message} failed={threadReference.failed} base={api.httpBase}
         name={threadReference.message ? whoSaid(threadReference.message) : ''} at={threadReference.message ? when(threadReference.message.createdAt) : ''}
-        onClose={() => { referenceAsk.current++; setThreadReference(null) }}>
+        onClose={() => { referenceAsk.current = null; setThreadReference(null) }}>
         {threadReference.message && rich(shownBody(threadReference.message).text)}
       </ThreadReferenceDialog>}
       {renameDialog && (
