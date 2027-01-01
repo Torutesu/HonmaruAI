@@ -37,21 +37,27 @@ cannot send mail at all now lands there instead of telling people to use GitHub
 
 ### What you still have to do
 
-**Make a demo account and put it in the review notes.** Two commands:
+**Make a demo account and put it in the review notes.** A password sign-up
+proves its address first, so use one whose mail you can read:
 
 ```bash
-# 1. Create it. Use an address you control; it never receives mail.
+# 1. Have a code sent to it.
+curl -sS -X POST https://tiktokforwork.torubj0904.workers.dev/auth/otp/request \
+  -H 'content-type: application/json' \
+  -d '{"email":"appreview@yourdomain.com"}'
+
+# 2. Create it with the six digits from that email (good for ten minutes).
 curl -sS -X POST https://tiktokforwork.torubj0904.workers.dev/auth/signup \
   -H 'content-type: application/json' \
-  -d '{"email":"appreview@yourdomain.com","password":"<a long random one>","name":"App Review"}'
+  -d '{"email":"appreview@yourdomain.com","password":"<a long random one>","name":"App Review","code":"<the six digits>"}'
 
-# 2. Prove it works, the way the reviewer will.
+# 3. Prove it works, the way the reviewer will.
 curl -sS -X POST https://tiktokforwork.torubj0904.workers.dev/auth/login \
   -H 'content-type: application/json' \
   -d '{"email":"appreview@yourdomain.com","password":"<the same one>"}'
 ```
 
-The second must return a `token`.
+The last must return a `token`.
 
 A step-by-step Japanese walkthrough of the App Store Connect side — which
 screen, which checkbox, what to write in the notes — is in

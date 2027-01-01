@@ -13,7 +13,7 @@ The design system they are all built from is
 | Screen | File | Behind it |
 |---|---|---|
 | Welcome | `screens/Welcome.tsx` | Nothing — one sentence about what happens tomorrow morning |
-| Sign in / Create account | `screens/SignIn.tsx` | `POST /auth/otp/request`, or `POST /auth/signup` / `/auth/login` with a password |
+| Sign in / Create account | `screens/SignIn.tsx` | `POST /auth/otp/request`, or `/auth/login` with a password; `/auth/signup` takes a password and the code `/auth/otp/request` mailed |
 | Enter the code (OTP) | `screens/Otp.tsx` | `POST /auth/otp/verify` |
 | Onboarding 1–3 + role (**iOS**) | `screens/Onboarding.tsx` | `PUT /me` (`locale`, `role`) |
 | Sign in with email (**iOS**) | `Features/Auth/EmailSignInSheet.swift` | The same two endpoints, via `Services/EmailAuthService.swift` |
