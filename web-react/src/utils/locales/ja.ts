@@ -1,6 +1,7 @@
 // The interface in ja: keys are the English strings (see i18n.ts).
 
 const table: Record<string, string> = {
+  'We sent a code to {email}. Enter it to finish.': '{email} にコードを送りました。入力すると登録が完了します。',
   'Fallback to Workspace AI': 'Workspace AIへの切り替え',
   'Ask me': '確認してから許可',
   'Always allow': '常に許可',

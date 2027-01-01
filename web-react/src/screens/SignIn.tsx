@@ -35,6 +35,11 @@ export const SignIn: React.FC<Props> = ({ httpBase, mode, initialInviteCode, inv
   const [inviteCode, setInviteCode] = useState(initialInviteCode || '')
   const [password, setPassword] = useState('')
   const [usePassword, setUsePassword] = useState(false)
+  // A password sign-up proves the address first: the code mailed to it
+  // comes back with the password, so nobody can open an account under an
+  // address that is not theirs.
+  const [codeSentTo, setCodeSentTo] = useState<string | null>(null)
+  const [signupCode, setSignupCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
@@ -73,7 +78,21 @@ export const SignIn: React.FC<Props> = ({ httpBase, mode, initialInviteCode, inv
     try {
       const path = mode === 'signup' ? '/auth/signup' : '/auth/login'
       const body: Record<string, unknown> = { email: email.trim(), password }
-      if (mode === 'signup') body.name = name.trim()
+      if (mode === 'signup') {
+        body.name = name.trim()
+        if (codeSentTo !== email.trim()) {
+          const sent = await post('/auth/otp/request', { email: email.trim() })
+          if (sent.res.ok) {
+            setCodeSentTo(email.trim()); setSignupCode('')
+            setNote(t('We sent a code to {email}. Enter it to finish.', { email: email.trim() }))
+            return
+          }
+          // No mail on this deployment: the password alone makes the account.
+          if (sent.res.status !== 503) { setError(sent.data.message || t('We could not send a code.')); return }
+        } else {
+          body.code = signupCode.trim()
+        }
+      }
       // An invite means the same thing on both ways in. Sending it only on
       // sign-up meant a person who already had an account had nowhere to put
       // the code they were handed.
@@ -90,7 +109,8 @@ export const SignIn: React.FC<Props> = ({ httpBase, mode, initialInviteCode, inv
   }
 
   const emailLooksReal = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email.trim())
-  const canSubmit = emailLooksReal && (!usePassword || password.length >= 8) && !busy && !sso?.enforced
+  const askingCode = usePassword && mode === 'signup' && codeSentTo === email.trim()
+  const canSubmit = emailLooksReal && (!usePassword || password.length >= 8) && (!askingCode || /^\d{6}$/.test(signupCode.trim())) && !busy && !sso?.enforced
 
   // Whether the address's company signs in through its identity provider.
   useEffect(() => {
@@ -164,6 +184,18 @@ export const SignIn: React.FC<Props> = ({ httpBase, mode, initialInviteCode, inv
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={t('At least 8 characters')}
                 autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} />
+            </div>
+          )}
+
+          {askingCode && (
+            <div className="field">
+              <label htmlFor="signup-code">{t('Code')}</label>
+              <input id="signup-code" value={signupCode} onChange={(e) => setSignupCode(e.target.value)}
+                inputMode="numeric" autoComplete="one-time-code" maxLength={6} />
+              {/* Spent, expired or lost: the next submit mails a fresh one. */}
+              <button type="button" className="btn btn-quiet" onClick={() => { setCodeSentTo(null); setSignupCode(''); setError(null); setNote(null) }}>
+                {t('Send another code')}
+              </button>
             </div>
           )}
 

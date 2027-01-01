@@ -209,3 +209,38 @@ test("a card's links are web addresses", () => {
   expect(validateIncomingCard({ ...card, githubIssueURL: "javascript:alert(1)" })).toMatch(/githubIssueURL/);
   expect(validateIncomingCard({ ...card, requestedBy: { sourceUrl: "https://slack.com/archives/C1/p1" }, githubIssueURL: "https://github.com/o/r/issues/1" })).toBeNull();
 });
+
+// Where mail works, a password sign-up first proves the address: nobody can
+// register someone else's and have keys and webhooks waiting for them.
+const mailed = { ...env, ...MAIL };
+const signUpMailed = (body) => call("/auth/signup", { method: "POST", body, e: mailed });
+const mailedCode = () => sent.at(-1).text.match(/\b\d{6}\b/)[0];
+
+test("with mail, a password alone does not make an account: the address answers first", async () => {
+  const bare = await signUpMailed({ email: "victim@example.com", password: "squatter-password" });
+  expect(bare.status).toBe(400);
+  expect((await bare.json()).codeRequired).toBe(true);
+  const wrong = await signUpMailed({ email: "victim@example.com", password: "squatter-password", code: "000000" });
+  expect(wrong.status).toBe(400);
+  expect(await env.DB.prepare("SELECT 1 FROM users WHERE email = 'victim@example.com'").first()).toBeNull();
+});
+
+test("with the code, a password sign-up makes a proved account that signs in with its password", async () => {
+  const { requestCode } = await import("../src/otp.js");
+  expect((await requestCode(mailed, { email: "owner@example.com", locale: "en" })).ok).toBe(true);
+  // A password too short is said before the code is spent on it.
+  expect((await signUpMailed({ email: "owner@example.com", password: "short", code: mailedCode() })).status).toBe(400);
+  const res = await signUpMailed({ email: "Owner@Example.com ", password: "owner-password", name: "Owner", code: mailedCode() });
+  expect(res.status).toBe(200);
+  const made = await res.json();
+  expect(await signedIn(made.token)).toBe(true);
+  expect((await userOf("email:owner@example.com")).email_verified_at).toBeTruthy();
+  expect((await login("owner@example.com", "owner-password")).status).toBe(200);
+  // Spent: the same code makes nothing else.
+  expect((await signUpMailed({ email: "owner@example.com", password: "owner-password", code: mailedCode() })).status).toBe(400);
+});
+
+test("an address nobody can own, or a deployment with no mail, signs up with a password alone", async () => {
+  expect((await signUpMailed({ email: "qa-run@example.invalid", password: "qa-password-1" })).status).toBe(200);
+  expect((await call("/auth/signup", { method: "POST", body: { email: "dev@example.com", password: "dev-password-1" } })).status).toBe(200);
+});

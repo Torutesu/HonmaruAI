@@ -172,6 +172,40 @@ export async function verifyCode(env, { email, code, name, inviteCode, locale })
   };
 }
 
+/// Addresses nobody can own (RFC 2606 and 6761). No mail reaches them, so
+/// no one can be the person such an account was registered ahead of. Tests
+/// and the live QA scripts sign up with them.
+const UNOWNABLE = /\.(test|example|invalid|localhost)$/;
+
+/// A sign-up with a password, once the address has answered. The password is
+/// what the person will use from then on; the code proves the address is
+/// theirs before anything is made under it. A password alone used to be
+/// enough, so anyone could register someone else's address first and have
+/// keys, tokens and webhooks in place before its owner arrived. Where mail
+/// is not configured there is no code to send, and the address cannot prove
+/// anything to anyone, so a password alone still makes the account.
+export async function signupWithCode(env, { email, password, name, inviteCode, locale, code }) {
+  const address = normalize(email);
+  const domain = address.split("@")[1] || "";
+  if (!isMailConfigured(env) || UNOWNABLE.test(domain)) {
+    return signup(env, { email, password, name, inviteCode, locale });
+  }
+  // What would refuse the sign-up anyway is refused before the code is spent:
+  // a typo in the password must not cost the person their code.
+  if (!validEmail(address)) return { error: "Please enter a valid email." };
+  if (typeof password !== "string" || password.length < 8) return { error: "Password must be at least 8 characters." };
+  if (name !== undefined && name !== null && typeof name !== "string") return { error: "Name must be text." };
+  if (await env.DB.prepare("SELECT 1 FROM users WHERE email = ?1").bind(address).first()) {
+    return { error: "An account with this email already exists." };
+  }
+  if (!/^\d{6}$/.test(String(code || "").trim())) {
+    return { error: "Enter the six-digit code we sent to your email.", codeRequired: true };
+  }
+  const spent = await consumeCode(env, address, code);
+  if (spent.error) return spent;
+  return signup(env, { email: address, password, name, inviteCode, locale, emailProved: true });
+}
+
 /// Spend a code: true once for the right one, never again. Charged before it
 /// is checked, and gone after too many wrong guesses or its ten minutes.
 export async function consumeCode(env, address, code) {

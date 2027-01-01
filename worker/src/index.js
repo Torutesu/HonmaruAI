@@ -13,8 +13,8 @@ import { refreshConnectedGitDrafts } from './harness/githubDraftWatcher.js';
 import { notifyCardNow } from './notify.js';
 import { routeInstruction } from "./routing.js";
 import { toolManifest } from "./agui/tools.js";
-import { signup, login, createInvite, acceptInvite, isGitHubSession, inviteLink, peekInvite } from "./auth.js";
-import { requestCode, verifyCode } from "./otp.js";
+import { login, createInvite, acceptInvite, isGitHubSession, inviteLink, peekInvite } from "./auth.js";
+import { requestCode, verifyCode, signupWithCode } from "./otp.js";
 import { handleWellKnown } from "./wellKnown.js";
 import {
   createSession, getSession, upsertUser, upsertMembership, upsertAgent, isMember, listOrgNodes,
@@ -600,11 +600,12 @@ async function handle(request, env, url, ctx) {
       // Named fields only. Spreading the body let a caller send
       // `passwordless: true` (or `emailProved`) and get an account, and a
       // session, for an address it never proved and with no password.
-      const result = await signup(env, {
+      // The address answers first: `code` is the one `/auth/otp/request` sent.
+      const result = await signupWithCode(env, {
         email: body.email, password: body.password, name: body.name, inviteCode: body.inviteCode,
-        locale: body.locale || localeFromRequest(request),
+        locale: body.locale || localeFromRequest(request), code: body.code,
       });
-      if (result.error) return json({ message: result.error }, 400);
+      if (result.error) return json({ message: result.error, ...(result.codeRequired ? { codeRequired: true } : {}) }, result.status || 400);
       await signedIn(env, request, result.token, result.userId, "password");
       return json(result);
     }

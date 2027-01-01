@@ -1,6 +1,7 @@
 // The interface in fr: keys are the English strings (see i18n.ts).
 
 const table: Record<string, string> = {
+  'We sent a code to {email}. Enter it to finish.': 'Nous avons envoyé un code à {email}. Saisissez-le pour terminer.',
   'Fallback to Workspace AI': 'Basculer vers Workspace AI',
   'Ask me': 'Demander mon approbation',
   'Always allow': 'Toujours autoriser',
