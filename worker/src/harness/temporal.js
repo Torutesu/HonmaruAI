@@ -31,14 +31,21 @@ export function parseRfc3339(value) {
 }
 
 export function validTimeZone(value) {
-  if (typeof value !== 'string' || value.length > 100) return false;
-  try { new Intl.DateTimeFormat('en-US', { timeZone: value }).format(0); return true; }
-  catch { return false; }
+  return createCalendarDateFormatter(value) !== null;
 }
 
-export function dateInTimeZone(instant, timeZone) {
-  if (!Number.isFinite(instant) || !validTimeZone(timeZone)) return null;
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(instant);
+export function createCalendarDateFormatter(timeZone) {
+  if (typeof timeZone !== 'string' || timeZone.length > 100) return null;
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+  } catch {
+    return null;
+  }
+}
+
+export function dateInTimeZone(instant, formatter) {
+  if (!Number.isFinite(instant) || !formatter) return null;
+  const parts = formatter.formatToParts(instant);
   const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 }

@@ -790,6 +790,46 @@ test('datetime calendars group instants by the configured IANA timezone and keep
   expect(computeView(normalizeDefinition({views:[{type:'calendar',dateColumn:'day',timeZone:'America/Los_Angeles'}]},dateColumns).views[0],{columns:dateColumns},[{id:'all-day',values:{day:'2028-03-01'}}]).days[0].date).toBe('2028-03-01');
 });
 
+test('datetime calendars construct one date formatter per render', () => {
+  const table = { columns: [{ id: 'due', name: 'Due', type: 'datetime' }] };
+  const view = { type: 'calendar', dateColumn: 'due', timeZone: 'America/Los_Angeles' };
+  const rows = [
+    { id: 'epoch', values: { due: '1970-01-01T00:00:00Z' } },
+    { id: 'offset', values: { due: '1970-01-01T09:30:00+09:00' } },
+    { id: 'date-only', values: { due: '1970-01-01' } },
+  ];
+  const DateTimeFormat = Intl.DateTimeFormat;
+  const dateTimeFormat = vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(function (locale, options) {
+    return new DateTimeFormat(locale, options);
+  });
+  try {
+    const pacific = computeView(view, table, rows);
+    const utc = computeView({ ...view, timeZone: undefined }, table, rows);
+    expect(pacific.days).toEqual([{ date: '1969-12-31', rows: rows.slice(0, 2) }]);
+    expect(utc.days).toEqual([{ date: '1970-01-01', rows: rows.slice(0, 2) }]);
+    expect(pacific.undated).toEqual([rows[2]]);
+    expect(utc.undated).toEqual([rows[2]]);
+    expect(dateTimeFormat).toHaveBeenCalledTimes(2);
+  } finally {
+    dateTimeFormat.mockRestore();
+  }
+});
+
+test('datetime calendars keep legacy invalid zones undated and normalize new definitions to UTC', () => {
+  const columns = [{ id: 'due', name: 'Due', type: 'datetime' }];
+  const rows = [{ values: { due: '2028-03-01T00:30:00Z' } }];
+  for (const timeZone of ['Invalid/Zone', 'x'.repeat(101), true]) {
+    const view = { id: 'calendar', type: 'calendar', dateColumn: 'due', timeZone };
+    expect(computeView(view, { columns }, rows)).toMatchObject({ days: [], undated: rows });
+    const normalized = normalizeDefinition({ views: [view] }, columns).views[0];
+    expect(normalized.timeZone).toBe('UTC');
+    expect(computeView(normalized, { columns }, rows)).toMatchObject({
+      days: [{ date: '2028-03-01', rows }],
+      undated: [],
+    });
+  }
+});
+
 test('private apps protect their table, versions, home and MCP even from workspace admins and in Simple', async () => {
   const { app } = await (await send('POST', '/apps', mika, { orgId: ORG, template: 'crm' })).json();
   const accessPath = `/apps/${app.id}/access`;
