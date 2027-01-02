@@ -24,6 +24,7 @@
   "sessions.js": 2,
   "smitheryApps.js": 3,
   "sso.js": 7,
+  "sync.js": 1,
   "team.js": 1,
   "teammates.js": 3,
   "webhooks.js": 8,
