@@ -1083,6 +1083,16 @@ export async function listBusinesses(db, orgId, { viewer = null } = {}) {
     const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(login))));
     return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
   };
+  // Share pending keys across the rooms in this listing.
+  const keysByLogin = new Map();
+  const keyForLogin = (login) => {
+    let pending = keysByLogin.get(login);
+    if (!pending) {
+      pending = key(login);
+      keysByLogin.set(login, pending);
+    }
+    return pending;
+  };
   return Promise.all((results || []).map(async (r) => ({
     slug: r.slug, name: r.name, createdBy: r.created_by, createdAt: r.created_at,
     ...(r.is_default || r.slug === 'general' ? { isDefaultRoom: true } : {}),
@@ -1091,7 +1101,7 @@ export async function listBusinesses(db, orgId, { viewer = null } = {}) {
     ...(r.visual_version ? { visualVersion: r.visual_version } : {}),
     ...(r.managed_room ? { managed: true, memberCount: r.member_count || 0 } : {}),
     ...(r.private ? { private: true, memberCount: r.member_count || 0 } : {}),
-    ...(r.private && r.member_logins ? { memberKeys: await Promise.all(String(r.member_logins).split("\n").filter(Boolean).map(key)) } : {}),
+    ...(r.private && r.member_logins ? { memberKeys: await Promise.all(String(r.member_logins).split("\n").filter(Boolean).map(keyForLogin)) } : {}),
   })));
 }
 
