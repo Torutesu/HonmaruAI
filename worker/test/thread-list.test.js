@@ -130,6 +130,56 @@ test.each(["delete", "edit", "reply"])("sharing rejects a concurrent source %s b
   expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM channel_thread_shares WHERE org_id=?").bind(ORG).first()).n).toBe(0);
 });
 
+test("sharing looks up agent IDs by workspace and keeps historical author order", async () => {
+  const { previewThreadShare, storeThreadShare, setThreadSharePolicy } = await import("../src/threadShares.js");
+  const root = await say(toru, "Reviewed root");
+  const at = "2026-01-01T00:00:00.000Z";
+  const agent = (org, id, handle, name) => env.DB.prepare(`INSERT INTO custom_agents
+    (org_id,id,handle,name,instructions,owner_login,created_at,updated_at,deleted_at)
+    VALUES (?1,${id},?2,?3,'','toru',?4,?4,?4)`).bind(org, handle, name, at);
+  const reply = (id, author) => env.DB.prepare(`INSERT INTO channel_messages
+    (org_id,channel,id,parent_id,author_login,kind,body,created_at)
+    VALUES (?1,'b:cafe',?2,?3,${author},'ai',?2,?4)`).bind(ORG, id, root.id, at);
+  const duplicate = "'日本語'||char(0)||'tail'";
+  await env.DB.batch([
+    agent(ORG, `CAST(${duplicate} AS BLOB)`, "a-blob", "Binary retired"),
+    agent(ORG, duplicate, "z-text", "Text retired"),
+    agent(ORG, "CAST('é🙂' AS BLOB)", "blob", "Binary only"),
+    agent("other-workspace", "'foreign'", "foreign", "Other workspace"),
+    reply("reply-2", `'agent:'||${duplicate}`),
+    reply("reply-1", "'agent:é🙂'"),
+    reply("reply-0", "'agent:foreign'"),
+  ]);
+  await setThreadSharePolicy(env.DB, ORG, "6601", true, 0);
+
+  const statements = new Map();
+  const db = { prepare(sql) {
+    return { bind(...values) {
+      if (sql.includes("LEFT JOIN custom_agents a")) statements.set(sql, values);
+      return env.DB.prepare(sql).bind(...values);
+    } };
+  } };
+  const preview = await previewThreadShare(db, ORG, "b:cafe", root.id);
+  expect(preview.snapshot.messages.map(({ author, body }) => [author, body])).toEqual([
+    ["Toru", "Reviewed root"],
+    ["Binary retired", "reply-2"],
+    ["Text retired", "reply-2"],
+    ["Binary only", "reply-1"],
+    ["AI", "reply-0"],
+  ]);
+  const share = await storeThreadShare(db, { orgId: ORG, channel: "b:cafe", threadId: root.id, userId: "6601", digest: preview.digest });
+  const stored = await env.DB.prepare("SELECT snapshot,digest FROM channel_thread_shares WHERE org_id=?1 AND id=?2")
+    .bind(ORG, share.id).first();
+  expect(stored).toEqual({ snapshot: JSON.stringify(preview.snapshot), digest: preview.digest });
+
+  let indexed = 0;
+  for (const [sql, values] of statements) {
+    const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(...values).all();
+    if (results.some(({ detail }) => /SEARCH a .*\(org_id=\? AND id=\?\)/.test(detail))) indexed++;
+  }
+  expect(indexed).toBe(3);
+});
+
 test("only admins change public sharing policy and stale saves do not revoke links", async () => {
   const policyUrl = `/channels/thread-sharing?orgId=${encodeURIComponent(ORG)}`;
   expect((await (await call(policyUrl, toru)).json()).policy).toEqual({ enabled: false, version: 0 });
