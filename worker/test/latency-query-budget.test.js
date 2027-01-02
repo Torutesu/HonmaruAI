@@ -88,7 +88,9 @@ function gated({ failTombstone = false } = {}) {
     seen, release,
     prepare(sql) {
       return { bind: () => ({ first: () => {
-        seen.push(sql.includes('FROM businesses') ? 'business' : sql.includes('hx_room_access') ? 'tombstone' : sql.includes("= 'guest'") ? 'guests' : sql);
+        const guestProbe = sql.startsWith('SELECT 1 FROM memberships WHERE org_id = ?1 AND NOT (')
+          && sql.endsWith(' LIMIT 1');
+        seen.push(sql.includes('FROM businesses') ? 'business' : sql.includes('hx_room_access') ? 'tombstone' : guestProbe ? 'guests' : sql);
         if (sql.includes('FROM businesses')) return held;
         if (sql.includes('hx_room_access')) return failTombstone ? Promise.reject(new Error('down')) : Promise.resolve(null);
         return Promise.resolve(null);

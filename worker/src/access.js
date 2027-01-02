@@ -1,3 +1,5 @@
+import { nonGuestWorkspaceRoleSql } from "./auth.js";
+
 // Who may read a conversation that is not the whole workspace's.
 //
 // Three kinds of conversation have a closed door:
@@ -57,20 +59,17 @@ export async function isGuest(db, orgId, githubId) {
   return String(row?.role || "").trim().toLowerCase() === "guest";
 }
 
-/// Whether the workspace has any guest at all — when it has none, a public
-/// channel is simply everybody's and costs nothing to check. A read that
-/// fails answers "yes": the careful path (who exactly may read it) is right
-/// either way, and "no guests" would let a guest read every public channel.
+/// Whether public Rooms need a named audience. Guests and unrecognized
+/// roles require a Room seat. A failed read takes the named audience path.
 export async function hasGuests(db, orgId) {
-  return Boolean(await db.prepare("SELECT 1 FROM memberships WHERE org_id = ?1 AND LOWER(TRIM(COALESCE(role, ''))) = 'guest' LIMIT 1").bind(orgId).first().catch(() => ({ failed: true })));
+  return Boolean(await db.prepare(`SELECT 1 FROM memberships WHERE org_id = ?1 AND NOT (${nonGuestWorkspaceRoleSql("role")}) LIMIT 1`).bind(orgId).first().catch(() => ({ failed: true })));
 }
 
-/// Everyone who can read a public channel in a workspace with guests: every
-/// member who is not a guest, and the guests let into it.
+/// Public Rooms admit recognized non-guest roles and people with a Room seat.
 export async function publicAudience(db, orgId, key) {
   const { results } = await db.prepare(
     `SELECT u.login FROM memberships m JOIN users u ON u.github_id = m.user_github_id
-      WHERE m.org_id = ?1 AND (LOWER(TRIM(COALESCE(m.role, ''))) != 'guest' OR EXISTS (
+      WHERE m.org_id = ?1 AND ((${nonGuestWorkspaceRoleSql("m.role")}) OR EXISTS (
         SELECT 1 FROM conversation_members c WHERE c.org_id = ?1 AND c.channel = ?2 AND c.login = u.login))
       ORDER BY m.created_at, u.login`
   ).bind(orgId, key).all();
@@ -175,7 +174,7 @@ export async function liveChannelReaders(db, orgId, key, logins) {
       AND NOT EXISTS (SELECT 1 FROM hx_room_access r WHERE r.org_id = ?1 AND r.channel = ?2 AND r.deleted_at IS NOT NULL)
       AND (
         EXISTS (SELECT 1 FROM conversation_members c WHERE c.org_id = ?1 AND c.channel = ?2 AND c.login = u.login)
-        OR (?4 IS NOT NULL AND COALESCE(b.private, 0) = 0 AND LOWER(TRIM(COALESCE(m.role, ''))) != 'guest')
+        OR (?4 IS NOT NULL AND COALESCE(b.private, 0) = 0 AND ${nonGuestWorkspaceRoleSql("m.role")})
       )
     )
   `).bind(orgId, key, JSON.stringify(candidates), room, direct ? 1 : 0).all();

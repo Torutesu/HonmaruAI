@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import {currentSkillPolicy} from './skillPolicyProof.js';
 import {annotationProofRequiresIp} from './appReplyRequestProof.js';
 import {requestContext} from '../requestContext.js';
@@ -7,6 +8,8 @@ import { appConversation } from './appConversations.js';
 import { visibleAppNotifications,readAppActivity } from './appActivity.js';
 import { mayUseApp } from './resourceAccess.js';
 import { mayUseConversation } from './conversationAccess.js';
+import { conversationReadAuthority } from './conversationWriteAuthority.js';
+import { businessSlug } from '../db.js';
 import { listMembers } from '../team.js';
 import { mentionTokens, resolveMentions } from '../threads.js';
 import { getMessage, listThread, viewOf } from '../channels.js';
@@ -19,6 +22,81 @@ import { queueAppNotificationPush } from '../pushes.js';
 
 const scopeOf = input => ({ tableId: input.tableId || '', rowId: input.rowId || '' });
 const error = (message, status=400) => ({error:message,status});
+const SOURCE_ROOM_BATCH_SIZE = 32;
+const SOURCE_PREVIEW_LENGTH = 120;
+
+function isCanonicalBusinessRoom(channel) {
+  if (!channel.startsWith('b:')) return false;
+  const slug = channel.slice(2);
+  return businessSlug(slug) === slug;
+}
+
+// Check that this app still links the room and the creator can still read it.
+const sourceRoomAllowed = (channel, businessOnly) => `EXISTS (
+  SELECT 1 FROM hx_app_links link
+  JOIN hx_apps app ON app.org_id=link.org_id AND app.id=link.app_id
+  WHERE link.org_id=?1 AND link.app_id=?2 AND link.channel=${channel}
+    AND app.created_by=?3 AND app.deleted_at IS NULL
+    AND ${conversationReadAuthority('?1', 'link.channel', '?3', businessOnly)}
+)`;
+
+// SQLite text slicing stops at an embedded NUL. For that case use a bounded
+// UTF-8 prefix. Four bytes per code point cover the existing JS preview slice.
+const earlyNul = `instr(body,char(0)) BETWEEN 1 AND ${SOURCE_PREVIEW_LENGTH}`;
+const sourceRoomQuery = businessOnly => `SELECT id,created_at AS createdAt,
+    CASE WHEN NOT (${earlyNul}) THEN substr(body,1,${SOURCE_PREVIEW_LENGTH}) END AS body,
+    CASE WHEN ${earlyNul} THEN hex(substr(CAST(body AS BLOB),1,${4 * SOURCE_PREVIEW_LENGTH})) END AS bodyHex
+  FROM channel_messages
+  WHERE org_id=?1 AND channel=(SELECT ?4 WHERE ${sourceRoomAllowed('?4', businessOnly)})
+    AND parent_id IS NULL AND deleted_at IS NULL
+  ORDER BY created_at DESC LIMIT 30`;
+
+function sourceReadRows(result) {
+  if (result?.success !== true || !Array.isArray(result.results)) throw new Error('Unable to read app conversation sources.');
+  return result.results;
+}
+
+function sourcePreviewRows(result, channel) {
+  return sourceReadRows(result).map(({id, body, bodyHex, createdAt}) => ({
+    id, body: (bodyHex === null ? body : Buffer.from(bodyHex, 'hex').toString('utf8')).slice(0, SOURCE_PREVIEW_LENGTH),
+    createdAt, channel,
+  }));
+}
+
+async function sourceCandidates(db, orgId, appId, userId) {
+  const scope = [orgId, appId, String(userId)];
+  const links = sourceReadRows(await db.prepare('SELECT channel FROM hx_app_links WHERE org_id=? AND app_id=?').bind(orgId,appId).all());
+  const channels = links.map(({channel}) => channel).filter(channel => typeof channel === 'string' && channel);
+  const business = channels.filter(isCanonicalBusinessRoom);
+  const other = channels.filter(channel => !channel.startsWith('b:'));
+  const byRoom = new Map();
+  const readOther = sourceRoomQuery(false);
+  for (const channel of other) {
+    if (await mayUseConversation(db, orgId, userId, channel)) {
+      byRoom.set(channel, sourcePreviewRows(await db.prepare(readOther).bind(...scope, channel).all(), channel));
+    }
+  }
+  const readBusiness = sourceRoomQuery(true);
+  for (let offset = 0; offset < business.length; offset += SOURCE_ROOM_BATCH_SIZE) {
+    const batch = business.slice(offset, offset + SOURCE_ROOM_BATCH_SIZE);
+    const reads = await db.batch(batch.map(channel => db.prepare(readBusiness).bind(...scope, channel)));
+    if (!Array.isArray(reads) || reads.length !== batch.length) throw new Error('Incomplete app conversation source batch.');
+    for (const [index, channel] of batch.entries()) byRoom.set(channel, sourcePreviewRows(reads[index], channel));
+  }
+  const contributing = channels.filter(channel => byRoom.get(channel)?.length);
+  if (!contributing.length) return [];
+  const hasOtherCandidates = other.some(channel => byRoom.get(channel)?.length);
+  if (business.length <= SOURCE_ROOM_BATCH_SIZE && !hasOtherCandidates) {
+    return contributing.flatMap(channel => byRoom.get(channel));
+  }
+  // Recheck every contributing room and link in one current snapshot after
+  // multiple reads. Earlier batches may have outlived a grant.
+  const allowed = sourceReadRows(await db.prepare(`SELECT rooms.value AS channel FROM json_each(?4) rooms
+    WHERE ${sourceRoomAllowed('rooms.value', !hasOtherCandidates)}`).bind(...scope, JSON.stringify(contributing)).all());
+  const visible = new Set(allowed.map(({channel}) => channel));
+  return contributing.flatMap(channel => visible.has(channel) ? byRoom.get(channel) : []);
+}
+
 /// Deliver only a cache-invalidation signal, and only to people who can read
 /// this exact App/record scope at the time of the write.
 export async function announceAppActivityChanged(db,env,orgId,appId,scope={},members=null){
@@ -47,14 +125,7 @@ export async function conversationSource(db, orgId, user, appId, input, write=fa
   if(source.thread_id!==root.id)return error('This app already has a source thread.',409);
   return {ok:true};
  }
- const {results:links}=await db.prepare('SELECT channel FROM hx_app_links WHERE org_id=? AND app_id=?').bind(orgId,appId).all();
- const candidates=[];
- if(String(app.created_by)===String(user.github_id))for(const link of links){
-  if(!await mayUseConversation(db,orgId,user.github_id,link.channel))continue;
-  const {results}=await db.prepare('SELECT id,body,created_at AS createdAt FROM channel_messages WHERE org_id=? AND channel=? AND parent_id IS NULL AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 30').bind(orgId,link.channel).all();
-  candidates.push(...results.map(m=>({...m,body:m.body.slice(0,120),channel:link.channel})));
- }
- return {candidates};
+ return {candidates:String(app.created_by)===String(user.github_id)?await sourceCandidates(db,orgId,appId,user.github_id):[]};
 }
 export async function sourceFor(db,orgId,user,appId){
  const source=await db.prepare('SELECT channel,thread_id AS threadId FROM hx_app_conversation_sources WHERE org_id=? AND app_id=?').bind(orgId,appId).first();
