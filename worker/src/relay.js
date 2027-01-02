@@ -248,8 +248,10 @@ export class OrgRelay {
               const room = await this.db.prepare("SELECT 1 FROM businesses WHERE org_id=?1 AND 'b:'||slug=?2 AND archived_at IS NULL").bind(orgId,channel).first();
               if (!room || !await resolveChannel(this.db,orgId,{login:d.to},channel)) continue;
             } catch { continue; }
+            this.sendNamedRoomEvent(orgId, d.to, d.event);
+          } else {
+            this.sendTo(orgId, d.to, d.event);
           }
-          this.sendTo(orgId, d.to, d.event);
         }
       }
       return new Response(JSON.stringify({ announced: events.length }), {
@@ -450,12 +452,25 @@ export class OrgRelay {
       // in one snapshot and send to those sockets without yielding again.
       const readers = new Set(await liveChannelReaders(this.db, orgId, channel, [...logins]));
       if (!readers.size) return;
+      if (to !== null && channel.startsWith("b:")) {
+        if (readers.has(to)) this.sendNamedRoomEvent(orgId, to, event);
+        return;
+      }
       const text = JSON.stringify(event);
       for (const ws of this.state.getWebSockets()) {
         const att = ws.deserializeAttachment();
         if (OrgRelay.listening(att, orgId) && readers.has(att.userId)) OrgRelay.deliver(ws, text);
       }
     } catch { /* an unreadable audience gets no event */ }
+  }
+
+  sendNamedRoomEvent(orgId, userId, event) {
+    const text = JSON.stringify(event);
+    for (const ws of this.state.getWebSockets()) {
+      let att;
+      try { att = ws.deserializeAttachment(); } catch { continue; }
+      if (OrgRelay.listening(att, orgId) && att.userId === userId) OrgRelay.deliver(ws, text);
+    }
   }
 
   sendTo(orgId, userId, obj) {

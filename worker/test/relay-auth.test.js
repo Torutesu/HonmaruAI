@@ -2,6 +2,8 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { fetchMock } from "./helpers/fetch-mock.js";
 import { beforeEach, expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
+import { EVENTS_PATH } from "../src/announce.js";
+import { OrgRelay } from "../src/relay.js";
 import { open, collect, joined, message, until } from "./helpers.js";
 
 // The relay is the product's trust boundary: it holds every decision the
@@ -65,6 +67,131 @@ test('a queued private-room delivery is rejected after membership removal at the
   await announceTo(env,ORG,[{to:'alice',event:{type:'CUSTOM',name:'test_barrier',value:{done:true}}}]);
   await message(alice.messages,m=>m.name==='test_barrier');
   expect(alice.messages.some(m=>m.value?.message?.body==='After departure')).toBe(false);
+});
+
+const namedRoom = "b:named-live-room";
+
+function namedMessage(to, id, { channel = namedRoom, inboxScoped = false } = {}) {
+  return {
+    to, channel,
+    event: { type: "CUSTOM", name: "channel_message", value: { message: { id, channel }, inboxScoped } },
+  };
+}
+
+function namedInbox(to, id) {
+  return { to, channel: namedRoom, event: { type: "CUSTOM", name: "channel_inbox_changed", value: { id } } };
+}
+
+function deliverySocket(userId, { orgId = ORG, authed = true, readyState = WebSocket.OPEN, guest = false, onSend } = {}) {
+  const received = [];
+  return {
+    readyState, received,
+    deserializeAttachment: () => ({ userId, orgId, authed, guest }),
+    send(text) {
+      const { value } = JSON.parse(text);
+      const id = value.message?.id ?? value.id;
+      received.push(id);
+      onSend?.(id);
+    },
+  };
+}
+
+function namedDeliveryFixture(sockets, db = env.DB) {
+  const relay = new OrgRelay({ getWebSockets: () => [...sockets] }, { ...env, DB: db });
+  return {
+    async deliver(deliveries) {
+      const response = await relay.fetch(new Request(`https://relay.internal${EVENTS_PATH}?orgId=${encodeURIComponent(ORG)}`, {
+        method: "POST", body: JSON.stringify({ deliveries }),
+      }));
+      expect(response.status).toBe(200);
+    },
+  };
+}
+
+test("named room delivery reaches a recipient who joins during the access read", async () => {
+  const { upsertBusiness } = await import("../src/db.js");
+  await upsertBusiness(env.DB, ORG, { name: "Named live room", createdBy: "2001" });
+
+  const joined = deliverySocket("alice");
+  const sockets = [
+    deliverySocket("alice", { readyState: WebSocket.CLOSED }),
+    deliverySocket("alice", { orgId: "other/workspace" }),
+    deliverySocket("alice", { authed: false }),
+    deliverySocket("bob"),
+  ];
+  const db = {
+    prepare(sql) {
+      if (sql.includes("FROM json_each(?3) AS candidate")) queueMicrotask(() => sockets.push(joined));
+      return env.DB.prepare(sql);
+    },
+  };
+  const { deliver } = namedDeliveryFixture(sockets, db);
+  await deliver([namedMessage("alice", "scoped", { inboxScoped: true })]);
+
+  expect(joined.received).toEqual(["scoped"]);
+  expect(sockets.filter(socket => socket !== joined).flatMap(socket => socket.received)).toEqual([]);
+});
+
+test("named room delivery rechecks sockets per recipient and sends ordered events to every eligible device", async () => {
+  const { upsertBusiness, upsertMembership } = await import("../src/db.js");
+  await upsertBusiness(env.DB, ORG, { name: "Named live room", createdBy: "2001" });
+  await env.DB.prepare("UPDATE businesses SET private=1 WHERE org_id=?1 AND slug='named-live-room'").bind(ORG).run();
+  await upsertMembership(env.DB, ORG, "2003", "guest");
+  await env.DB.prepare(`INSERT INTO conversation_members(org_id,channel,login,added_at)
+    VALUES (?1,?2,'bob','now'),(?1,?2,'mallory','now')`).bind(ORG, namedRoom).run();
+
+  const guest = deliverySocket("mallory", { guest: true });
+  const denied = deliverySocket("alice");
+  const staleGuest = deliverySocket("mallory", { guest: true, authed: false, readyState: WebSocket.CLOSED });
+  const departed = deliverySocket("departed");
+  const laptop = deliverySocket("bob");
+  const phone = deliverySocket("bob", { onSend(id) {
+    if (id !== "first") return;
+    departed.readyState = WebSocket.CLOSED;
+    sockets.push(guest);
+  } });
+  const sockets = [phone, laptop, denied, staleGuest, departed];
+  const { deliver } = namedDeliveryFixture(sockets);
+
+  await deliver([
+    namedInbox("offline", "initially-offline"),
+    namedMessage("bob", "first"),
+    namedMessage("mallory", "joined", { inboxScoped: true }),
+    namedInbox("departed", "closed"),
+    namedInbox("bob", "second"),
+    namedMessage("alice", "denied"),
+    namedInbox("alice", "denied-inbox"),
+    namedMessage("bob", "third", { channel: "dm:alice|bob" }),
+  ]);
+
+  expect(phone.received).toEqual(["first", "second", "third"]);
+  expect(laptop.received).toEqual(phone.received);
+  expect(guest.received).toEqual(["joined"]);
+  expect(staleGuest.received).toEqual([]);
+  expect(departed.received).toEqual([]);
+  expect(denied.received).toEqual([]);
+});
+
+test("named room delivery skips a socket with an unreadable attachment", async () => {
+  const { upsertBusiness } = await import("../src/db.js");
+  await upsertBusiness(env.DB, ORG, { name: "Named live room", createdBy: "2001" });
+
+  const broken = deliverySocket("alice");
+  broken.deserializeAttachment = () => { throw new Error("Unreadable attachment"); };
+  const phone = deliverySocket("bob");
+  const laptop = deliverySocket("bob");
+  const { deliver } = namedDeliveryFixture([broken, phone, laptop]);
+
+  await deliver([
+    namedMessage("alice", "denied"),
+    namedMessage("bob", "ordinary"),
+    namedMessage("bob", "scoped", { inboxScoped: true }),
+    namedInbox("bob", "inbox"),
+  ]);
+
+  expect(broken.received).toEqual([]);
+  expect(phone.received).toEqual(["ordinary", "scoped", "inbox"]);
+  expect(laptop.received).toEqual(phone.received);
 });
 
 /// A socket that tried to join and was turned away. Returns the refusal.
