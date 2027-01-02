@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { fetchMock } from "./helpers/fetch-mock.js";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import { readAlready, recipientsOf, sendDuePushes } from "../src/pushes.js";
 import { runMinuteJobs } from "../src/later.js";
@@ -82,6 +82,41 @@ test("a reminder reaches the phone, not only an open app", async () => {
   fetchMock.get("https://api.push.apple.com").intercept({ path: `/3/device/${"a".repeat(64)}`, method: "POST" }).reply(200, {});
   const out = await runMinuteJobs(withApns);
   expect(out.reminded).toBe(1);
+});
+
+test("a Later reminder reaches its phone while a chat push is still waiting", async () => {
+  const { registerDevice } = await import("../src/db.js");
+  await registerDevice(env.DB, { deviceToken: "b".repeat(64), githubId: "9902", login: "ben" });
+  await say("chat", { author: "ann", channel: "dm:ann|ben" });
+  await env.DB.prepare("INSERT INTO push_queue (org_id, login, message_id, reason, created_at, due_at) VALUES (?1, 'ben', 'chat', 'direct', ?2, ?2)").bind(ORG, ago(60_000)).run();
+  await say("saved");
+  await env.DB.prepare("INSERT INTO saved_items (id, org_id, login, message_id, channel, remind_at, created_at) VALUES ('s1', ?1, 'ann', 'saved', 'b:general', ?2, ?2)").bind(ORG, ago(60_000)).run();
+
+  const chatReply = Promise.withResolvers();
+  let chatStarted = false;
+  let reminderPushed = false;
+  const apns = fetchMock.get("https://api.push.apple.com");
+  apns.intercept({ path: `/3/device/${"b".repeat(64)}`, method: "POST" }).reply(async () => {
+    chatStarted = true;
+    await chatReply.promise;
+    return { statusCode: 200, data: {} };
+  });
+  apns.intercept({ path: `/3/device/${"a".repeat(64)}`, method: "POST" }).reply(() => {
+    reminderPushed = true;
+    return { statusCode: 200, data: {} };
+  });
+
+  let finished = false;
+  const tick = runMinuteJobs(withApns).finally(() => { finished = true; });
+  try {
+    await vi.waitFor(() => expect(chatStarted).toBe(true));
+    await vi.waitFor(() => expect(reminderPushed).toBe(true));
+    expect(finished).toBe(false);
+  } finally {
+    chatReply.resolve();
+    await tick;
+  }
+  expect(await tick).toEqual({ sent: 0, reminded: 1 });
 });
 
 // "All new posts" was stored as no setting at all, so choosing it changed

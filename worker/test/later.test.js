@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { fetchMock } from "./helpers/fetch-mock.js";
-import { beforeEach, afterEach, expect, test } from "vitest";
+import { beforeEach, afterEach, expect, test, vi } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
 import { runMinuteJobs } from "../src/later.js";
@@ -121,6 +121,40 @@ test("Later keeps a message for you, and a reminder brings it back as a card", a
   expect((await del("/channels/later", mika, { orgId: ORG, id: items[0].id })).status).toBe(200);
   items = (await (await get(`/channels/later?${q({ orgId: ORG })}`, mika)).json()).items;
   expect(items).toHaveLength(0);
+});
+
+test.each([false, true])("the minute waits for a pending broadcast with reminder read failure=%s", async (failReminder) => {
+  const m = await say(toru, "Order more oat milk before Friday");
+  const dueAt = new Date(Date.now() + 60 * 60000).toISOString();
+  await post("/channels/later", mika, { orgId: ORG, channel: "b:cafe", messageId: m.id, remindAt: dueAt });
+  await post("/channels/messages", toru, { orgId: ORG, channel: "b:cafe", body: "Morning all", sendAt: dueAt });
+
+  const releaseBroadcast = Promise.withResolvers();
+  let broadcastStarted = false;
+  let finished = false;
+  const tick = runMinuteJobs(failReminder ? failing(/SELECT s\.\*, m\.body/) : env, {
+    now: new Date(Date.now() + 61 * 60000),
+    broadcast: async () => {
+      broadcastStarted = true;
+      await releaseBroadcast.promise;
+    },
+  }).finally(() => { finished = true; });
+  const outcome = failReminder
+    ? expect(tick).rejects.toThrow("D1 hiccup")
+    : expect(tick).resolves.toEqual({ sent: 1, reminded: 1 });
+  try {
+    await vi.waitFor(() => expect(broadcastStarted).toBe(true));
+    if (!failReminder) {
+      await vi.waitFor(async () => {
+        const row = await env.DB.prepare("SELECT reminded_at FROM saved_items WHERE org_id = ?1").bind(ORG).first();
+        expect(row.reminded_at).toBeTruthy();
+      });
+    }
+    expect(finished).toBe(false);
+  } finally {
+    releaseBroadcast.resolve();
+    await outcome;
+  }
 });
 
 test("a reminder brings a message back only to someone who may still read it", async () => {
