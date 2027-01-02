@@ -1056,7 +1056,7 @@ export function businessSlug(name) {
 /// card, the AI suggesting, a broadcast to the whole room — public ones only:
 /// a private channel is never somewhere a stranger's card lands or a name
 /// the room is told.
-export async function listBusinesses(db, orgId, { viewer = null } = {}) {
+export async function listBusinesses(db, orgId, { viewer = null, memberKeysByLogin = new Map() } = {}) {
   const { results } = await db
     .prepare(
       `SELECT b.slug, b.name, b.created_by, b.created_at, b.private, b.is_default, b.fixed_membership, p.channel AS managed_room,
@@ -1083,13 +1083,11 @@ export async function listBusinesses(db, orgId, { viewer = null } = {}) {
     const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(login))));
     return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
   };
-  // Share pending keys across the rooms in this listing.
-  const keysByLogin = new Map();
   const keyForLogin = (login) => {
-    let pending = keysByLogin.get(login);
+    let pending = memberKeysByLogin.get(login);
     if (!pending) {
       pending = key(login);
-      keysByLogin.set(login, pending);
+      memberKeysByLogin.set(login, pending);
     }
     return pending;
   };
