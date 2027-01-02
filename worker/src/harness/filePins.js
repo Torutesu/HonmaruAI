@@ -1,3 +1,4 @@
+import {fileScopeAuthority} from './fileAuthority.js';
 import {listWorkspaceFiles} from './fileList.js';
 
 async function visiblePinnedFile(db,orgId,userId,fileId){
@@ -9,12 +10,26 @@ async function visiblePinnedFile(db,orgId,userId,fileId){
 // File pins belong to one member. Recheck the current file ACL on every read;
 // a stored pin never grants access to a Room or file.
 export async function filePins(db,orgId,userId){
- const {results=[]}=await db.prepare('SELECT file_id FROM hx_file_pins WHERE org_id=?1 AND user_id=?2 ORDER BY created_at,file_id').bind(orgId,String(userId)).all();
- const pins=[];
- for(const row of results){
-  const file=await visiblePinnedFile(db,orgId,userId,row.file_id);
-  if(file)pins.push(file);
- }
+ // Drive lookups from the member's pins so the planner cannot start by scanning workspace files.
+ const {results=[]}=await db.prepare(`
+  SELECT f.id,f.scope,f.path,COALESCE(o.source,'unknown') AS origin,
+   CASE WHEN EXISTS(SELECT 1 FROM users author WHERE author.github_id=f.created_by)
+    THEN f.created_by ELSE 'deleted-user' END AS created_by,
+   f.created_at,f.updated_at,f.current_version,v.content_type,v.size
+  FROM hx_file_pins pin
+  CROSS JOIN hx_workspace_files f ON f.org_id=pin.org_id AND f.id=pin.file_id
+  CROSS JOIN hx_workspace_file_versions v ON v.org_id=f.org_id AND v.file_id=f.id AND v.version=f.current_version
+  LEFT JOIN hx_workspace_file_origins o ON o.org_id=f.org_id AND o.file_id=f.id
+  WHERE pin.org_id=?1 AND pin.user_id=?2 AND ${fileScopeAuthority('f.org_id','f.scope','?2')}
+   AND v.kind='content'
+   AND NOT EXISTS(SELECT 1 FROM hx_workspace_file_purges p WHERE p.org_id=v.org_id AND p.file_id=v.file_id AND p.version=v.version)
+  ORDER BY pin.created_at,pin.file_id
+ `).bind(orgId,String(userId)).all();
+ const pins=results.map(row=>({
+  id:row.id,scope:row.scope,path:row.path,origin:row.origin,createdBy:row.created_by,
+  createdAt:row.created_at,updatedAt:row.updated_at,version:row.current_version,
+  deleted:false,contentType:row.content_type,size:row.size,
+ }));
  return {pins};
 }
 
