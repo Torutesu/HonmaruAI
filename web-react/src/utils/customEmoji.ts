@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 
 // The workspace's own emoji, for whatever draws a message or a reaction.
 //
@@ -48,8 +48,12 @@ export async function loadCustomEmoji(httpBase: string, sessionToken: string, or
 /// The picture for `:name:` (with or without its colons), if this
 /// workspace has one and it loads.
 export function customEmojiUrl(name: string): string | null {
-  const url = current.byName.get(name.replace(/^:|:$/g, '')) || null
-  return url && !current.missing.has(url) ? url : null
+  return emojiUrl(current, name)
+}
+
+function emojiUrl(catalog: typeof current, name: string): string | null {
+  const url = catalog.byName.get(name.replace(/^:|:$/g, '')) || null
+  return url && !catalog.missing.has(url) ? url : null
 }
 
 /// A picture would not load: removed by somebody else, or replaced under the
@@ -82,6 +86,13 @@ const snapshot = () => current
 /// Re-render when the list changes.
 export function useCustomEmoji(): CustomEmoji[] {
   return useSyncExternalStore(subscribe, snapshot, snapshot).list
+}
+
+// Bind the lookup to the snapshot so a memoized message also sees failed
+// images and an empty catalog when the reader changes workspaces.
+export function useCustomEmojiLookup(orgId: string): typeof customEmojiUrl {
+  const catalog = useSyncExternalStore(subscribe, snapshot, snapshot)
+  return useCallback((name: string) => catalog.orgId === orgId ? emojiUrl(catalog, name) : null, [catalog, orgId])
 }
 
 export const CUSTOM_EMOJI = /^:([a-z0-9_+-]{1,30}):$/

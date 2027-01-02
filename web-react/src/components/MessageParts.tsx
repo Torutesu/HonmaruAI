@@ -792,7 +792,16 @@ export type MentionLook = string | { className: string; ref?: string | null }
 
 /// Slack's formatting, read back: *bold*, _italic_, ~strike~, `code`,
 /// ```blocks```, "> " quotes, "- " and "1. " lists — plus links and @names.
-export function renderRich(text: string, mentionClass: (name: string) => MentionLook): React.ReactNode {
+export const RichMessageText = React.memo(function RichMessageText({ text, mentionClass, emojiUrl }: {
+  text: string
+  mentionClass: (name: string) => MentionLook
+  emojiUrl: typeof customEmojiUrl
+}) {
+  return <>{renderRich(text, mentionClass, emojiUrl)}</>
+})
+
+export function renderRich(text: string, mentionClass: (name: string) => MentionLook, emojiUrl = customEmojiUrl): React.ReactNode {
+  const renderLine = (line: string) => inline(line, mentionClass, emojiUrl)
   const out: React.ReactNode[] = []
   const parts = text.split(/```/)
   parts.forEach((chunk, ci) => {
@@ -825,7 +834,7 @@ export function renderRich(text: string, mentionClass: (name: string) => Mention
       if (q) {
         flushList(key)
         if (quote.length) quote.push(<br key={`qbr-${key}`} />)
-        quote.push(<React.Fragment key={key}>{inline(q[1], mentionClass)}</React.Fragment>)
+        quote.push(<React.Fragment key={key}>{renderLine(q[1])}</React.Fragment>)
         return
       }
       flushQuote(key)
@@ -836,8 +845,8 @@ export function renderRich(text: string, mentionClass: (name: string) => Mention
       if (heading || subtext) {
         flushList(key)
         out.push(heading
-          ? <div key={key} className={`slk-h slk-h${heading[1].length}`} role="heading" aria-level={heading[1].length + 2}>{inline(heading[2], mentionClass)}</div>
-          : <div key={key} className="slk-subtext">{inline(subtext![1], mentionClass)}</div>)
+          ? <div key={key} className={`slk-h slk-h${heading[1].length}`} role="heading" aria-level={heading[1].length + 2}>{renderLine(heading[2])}</div>
+          : <div key={key} className="slk-subtext">{renderLine(subtext![1])}</div>)
         afterBlock = true
         return
       }
@@ -846,17 +855,17 @@ export function renderRich(text: string, mentionClass: (name: string) => Mention
       if (bullet && !/^\*[^*]+\*/.test(line.trim())) {
         if (list.length && ordered) flushList(key)
         ordered = false
-        list.push(<li key={key}>{inline(bullet[1], mentionClass)}</li>); return
+        list.push(<li key={key}>{renderLine(bullet[1])}</li>); return
       }
       if (number) {
         if (list.length && !ordered) flushList(key)
         ordered = true
-        list.push(<li key={key} value={Number(number[1])}>{inline(number[2], mentionClass)}</li>); return
+        list.push(<li key={key} value={Number(number[1])}>{renderLine(number[2])}</li>); return
       }
       flushList(key)
-      if (afterBlock) { afterBlock = false; out.push(<React.Fragment key={key}>{inline(line, mentionClass)}</React.Fragment>); return }
+      if (afterBlock) { afterBlock = false; out.push(<React.Fragment key={key}>{renderLine(line)}</React.Fragment>); return }
       if (li > 0 || (ci > 0 && line)) out.push(<br key={`br-${key}`} />)
-      out.push(<React.Fragment key={key}>{inline(line, mentionClass)}</React.Fragment>)
+      out.push(<React.Fragment key={key}>{renderLine(line)}</React.Fragment>)
     })
     flush(`end-${ci}`)
   })
@@ -964,7 +973,7 @@ function JamAudio({ link }: { link: string }) {
 
 /// `nested`: the words inside a *bold* or an _italic_, which are never a
 /// line of their own however few emoji they are.
-function inline(line: string, mentionClass: (name: string) => MentionLook, nested = false): React.ReactNode[] {
+function inline(line: string, mentionClass: (name: string) => MentionLook, emojiUrl: typeof customEmojiUrl, nested = false): React.ReactNode[] {
   // Doubled marks (Discord's ||spoiler||, __underline__, ~~strike~~) come
   // before their single forms so "__a__" is not read as "_" + "_a_" + "_".
   const tokens: string[] = []
@@ -982,7 +991,7 @@ function inline(line: string, mentionClass: (name: string) => MentionLook, neste
   tokens.push(line.slice(from))
   // A line that is nothing but emoji — characters, or this workspace's own
   // — draws them large.
-  const onlyEmoji = !nested && isEmojiOnly(line, (token) => Boolean(customEmojiUrl(token)))
+  const onlyEmoji = !nested && isEmojiOnly(line, (token) => Boolean(emojiUrl(token)))
   return tokens.map((part, i) => {
     if (!part) return null
     const workflowLink=parseWorkflowLink(part)
@@ -997,7 +1006,7 @@ function inline(line: string, mentionClass: (name: string) => MentionLook, neste
     }
     if (/^`[^`]+`$/.test(part)) return <code key={i} className="slk-code">{part.slice(1, -1)}</code>
     if (CUSTOM_EMOJI.test(part)) {
-      const url = customEmojiUrl(part)
+      const url = emojiUrl(part)
       // Recovered as a reaction's is: the list read again, a replaced
       // picture drawn at its new address, a gone one as its name.
       if (url) return <img key={i} className={`slk-custom-emoji${onlyEmoji ? ' big' : ''}`} src={url} alt={part} title={part} draggable={false} onError={() => void customEmojiFailed(url)} />
@@ -1013,13 +1022,13 @@ function inline(line: string, mentionClass: (name: string) => MentionLook, neste
         ? <span key={i} role="button" tabIndex={0} className={`${className} link`} data-mention-ref={ref} aria-haspopup="dialog">{part}</span>
         : <span key={i} className={className}>{part}</span>
     }
-    if (/^\|\|[^|]+\|\|$/.test(part)) return <Spoiler key={i}>{inline(part.slice(2, -2), mentionClass, true)}</Spoiler>
-    if (/^\*\*[^*]+\*\*$/.test(part)) return <b key={i}>{inline(part.slice(2, -2), mentionClass, true)}</b>
-    if (/^\*[^*]+\*$/.test(part)) return <b key={i}>{inline(part.slice(1, -1), mentionClass, true)}</b>
-    if (/^__[^_]+__$/.test(part)) return <u key={i}>{inline(part.slice(2, -2), mentionClass, true)}</u>
-    if (/^_[^_]+_$/.test(part)) return <i key={i}>{inline(part.slice(1, -1), mentionClass, true)}</i>
-    if (/^~~[^~]+~~$/.test(part)) return <s key={i}>{inline(part.slice(2, -2), mentionClass, true)}</s>
-    if (/^~[^~]+~$/.test(part)) return <s key={i}>{inline(part.slice(1, -1), mentionClass, true)}</s>
+    if (/^\|\|[^|]+\|\|$/.test(part)) return <Spoiler key={i}>{inline(part.slice(2, -2), mentionClass, emojiUrl, true)}</Spoiler>
+    if (/^\*\*[^*]+\*\*$/.test(part)) return <b key={i}>{inline(part.slice(2, -2), mentionClass, emojiUrl, true)}</b>
+    if (/^\*[^*]+\*$/.test(part)) return <b key={i}>{inline(part.slice(1, -1), mentionClass, emojiUrl, true)}</b>
+    if (/^__[^_]+__$/.test(part)) return <u key={i}>{inline(part.slice(2, -2), mentionClass, emojiUrl, true)}</u>
+    if (/^_[^_]+_$/.test(part)) return <i key={i}>{inline(part.slice(1, -1), mentionClass, emojiUrl, true)}</i>
+    if (/^~~[^~]+~~$/.test(part)) return <s key={i}>{inline(part.slice(2, -2), mentionClass, emojiUrl, true)}</s>
+    if (/^~[^~]+~$/.test(part)) return <s key={i}>{inline(part.slice(1, -1), mentionClass, emojiUrl, true)}</s>
     if (onlyEmoji && part.trim()) return <span key={i} className="slk-emoji big">{part}</span>
     return <React.Fragment key={i}>{part}</React.Fragment>
   })
