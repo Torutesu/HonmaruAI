@@ -42,7 +42,7 @@ async function setup(orgs=[{id:'org'}]) {
   vi.stubGlobal('navigator',{onLine:true})
   vi.stubGlobal('window',{addEventListener:add,removeEventListener:remove,dispatchEvent:(event:Event)=>{for(const fn of listeners.get(event.type)||[])fn(event);return !event.defaultPrevented},confirm,location:{href:''}})
   vi.stubGlobal('document',{addEventListener:add,removeEventListener:remove,visibilityState:'visible'})
-  vi.stubGlobal('fetch',vi.fn(async (url:string)=>({ok:true,status:200,json:async()=>url.endsWith('/me')?{login:'reader',orgs}:{}})))
+  vi.stubGlobal('fetch',vi.fn(async (url:string)=>({ok:true,status:200,json:async()=>new URL(url).pathname==='/me'?{login:'reader',orgs}:{}})))
   let tree!:ReturnType<typeof create>
   await act(async()=>{tree=create(<App/>);await Promise.resolve();await Promise.resolve();await Promise.resolve()})
   return {tree,values,confirm,location,fire:(type:string,event:any)=>{for(const fn of listeners.get(type)||[])fn(event)}}

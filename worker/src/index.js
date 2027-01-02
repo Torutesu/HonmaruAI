@@ -1811,6 +1811,11 @@ async function handle(request, env, url, ctx) {
       if (!session) return json({ message: "invalid session" }, 401);
       const user = await getUserByGithubId(env.DB, session.github_id);
       if (!user) return json({ message: "unknown user" }, 409);
+      if (url.searchParams.get("view") === "restore") {
+        const orgs = await listUserOrgs(env.DB, session.github_id);
+        // An older same-origin service worker can cache even a no-store response.
+        return json({ login: user.login, orgs: orgs.map(({ id }) => ({ id })) }, 200, { vary: "*" });
+      }
       const lang = await loadCopy(env, user.locale || "en");
       return json({
         login: user.login,

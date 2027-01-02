@@ -200,6 +200,12 @@ test("required: only after the owner came through it; then an email-code sign-in
   expect(await env.DB.prepare("SELECT 1 FROM session_workspaces WHERE token = ?1 AND org_id = ?2 AND ended_at IS NOT NULL").bind(await sessionKey(mikaOld), ORG).first()).toBeTruthy();
   expect((await call(`/members?orgId=${ORG}`, mikaOld)).status).toBe(403);
   const mikaNew = await createSession(env.DB, "7803", "x");
+  expect(await (await call("/me?view=restore", mikaNew)).json())
+    .toEqual({ login: "u:mika@acme.co.jp", orgs: [{ id: ORG }] });
+  expect(await (await call("/me", mikaNew)).json()).toMatchObject({ emailManaged: true, emailEditable: false });
+  const mode = await call(`/orgs/mode?orgId=${ORG}`, mikaNew);
+  expect(mode.status).toBe(403);
+  expect(await mode.json()).toMatchObject({ code: "sso-required" });
   const refused = await call(`/members?orgId=${ORG}`, mikaNew);
   expect(refused.status).toBe(403);
   expect(await refused.json()).toMatchObject({ code: "sso-required" });
