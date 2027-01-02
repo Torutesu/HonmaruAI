@@ -212,6 +212,10 @@ test("thread search includes the root, scopes replies and treats wildcards liter
   await say(toru, "Other thread 100%_done");
   const removed = await say(toru, "Deleted 100%_done", root.id);
   await env.DB.prepare("UPDATE channel_messages SET deleted_at='2026-01-01' WHERE id=?1").bind(removed.id).run();
+  await env.DB.prepare(`INSERT INTO channel_messages (id, org_id, channel, parent_id, body, created_at)
+    VALUES ('other-room', ?1, 'b:other', ?2, '100%_done', '2026-01-01'),
+           ('other-workspace', 'personal:other', 'b:cafe', ?2, '100%_done', '2026-01-01')`)
+    .bind(ORG, root.id).run();
   const url = `/channels/thread/search?orgId=${encodeURIComponent(ORG)}&channel=b:cafe&messageId=${root.id}&q=${encodeURIComponent("100%_done")}`;
   const found = await (await call(url, toru)).json();
   expect(found.messages.map(m => m.id)).toEqual([match.id, root.id]);
@@ -219,6 +223,37 @@ test("thread search includes the root, scopes replies and treats wildcards liter
   expect((await call(url.replace(root.id, match.id), toru)).status).toBe(404);
   expect((await call(`${url}&before=bad`, toru)).status).toBe(400);
   expect((await call(url.replace("channel=b:cafe", "channel=general"), toru)).status).toBe(404);
+}, 20_000);
+
+test("thread search reads only thread candidates in a busy room", async () => {
+  const { searchThread } = await import("../src/threadSearch.js");
+  await env.DB.prepare(`INSERT INTO channel_messages (id, org_id, channel, author_login, parent_id, body, created_at)
+    VALUES ('root', ?1, 'b:cafe', 'toru', NULL, 'Needle root', '2026-01-01'),
+           ('reply', ?1, 'b:cafe', 'mika', 'root', 'Needle reply', '2026-01-01')`).bind(ORG).run();
+  await env.DB.prepare(`WITH RECURSIVE filler(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM filler WHERE n < 3000)
+    INSERT INTO channel_messages (id, org_id, channel, body, created_at)
+    SELECT 'filler-' || n, ?1, 'b:cafe', 'Needle elsewhere', '2026-01-01' FROM filler`).bind(ORG).run();
+
+  const reads = [];
+  const db = {
+    prepare: sql => ({
+      bind(...args) {
+        const statement = env.DB.prepare(sql).bind(...args);
+        return {
+          first: () => statement.first(),
+          async all() {
+            const result = await statement.all();
+            reads.push(result.meta.rows_read);
+            return result;
+          },
+        };
+      },
+    }),
+  };
+  const found = await searchThread(db, ORG, "b:cafe", "root", "toru", "b:cafe", [], "Needle", null);
+  expect(found.messages.map(message => message.id)).toEqual(["reply", "root"]);
+  expect(reads[0]).toBeGreaterThan(0);
+  expect(reads[0]).toBeLessThan(100);
 });
 
 test("thread search pages all matches without repeating them", async () => {
