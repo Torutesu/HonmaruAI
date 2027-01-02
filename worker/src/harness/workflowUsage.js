@@ -94,7 +94,51 @@ export async function recordWorkflowUsage(db,{orgId,workflowId,runId,stepNumber,
  const result=await db.batch(statements);
  if(!result[0]?.meta?.changes)throw new Error('Workflow usage could not be recorded.');
 }
-export async function workflowRunUsage(db,orgId,runId){
- const {results}=await db.prepare(`SELECT step_number AS stepNumber,COUNT(*) AS calls,COALESCE(SUM(input_tokens),0) AS inputTokens,COALESCE(SUM(output_tokens),0) AS outputTokens,SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) AS unknownCalls,COALESCE(SUM(estimated_micros),0) AS estimatedMicros,SUM(CASE WHEN estimated_micros IS NULL THEN 1 ELSE 0 END) AS unpricedCalls FROM hx_workflow_usage WHERE org_id=?1 AND run_id=?2 GROUP BY step_number ORDER BY step_number`).bind(orgId,runId).all();
- return {coverage:'priced-token-estimate',steps:results,calls:results.reduce((n,s)=>n+s.calls,0),inputTokens:results.reduce((n,s)=>n+s.inputTokens,0),outputTokens:results.reduce((n,s)=>n+s.outputTokens,0),unknownCalls:results.reduce((n,s)=>n+s.unknownCalls,0),unpricedCalls:results.reduce((n,s)=>n+s.unpricedCalls,0),estimatedMicros:results.reduce((n,s)=>n+s.estimatedMicros,0),estimatedUsd:Math.round(results.reduce((n,s)=>n+s.estimatedMicros,0))/1_000_000};
+const runUsageColumns = `u.step_number AS stepNumber,COUNT(u.step_number) AS calls,
+  COALESCE(SUM(u.input_tokens),0) AS inputTokens,COALESCE(SUM(u.output_tokens),0) AS outputTokens,
+  SUM(CASE WHEN u.input_tokens IS NULL OR u.output_tokens IS NULL THEN 1 ELSE 0 END) AS unknownCalls,
+  COALESCE(SUM(u.estimated_micros),0) AS estimatedMicros,
+  SUM(CASE WHEN u.estimated_micros IS NULL THEN 1 ELSE 0 END) AS unpricedCalls`;
+
+function summarizeRunUsage(steps) {
+  const estimatedMicros = steps.reduce((sum, step) => sum + step.estimatedMicros, 0);
+  return {
+    coverage: 'priced-token-estimate',
+    steps,
+    calls: steps.reduce((sum, step) => sum + step.calls, 0),
+    inputTokens: steps.reduce((sum, step) => sum + step.inputTokens, 0),
+    outputTokens: steps.reduce((sum, step) => sum + step.outputTokens, 0),
+    unknownCalls: steps.reduce((sum, step) => sum + step.unknownCalls, 0),
+    unpricedCalls: steps.reduce((sum, step) => sum + step.unpricedCalls, 0),
+    estimatedMicros,
+    estimatedUsd: Math.round(estimatedMicros) / 1_000_000,
+  };
+}
+
+export async function workflowRunUsage(db, orgId, runId) {
+  const { results } = await db.prepare(`SELECT ${runUsageColumns}
+    FROM hx_workflow_usage u WHERE u.org_id=?1 AND u.run_id=?2 GROUP BY u.step_number ORDER BY u.step_number`)
+    .bind(orgId, runId).all();
+  return summarizeRunUsage(results);
+}
+
+export async function workflowRunsUsage(db, orgId, runIds) {
+  const usage = new Map();
+  // D1 allows 100 bindings, including the workspace ID.
+  for (let offset = 0; offset < runIds.length; offset += 99) {
+    const ids = runIds.slice(offset, offset + 99);
+    const placeholders = ids.map((_, index) => `?${index + 2}`).join(',');
+    // Keep surviving runs with no usage and skip runs deleted during the scan.
+    const { results } = await db.prepare(`SELECT r.id AS runId,${runUsageColumns}
+      FROM hx_workflow_runs r LEFT JOIN hx_workflow_usage u ON u.org_id=r.org_id AND u.run_id=r.id
+      WHERE r.org_id=?1 AND r.id IN (${placeholders}) GROUP BY r.id,u.step_number ORDER BY r.id,u.step_number`)
+      .bind(orgId, ...ids).all();
+    const stepsByRun = new Map();
+    for (const { runId, ...step } of results) {
+      if (!stepsByRun.has(runId)) stepsByRun.set(runId, []);
+      if (step.stepNumber != null) stepsByRun.get(runId).push(step);
+    }
+    for (const [runId, steps] of stepsByRun) usage.set(runId, summarizeRunUsage(steps));
+  }
+  return usage;
 }
