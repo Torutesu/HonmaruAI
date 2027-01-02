@@ -6,6 +6,7 @@ import filesSql from '../workspace-files.sql?raw';
 import worker from '../src/index.js';
 import { upsertUser, upsertMembership, createSession } from '../src/db.js';
 import { createFileLedger, appendFileVersion } from '../src/harness/fileVersionLedger.js';
+import { searchHarnessResources } from '../src/harness/unifiedSearch.js';
 
 const ORG = 'personal:unified-search';
 let alice, bob, outsider;
@@ -256,6 +257,113 @@ test('record results continue deterministically after the first bounded page', a
   const second = await (await get(`/channels/search?${q({ orgId: ORG, q: 'NeedleStar', recordCursor: first.recordsNextCursor, skipFiles: '1' })}`, bob)).json();
   expect(second.records).toHaveLength(2);
   expect(second.records.some((record) => first.records.some((page) => page.rowId === record.rowId))).toBe(false);
+});
+
+function recordApp(id, rowCount = 1) {
+  const db = env.DB;
+  return [
+    db.prepare(`INSERT INTO hx_tables(id,org_id,name,columns,created_by,created_at,updated_at)
+      VALUES (?1,?2,?1,'[{"id":"title","name":"Title","type":"text"}]','9201','now','now')`).bind(`table-${id}`, ORG),
+    db.prepare(`INSERT INTO hx_apps(id,org_id,name,table_id,definition,created_by,created_at,updated_at)
+      VALUES (?1,?2,?1,?3,'{}','9201','now','now')`).bind(id, ORG, `table-${id}`),
+    ...Array.from({ length: rowCount }, (_, i) => db.prepare(`INSERT INTO hx_rows(id,table_id,org_id,data,created_by,created_at,updated_at)
+      VALUES (?1,?2,?3,'{"title":"NeedleStar"}','9201','now','now')`)
+      .bind(`${id}-row-${String(i).padStart(2, '0')}`, `table-${id}`, ORG)),
+  ];
+}
+
+function searchRecordsWith(onRead, userId = '9202', cursor) {
+  const DB = {
+    prepare(sql) {
+      return {
+        bind(...params) {
+          const stmt = env.DB.prepare(sql).bind(...params);
+          return {
+            async all() { await onRead(sql, params); return stmt.all(); },
+            async first() { await onRead(sql, params); return stmt.first(); },
+          };
+        },
+      };
+    },
+  };
+  return searchHarnessResources({ DB }, ORG, userId, 'NeedleStar', { skipFiles: true, record: cursor });
+}
+
+test('record search bounds policy reads across apps and keeps the per-app cursor windows', async () => {
+  const appIds = Array.from({ length: 52 }, (_, i) => `app-${String(i).padStart(2, '0')}`);
+  for (const id of appIds) await env.DB.batch(recordApp(id, id === 'app-01' ? 12 : 1));
+  await env.DB.prepare(`INSERT INTO hx_app_access(org_id,app_id,visibility,version)
+    VALUES (?1,'app-00','private',1),(?1,'app-51','private',1)`).bind(ORG).run();
+  await env.DB.prepare(`INSERT INTO hx_app_person_access(org_id,app_id,user_github_id,permission,updated_at)
+    VALUES (?1,'app-51','9202','view','now')`).bind(ORG).run();
+
+  let policyReads = 0;
+  const scanned = [];
+  const first = await searchRecordsWith((sql, params) => {
+    if (sql.includes('FROM hx_apps target')) policyReads++;
+    if (sql.includes('FROM hx_rows')) scanned.push(params[1]);
+  });
+  expect(scanned).toEqual(appIds.slice(1).map(id => `table-${id}`));
+  expect(first.records.map(row => row.rowId)).toEqual(Array.from({ length: 8 }, (_, i) => `app-01-row-0${i}`));
+  expect(first.recordsTruncated).toBe(true);
+  const second = await searchRecordsWith(() => {}, '9202', first.recordsNextCursor);
+  expect(second.records.map(row => row.rowId)).toEqual([
+    'app-01-row-08', 'app-01-row-09', 'app-01-row-10', 'app-01-row-11',
+    'app-02-row-00', 'app-03-row-00', 'app-04-row-00', 'app-05-row-00',
+  ]);
+  expect(policyReads).toBe(4);
+});
+
+test('a record window with only raw matches still advances the cursor', async () => {
+  await env.DB.batch(recordApp('raw-matches', 12));
+  await env.DB.prepare(`UPDATE hx_rows SET data='{"ignored":"NeedleStar"}'
+    WHERE org_id=?1 AND table_id='table-raw-matches' AND id<'raw-matches-row-11'`).bind(ORG).run();
+  const first = await searchRecordsWith(() => {});
+  expect(first.records).toEqual([]);
+  expect(first.recordsTruncated).toBe(true);
+  expect(JSON.parse(first.recordsNextCursor)).toEqual({ updatedAt: 'now', appId: 'raw-matches', rowId: 'raw-matches-row-10' });
+  const second = await searchRecordsWith(() => {}, '9202', first.recordsNextCursor);
+  expect(second.records.map(row => row.rowId)).toEqual(['raw-matches-row-11']);
+  expect(second.recordsTruncated).toBe(false);
+  expect(second.recordsNextCursor).toBeNull();
+});
+
+test('record search rechecks earlier apps after later scans and drops revoked cursor metadata', async () => {
+  await env.DB.batch([...recordApp('a-revoked', 12), ...recordApp('z-visible')]);
+  const result = await searchRecordsWith(async (sql, params) => {
+    if (sql.includes('FROM hx_rows') && params[1] === 'table-z-visible') {
+      await env.DB.prepare(`INSERT INTO hx_app_access(org_id,app_id,visibility,version)
+        VALUES (?1,'a-revoked','private',1)`).bind(ORG).run();
+    }
+  });
+  expect(result.records.map(row => row.rowId)).toEqual(['z-visible-row-00']);
+  expect(result.recordsTruncated).toBe(false);
+  expect(result.recordsNextCursor).toBeNull();
+});
+
+test('record search keeps room and linked-table checks and denies guests', async () => {
+  await env.DB.batch([...recordApp('room-app'), ...recordApp('shared-table-app'), ...recordApp('private-linked-app')]);
+  await env.DB.prepare(`INSERT INTO hx_app_access(org_id,app_id,visibility,version,room_channel)
+    VALUES (?1,'room-app','private',1,'b:payroll'),(?1,'private-linked-app','private',1,NULL)`).bind(ORG).run();
+  await env.DB.prepare(`INSERT INTO hx_app_entities(org_id,app_id,entity_key,table_id)
+    VALUES (?1,'private-linked-app','linked','table-shared-table-app')`).bind(ORG).run();
+  expect((await searchRecordsWith(() => {})).records).toEqual([]);
+  await env.DB.prepare(`INSERT INTO conversation_members(org_id,channel,login,added_at)
+    VALUES (?1,'b:payroll','bob','now')`).bind(ORG).run();
+  expect((await searchRecordsWith(() => {})).records.map(row => row.appId)).toEqual(['room-app']);
+  await env.DB.prepare(`UPDATE memberships SET role='guest' WHERE org_id=?1 AND user_github_id='9202'`).bind(ORG).run();
+  expect((await searchRecordsWith(sql => expect(sql).not.toContain('FROM hx_rows'))).records).toEqual([]);
+});
+
+test.each(['before', 'after'])('a dropped policy read %s scanning fails closed', async when => {
+  await env.DB.batch(recordApp('visible'));
+  let scanned = false;
+  const search = searchRecordsWith(sql => {
+    if (sql.includes('FROM hx_rows')) scanned = true;
+    if (sql.includes('FROM hx_apps target') && scanned === (when === 'after')) throw new Error('Dropped policy read');
+  });
+  await expect(search).rejects.toThrow('Dropped policy read');
+  expect(scanned).toBe(when === 'after');
 });
 
 test('Simple-only preference suppresses resource additions while leaving messages intact', async () => {
