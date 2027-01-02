@@ -1,5 +1,5 @@
 import { actions, runAction, readActionJob } from './appCapabilities.js';
-import { listApps } from './apps.js';
+import { getApp, listApps } from './apps.js';
 import { mayUseApp, visibleResources } from './resourceAccess.js';
 import { enqueueExecution, listExecutionNodes, readExecution, cancelExecution } from './executions.js';
 import { getMode } from './mode.js';
@@ -21,9 +21,31 @@ export async function callExecutionTool(env, agent, name, args = {}) {
   let result;
   switch (name) {
     case 'list_app_actions': {
-      const apps=await visibleResources(await listApps(env.DB,agent.orgId),a=>mayUseApp(env.DB,agent.orgId,a.id,agent.githubId));
-      const found=[];for(const app of apps.filter(a=>!args.appId||args.appId===a.id).slice(0,50))found.push({id:app.id,name:app.name,actions:(await actions(env.DB,agent.orgId,app.id)).actions.filter(a=>a.published).map(a=>({name:a.name,language:a.publishedLanguage||'javascript',publishedVersion:a.publishedVersion,code:a.published}))});
-      result={apps:found};break;
+      const { DB } = env;
+      const { orgId, githubId } = agent;
+      const { appId } = args;
+      let candidates = [];
+      if (!appId) {
+        candidates = await listApps(DB, orgId);
+      } else if (typeof appId === 'string') {
+        const app = await getApp(DB, orgId, appId);
+        if (app) candidates = [app];
+      }
+      const apps = await visibleResources(candidates, app => mayUseApp(DB, orgId, app.id, githubId));
+      const found = [];
+      for (const app of apps.slice(0, 50)) {
+        const published = (await actions(DB, orgId, app.id)).actions
+          .filter(action => action.published)
+          .map(action => ({
+            name: action.name,
+            language: action.publishedLanguage || 'javascript',
+            publishedVersion: action.publishedVersion,
+            code: action.published,
+          }));
+        found.push({ id: app.id, name: app.name, actions: published });
+      }
+      result = { apps: found };
+      break;
     }
     case 'run_app_action': case 'get_app_execution': {
       if(!(await mayUseApp(env.DB,agent.orgId,String(args.appId||''),agent.githubId)))result={error:'No such app.'};
