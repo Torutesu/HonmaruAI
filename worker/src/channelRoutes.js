@@ -53,12 +53,13 @@ import { followupRequest, scheduleFollowup } from "./harness/followups.js";
 import { linksIn, readLinks, linksBlock } from "./links.js";
 import { agentInstructionsForTools, agentTools } from "./agentTools.js";
 import { translateMessages, sourceHash } from "./translate.js";
-import { getSession, isMember, getUserByGithubId, getUserByLogin, saveCard, getCard, listBusinesses } from "./db.js";
+import { getSession, isMember, getUserByGithubId, getUserByLogin, saveCard, getCard, listBusinesses, businessSlug } from "./db.js";
 import { claimDraft, releaseDraft, postedCard, postable, dailyPostClientId, settleClaimedDraft, refineDailyReport, saveDraftText, discardDraft, dailyChannelFor } from "./dailyReport.js";
 import { providerFor, readerEnvFor } from "./orgAI.js";
 import { groupsIn, toClientGroup, saveGroup, deleteGroup, saveSidebar, sidebarSnapshot, saveSidebarIfVersion, foldSection } from "./people-groups.js";
 import { allowanceFor } from "./gate.js";
 import { enforce } from "./ratelimit.js";
+import { forgetRequestSessions } from "./requestContext.js";
 import { listMembers } from "./team.js";
 import { allowed } from "./permissions.js";
 import { resolveMentions } from "./threads.js";
@@ -2074,14 +2075,16 @@ export async function handleChannels(request, env, url, { route, after }) {
     const raw = url.searchParams.get('q') || '';
     if (!raw.trim() || raw.length > 200) return json({ message: 'Enter a search phrase of up to 200 characters.' }, 400);
     const headers = { ...CORS_HEADERS, 'cache-control': 'no-store, no-transform', 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' };
-    let cancelled = false, closed = false;
+    const streamAbort = new AbortController();
+    const signal = AbortSignal.any([request.signal, streamAbort.signal]);
+    let closed = false;
     const stream = new ReadableStream({
       start(controller) {
         const encoder = new TextEncoder();
         const send = (event, data) => {
-          if (closed || cancelled || request.signal.aborted) return;
+          if (closed || signal.aborted) return;
           try { controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)); }
-          catch { closed = true; }
+          catch { closed = true; streamAbort.abort(); }
         };
         const finish = () => { if (!closed) { closed = true; try { controller.close(); } catch {} } };
         const resourcesEnabled = async () => await getMode(env.DB, orgId) === 'harness'
@@ -2089,9 +2092,11 @@ export async function handleChannels(request, env, url, { route, after }) {
         send('progress', { step: 'messages' });
         void (async () => {
           try {
+            if (signal.aborted) return;
             const members = await listMembers(env.DB, orgId, who.session.github_id);
+            if (signal.aborted) return;
             const messages = await searchMessages(env.DB, orgId, who.user.login, members, raw);
-            if (cancelled || request.signal.aborted) return;
+            if (signal.aborted) return;
             const rows = messages.messages || [];
             const stats = {
               messages: rows.length,
@@ -2103,20 +2108,64 @@ export async function handleChannels(request, env, url, { route, after }) {
               ? await searchHarnessResources(env, orgId, who.session.github_id, raw, {
                   file: url.searchParams.get('fileCursor'), record: url.searchParams.get('recordCursor'),
                   skipFiles: url.searchParams.get('skipFiles') === '1', skipRecords: url.searchParams.get('skipRecords') === '1',
+                  signal,
                 })
               : { files: [], records: [], filesTruncated: false, filesNextCursor: null, recordsTruncated: false, recordsNextCursor: null };
-            if (cancelled || request.signal.aborted) return;
+            if (signal.aborted) return;
             // A long file scan must not let a revoked session or Room membership
             // turn an earlier search snapshot into a result disclosure.
+            forgetRequestSessions();
             const current = await caller(env, request, orgId);
+            if (signal.aborted) return;
             if (current.denied) { send('error', { message: 'Search access changed. Run the search again.' }); return; }
-            const currentMembers = await listMembers(env.DB, orgId, current.session.github_id);
-            const currentChannels = new Map();
-            for (const item of rows) if (!currentChannels.has(item.channel)) {
-              const resolved = await resolveChannel(env.DB, orgId, current.user, item.channel, currentMembers);
-              currentChannels.set(item.channel, Boolean(resolved && viewOf(resolved.key, current.user.login, currentMembers)));
+            const channels = [...new Set(rows.map(item => item.channel))];
+            const otherChannels = channels.filter(channel => !channel?.startsWith('b:'));
+            const currentMembers = otherChannels.length ? await listMembers(env.DB, orgId, current.session.github_id) : null;
+            if (signal.aborted) return;
+            const roomKeys = channels.filter(channel => {
+              if (!channel?.startsWith('b:')) return false;
+              const slug = channel.slice(2);
+              return businessSlug(slug) === slug;
+            });
+            const currentChannels = new Set();
+            if (roomKeys.length) {
+              // Keep one row per candidate for a live viewer, even for deleted
+              // Rooms. Zero rows then means the viewer lost access while the
+              // search was running, so no part of the snapshot can be sent.
+              const { results = [] } = await env.DB.prepare(`
+                SELECT candidate.value AS channel, b.private, cm.login IS NOT NULL AS joined,
+                       LOWER(TRIM(COALESCE(m.role, ''))) = 'guest' AS guest, s.expires_at AS expiresAt,
+                       EXISTS (
+                         SELECT 1 FROM hx_room_access r
+                          WHERE r.org_id = ?1 AND r.channel = candidate.value AND r.deleted_at IS NOT NULL
+                       ) AS deleted
+                  FROM memberships m
+                  JOIN users u ON u.github_id = m.user_github_id AND u.login = ?3
+                  JOIN sessions s ON s.token = ?5 AND s.github_id = m.user_github_id
+                  CROSS JOIN json_each(?4) candidate
+                  LEFT JOIN businesses b ON b.org_id = ?1 AND b.slug = substr(candidate.value, 3)
+                  LEFT JOIN conversation_members cm ON cm.org_id = ?1 AND cm.channel = candidate.value AND cm.login = u.login
+                 WHERE m.org_id = ?1 AND m.user_github_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM session_workspaces sw
+                      WHERE sw.org_id = ?1 AND sw.token = ?5 AND sw.ended_at <> ''
+                   )
+              `).bind(orgId, String(current.session.github_id), current.user.login, JSON.stringify(roomKeys), current.session.token).all();
+              const viewer = results[0];
+              if (!viewer || (viewer.expiresAt && viewer.expiresAt <= new Date().toISOString())) {
+                send('error', { message: 'Search access changed. Run the search again.' });
+                return;
+              }
+              for (const room of results) {
+                if (!room.deleted && (room.joined || (!room.private && !room.guest))) currentChannels.add(room.channel);
+              }
             }
-            const finalRows = rows.filter(item => currentChannels.get(item.channel));
+            for (const channel of otherChannels) {
+              if (signal.aborted) return;
+              const resolved = await resolveChannel(env.DB, orgId, current.user, channel, currentMembers);
+              if (resolved && viewOf(resolved.key, current.user.login, currentMembers)) currentChannels.add(channel);
+            }
+            const finalRows = rows.filter(item => currentChannels.has(item.channel));
             const finalMessages = { ...messages, messages: finalRows };
             const finalStats = {
               messages: finalRows.length,
@@ -2133,7 +2182,7 @@ export async function handleChannels(request, env, url, { route, after }) {
           } finally { finish(); }
         })();
       },
-      cancel() { cancelled = true; closed = true; },
+      cancel() { closed = true; streamAbort.abort(); },
     });
     return new Response(stream, { status: 200, headers });
   }
