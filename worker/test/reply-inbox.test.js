@@ -34,7 +34,16 @@ test("only affected readers get an inbox update, and its thread can be read on i
   await say("bob", "Another reply", other.id);
   const reply = await say("bob", "Roaster arrives Monday", parent.id);
   await env.DB.prepare("INSERT INTO channel_thread_mutes(org_id,login,message_id) VALUES (?1,'alice',?2)").bind(orgId, parent.id).run();
-  await broadcastStored(env, orgId, channel, reply, { liveOnly: true });
+  let replyFaceReads = 0;
+  const db = {
+    prepare(sql) {
+      if (sql.includes("WITH replies AS MATERIALIZED")) replyFaceReads++;
+      return env.DB.prepare(sql);
+    },
+    batch: (statements) => env.DB.batch(statements),
+  };
+  await broadcastStored({ ...env, DB: db }, orgId, channel, reply, { liveOnly: true });
+  expect(replyFaceReads).toBe(2); // One for the reply and one for the parent across the audience.
   await announceTo(env, orgId, Object.keys(tokens).map(to => ({ to, event: { type: "CUSTOM", name: "barrier" } })));
   for (const client of Object.values(clients)) expect(await message(client.messages, event => event.name === "barrier")).toBeTruthy();
 
