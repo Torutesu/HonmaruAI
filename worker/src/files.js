@@ -280,23 +280,52 @@ export async function deleteMediaKeys(env, orgId, keys) {
 export async function retryMediaDeletions(env, now = Date.now()) {
   if (!env.MEDIA) return { deleted: 0, failed: 0 };
   const { results } = await env.DB
-    .prepare("SELECT key, attempts FROM media_deletions WHERE next_at <= ?1 ORDER BY next_at LIMIT 100")
+    .prepare("SELECT * FROM media_deletions WHERE next_at <= ?1 ORDER BY next_at LIMIT 100")
     .bind(new Date(now).toISOString())
     .all();
+  const rows = results || [];
+  let bulkDeleted = false;
+  // Only batch generated file keys. Temporary document exports can write the same key again.
+  const batchable = /^(?:(?:file-|org\/[^/]+\/files\/)f_[0-9a-f]{24}|org\/[^/]+\/workspace-files\/[0-9a-f-]{36})$/;
+  if (rows.length > 1 && rows.every((row) => batchable.test(row.key))) {
+    try {
+      await env.MEDIA.delete(rows.map((row) => row.key));
+      bulkDeleted = true;
+      // A single D1 parameter carries the bounded set of acknowledged rows.
+      // Keep rows changed or requeued while the R2 call was in flight.
+      await env.DB.prepare(`DELETE FROM media_deletions WHERE key IN (
+        SELECT pending.key FROM json_each(?1) AS ack
+        JOIN media_deletions AS pending ON pending.key = json_extract(ack.value, '$.key')
+        WHERE pending.org_id IS json_extract(ack.value, '$.org_id')
+          AND pending.created_at = json_extract(ack.value, '$.created_at')
+          AND pending.next_at = json_extract(ack.value, '$.next_at')
+          AND pending.attempts = json_extract(ack.value, '$.attempts')
+          AND pending.last_error IS json_extract(ack.value, '$.last_error')
+      )`).bind(JSON.stringify(rows)).run();
+      return { deleted: rows.length, failed: 0 };
+    } catch {
+      // An unacknowledged R2 batch can be repeated key by key. If only D1
+      // failed, retry queue cleanup without issuing any more R2 deletes.
+    }
+  }
   let deleted = 0;
   let failed = 0;
-  for (const r of results || []) {
+  for (const r of rows) {
     try {
-      await env.MEDIA.delete(r.key);
-      await env.DB.prepare("DELETE FROM media_deletions WHERE key = ?1").bind(r.key).run();
+      if (!bulkDeleted) await env.MEDIA.delete(r.key);
+      await env.DB.prepare(`DELETE FROM media_deletions WHERE key = ?1
+        AND created_at = ?2 AND next_at = ?3 AND attempts = ?4 AND last_error IS ?5`)
+        .bind(r.key, r.created_at, r.next_at, r.attempts, r.last_error).run();
       deleted += 1;
     } catch (err) {
       failed += 1;
       const attempts = r.attempts + 1;
       const wait = Math.min(60_000 * 2 ** attempts, 86_400_000);
       await env.DB
-        .prepare("UPDATE media_deletions SET attempts = ?2, last_error = ?3, next_at = ?4 WHERE key = ?1")
-        .bind(r.key, attempts, String(err?.message || err).slice(0, 200), new Date(now + wait).toISOString())
+        .prepare(`UPDATE media_deletions SET attempts = ?2, last_error = ?3, next_at = ?4 WHERE key = ?1
+          AND created_at = ?5 AND next_at = ?6 AND attempts = ?7 AND last_error IS ?8`)
+        .bind(r.key, attempts, String(err?.message || err).slice(0, 200), new Date(now + wait).toISOString(),
+          r.created_at, r.next_at, r.attempts, r.last_error)
         .run();
       if (attempts >= DELETE_RETRY_MAX) console.error(JSON.stringify({ event: "media.delete_stuck", key: r.key, attempts }));
     }
