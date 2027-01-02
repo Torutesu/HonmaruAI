@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { watchAttachmentVideo, toggleVideoFullscreen } from './attachmentVideo'
+import { cancelAttachmentVideoJump, prepareAttachmentVideo, watchAttachmentVideo, toggleVideoFullscreen } from './attachmentVideo'
 
 class Video extends EventTarget {
   ownerDocument = Object.assign(new EventTarget(), { fullscreenElement: null as Video | null, exitFullscreen: vi.fn(async () => {}) })
+  isConnected = true
+  hasAttribute = vi.fn((name: string) => name === 'src')
+  removeAttribute = vi.fn()
+  load = vi.fn()
   paused = false
   currentTime = 12
   pause = vi.fn(() => { this.paused = true })
@@ -26,6 +30,103 @@ describe('attachment video playback', () => {
       disconnect = vi.fn()
     })
   }
+  it('starts only the first attachment in a jump destination before it becomes visible', () => {
+    setup()
+    const nearby = vi.fn(), first = vi.fn(), second = vi.fn()
+    const initial = new Video(), destination = new Video(), other = new Video()
+    const stop = [watchAttachmentVideo(asVideo(initial), nearby), watchAttachmentVideo(asVideo(destination), first),
+      watchAttachmentVideo(asVideo(other), second)]
+    const message = { querySelectorAll: () => [asVideo(destination), asVideo(other)] } as unknown as HTMLElement
+    try {
+      visibility(1, false)
+      prepareAttachmentVideo(message)
+      expect(first).toHaveBeenCalledOnce()
+      expect(nearby).not.toHaveBeenCalled()
+      expect(second).not.toHaveBeenCalled()
+      visibility(1, true)
+      prepareAttachmentVideo(message)
+      expect(first).toHaveBeenCalledOnce()
+      expect(second).not.toHaveBeenCalled()
+    } finally {
+      stop.forEach(unwatch => unwatch())
+    }
+  })
+  it.each(['pending', 'batched', 'playing', 'focused', 'metadata', 'fullscreen'])('supersedes a never-visible jump safely (%s)', mode => {
+    setup()
+    const video = Object.assign(new Video(), {
+      paused: mode !== 'playing', readyState: mode === 'metadata' ? 1 : 0,
+      parentElement: { matches: () => mode === 'focused' },
+      webkitDisplayingFullscreen: mode === 'fullscreen',
+    })
+    if (mode === 'batched') video.hasAttribute.mockReturnValue(false)
+    const start = vi.fn(), cancel = vi.fn(() => true)
+    const stop = watchAttachmentVideo(asVideo(video), start, cancel)
+    const jump = (...targets: Video[]) => prepareAttachmentVideo({ querySelectorAll: () => targets } as unknown as HTMLElement)
+    try {
+      if (!['batched', 'playing'].includes(mode)) visibility(0, false)
+      jump(video)
+      jump(video)
+      expect(cancel).not.toHaveBeenCalled()
+      jump()
+      const abandoned = mode === 'pending' || mode === 'batched'
+      expect(cancel).toHaveBeenCalledTimes(abandoned ? 1 : 0)
+      visibility(0, true)
+      expect(start).toHaveBeenCalledTimes(abandoned ? 2 : 1)
+      jump()
+      expect(cancel).toHaveBeenCalledTimes(abandoned ? 1 : 0)
+    } finally { stop() }
+  })
+  it('abandons an unseen quote when its own log jumps to present, then reloads on return', () => {
+    setup()
+    const video = Object.assign(new Video(), { paused: true, readyState: 0 })
+    const start = vi.fn(), cancel = vi.fn(() => true)
+    const stop = watchAttachmentVideo(asVideo(video), start, cancel)
+    const log = { contains: (node: unknown) => node === video } as unknown as HTMLElement
+    try {
+      visibility(0, false)
+      prepareAttachmentVideo({ querySelectorAll: () => [video] } as unknown as HTMLElement)
+      cancelAttachmentVideoJump({ contains: () => false } as unknown as HTMLElement)
+      expect(cancel).not.toHaveBeenCalled()
+      cancelAttachmentVideoJump(log)
+      cancelAttachmentVideoJump(log)
+      expect(cancel).toHaveBeenCalledOnce()
+      visibility(0, true)
+      expect(start).toHaveBeenCalledTimes(2)
+    } finally { stop() }
+  })
+  it.each(['End', 'PageDown', 'Tab', 'stopped', 'arrived', 'manual', 'unmounted'])(
+    'releases speculative loading only for interrupted jumps (%s)', mode => {
+      setup()
+      vi.useFakeTimers()
+      const video = Object.assign(new Video(), { paused: true, readyState: 0 })
+      const log = Object.assign(new EventTarget(), { contains: (node: unknown) => node === video })
+      const start = vi.fn(), cancel = vi.fn(() => true)
+      const stop = watchAttachmentVideo(asVideo(video), start, cancel)
+      try {
+        visibility(0, false)
+        prepareAttachmentVideo({ querySelectorAll: () => [video] } as unknown as HTMLElement, log as unknown as HTMLElement)
+        for (let i = 0; i < 8; i++) {
+          log.dispatchEvent(new Event('scroll'))
+          vi.advanceTimersByTime(50)
+        }
+        expect(cancel).not.toHaveBeenCalled()
+        if (mode === 'arrived') visibility(0, true)
+        else if (mode === 'manual') {
+          video.paused = false
+          video.dispatchEvent(new Event('play'))
+        } else if (mode === 'unmounted') stop()
+        else if (mode !== 'stopped') {
+          log.dispatchEvent(Object.assign(new Event('keydown'), { key: mode }))
+          expect(cancel).toHaveBeenCalledOnce()
+        }
+        vi.advanceTimersByTime(500)
+        expect(cancel).toHaveBeenCalledTimes(['arrived', 'manual', 'unmounted'].includes(mode) ? 0 : 1)
+        expect(vi.getTimerCount()).toBe(0)
+      } finally {
+        if (mode !== 'unmounted') stop()
+        vi.useRealTimers()
+      }
+    })
   it('pauses only other registered attachments across panes, preserving their position', () => {
     setup()
     const main = new Video(), thread = new Video(), jam = new Video()
@@ -74,6 +175,18 @@ describe('attachment video playback', () => {
     current.dispatchEvent(new Event('play'))
     expect(old.pause).not.toHaveBeenCalled()
     stopCurrent()
+  })
+  it('aborts a detached player on cleanup while preserving a connected player', () => {
+    const detached = new Video(), connected = new Video()
+    const stopDetached = watchAttachmentVideo(asVideo(detached))
+    const stopConnected = watchAttachmentVideo(asVideo(connected))
+    detached.isConnected = false
+    stopDetached()
+    stopConnected()
+    expect(detached.removeAttribute).toHaveBeenCalledWith('src')
+    expect(detached.load).toHaveBeenCalledOnce()
+    expect(connected.removeAttribute).not.toHaveBeenCalled()
+    expect(connected.load).not.toHaveBeenCalled()
   })
 })
 
