@@ -682,7 +682,9 @@ const acp = {
     return { remoteId: job.id, turn: run.remote_turn || null, tasks: 1 };
   },
   async read(t, run, { env } = {}) {
-    const row = await env.DB.prepare("SELECT status, result, acp_progress, acp_progress_at FROM hx_gateway_jobs WHERE id=?1 AND org_id=?2 AND gateway_id=?3")
+    const row = await env.DB.prepare(`SELECT status, result, acp_progress, acp_progress_at,
+      CASE WHEN status='succeeded' THEN json_extract(payload,'$.conversationContext.sourceMessageId') END AS reply_source_id
+      FROM hx_gateway_jobs WHERE id=?1 AND org_id=?2 AND gateway_id=?3`)
       .bind(run.remote_id, run.org_id, t.remote?.gatewayId).first().catch(() => null);
     if (!row) return { texts: [], stop: "terminated", last: null, error: "missing local execution", costCents: null };
     if (row.status === "queued" || row.status === "running") {
@@ -699,9 +701,13 @@ const acp = {
     };
     let answer = {};
     try { answer = JSON.parse(result.stdout || "{}"); } catch {}
+    const stop = answer.stopReason === "cancelled" ? "terminated" : "end_turn";
+    // The poll can settle this result before the finish callback does.
+    const acpJobId = row.reply_source_id && stop === "end_turn" &&
+      !run.on_behalf_of && !run.room_hook_source && !run.assignment_id ? run.remote_id : null;
     return {
       texts: typeof answer.text === "string" && answer.text.trim() ? [answer.text.slice(0, 16000)] : [],
-      stop: answer.stopReason === "cancelled" ? "terminated" : "end_turn",
+      stop, ...(acpJobId ? { acpJobId } : {}),
       last: null, remoteTurn: typeof answer.sessionId === "string" ? answer.sessionId.slice(0, 200) : null,
       error: null, costCents: null,
     };
@@ -1262,7 +1268,9 @@ export async function settleRun(db, run, read, now = new Date(), {deliveryAgentI
   let out;
   if(deliveryId) {
     const snapshot={id:run.id,org_id:run.org_id,provider:run.provider,channel:run.channel,thread_id:run.thread_id,started_by:run.started_by || null,room_hook_source:run.room_hook_source || null,turn_version:run.turn_version ?? 0,assignment_id:run.assignment_id || null,assignment_generation:run.assignment_generation ?? null,assignment_agent_id:run.assignment_agent_id || null};
-    const payload=JSON.stringify({run:snapshot,read:{texts:[(read.texts || []).join('\n\n').slice(0,16000)],stop:read.stop || null,error:Boolean(read.error)},status});
+    // Retain the committed ACP job so a later reply attempt checks the same source.
+    const {acpJobId}=read;
+    const payload=JSON.stringify({run:snapshot,read:{texts:[(read.texts || []).join('\n\n').slice(0,16000)],stop:read.stop || null,error:Boolean(read.error)},status,...(acpJobId?{acpJobId}:{})});
     [out]=await db.batch([update,db.prepare(`INSERT INTO ai_teammate_result_dispatch(id,org_id,run_id,turn_version,agent_id,assignment_id,assignment_generation,assignment_agent_id,payload,updated_at)
       SELECT ?1,org_id,id,turn_version,?2,assignment_id,assignment_generation,assignment_agent_id,?3,?4 FROM ai_teammate_runs WHERE id=?5 AND result_delivery_id=?1`)
       .bind(deliveryId,deliveryAgentId,payload,now.toISOString(),run.id)]);
