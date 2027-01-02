@@ -45,6 +45,21 @@ async function emailsOf(db, ids) {
   return out;
 }
 
+async function pageEmailsOf(db, ids) {
+  if (ids.length < 2) return emailsOf(db, ids);
+  try {
+    // The IDs come from this workspace's page. One JSON parameter also
+    // keeps the largest page below D1's bound parameter limit.
+    const { results } = await db.prepare(
+      "SELECT github_id, email FROM users WHERE github_id IN (SELECT value FROM json_each(?1))"
+    ).bind(JSON.stringify(ids)).all();
+    return new Map(results.map((row) => [row.github_id, row.email]));
+  } catch {
+    // A failed lookup should only hide the email for that member.
+    return emailsOf(db, ids);
+  }
+}
+
 function presentMember(m, email) {
   return { ref: m.ref, name: m.name, email: email || null, role: m.role, joined_at: m.joinedAt, joined_via: m.joinedVia || null, ...(m.channels ? { channels: m.channels } : {}) };
 }
@@ -70,8 +85,8 @@ async function route(request, env, url, key) {
     const denied = need("members:read");
     if (denied) return denied;
     const all = await members();
-    const emails = await emailsOf(env.DB, all.map((m) => m.userId));
     const page = pageOf(all, url.searchParams.get("cursor"), url.searchParams.get("limit"));
+    const emails = await pageEmailsOf(env.DB, page.data.map((m) => m.userId));
     return json({ data: page.data.map((m) => presentMember(m, emails.get(m.userId))), next_cursor: page.next_cursor });
   }
   const memberMatch = path.match(/^\/members\/([^/]+)(\/sign-out)?$/);
