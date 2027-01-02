@@ -1,3 +1,4 @@
+import { businessSlug } from '../db.js';
 import { readableConversation, mayUseConversation } from './conversationAccess.js';
 
 // Explicit app visibility. Absence means the legacy workspace-wide policy.
@@ -62,23 +63,39 @@ async function appPermission(db, orgId, appId, userId) {
 }
 
 export async function appPeopleAccess(db, orgId, appId) {
-  const access = await appAccess(db, orgId, appId);
-  if (!access) return [];
+  // Resolve a stored business Room's audience in the same statement as the
+  // sharing roster so changes to visibility or membership cannot split the reads.
   const { results = [] } = await db.prepare(`SELECT u.github_id AS userId,u.login,u.name,m.role,p.permission,app.created_by AS ownerId,
-      CASE WHEN p.user_github_id IS NULL THEN 0 ELSE 1 END AS explicit
+      CASE WHEN p.user_github_id IS NULL THEN 0 ELSE 1 END AS explicit,
+      policy.visibility, policy.room_channel AS roomChannel,
+      CASE WHEN b.slug IS NULL THEN 0
+        WHEN b.private IN (0,'') THEN 1
+        ELSE EXISTS(SELECT 1 FROM conversation_members c
+          WHERE c.org_id=m.org_id AND c.channel=policy.room_channel AND c.login=u.login)
+      END AS roomMember
     FROM memberships m JOIN users u ON u.github_id=m.user_github_id
-    JOIN hx_apps app ON app.org_id=m.org_id AND app.id=?2
+    JOIN hx_apps app ON app.org_id=m.org_id AND app.id=?2 AND app.deleted_at IS NULL
     LEFT JOIN hx_app_person_access p ON p.org_id=m.org_id AND p.app_id=?2 AND p.user_github_id=m.user_github_id
+    LEFT JOIN hx_app_access policy ON policy.org_id=app.org_id AND policy.app_id=app.id
+    LEFT JOIN businesses b ON b.org_id=app.org_id AND b.slug=substr(policy.room_channel,3)
+      AND policy.room_channel GLOB 'b:*'
+      AND NOT EXISTS(SELECT 1 FROM hx_room_access r
+        WHERE r.org_id=app.org_id AND r.channel=policy.room_channel AND r.deleted_at IS NOT NULL)
     WHERE m.org_id=?1 AND LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'
     ORDER BY CASE WHEN p.user_github_id IS NULL THEN 1 ELSE 0 END,u.login`).bind(orgId, appId).all();
+  const roomChannel = results[0]?.roomChannel;
+  const visibility = roomChannel ? 'room' : (results[0]?.visibility || 'workspace');
+  const businessRoom = typeof roomChannel === 'string' && roomChannel.startsWith('b:');
+  const slug = businessRoom ? roomChannel.slice(2) : null;
+  const canonicalSlug = Boolean(slug && businessSlug(slug) === slug);
   return Promise.all(results.map(async row => {
     const role = String(row.role).trim().toLowerCase();
-    const inherited = String(row.ownerId) === String(row.userId) ? 'edit'
-      : access.visibility === 'workspace' ? (['owner','admin'].includes(role) ? 'edit' : 'view') : 'none';
-    const roomMember = access.visibility === 'room' ? await mayUseConversation(db, orgId, row.userId, access.roomChannel) : false;
-    const defaultPermission = access.visibility === 'workspace' ? inherited : roomMember ? 'view' : 'none';
+    const canOverride = !['owner','admin'].includes(role) && String(row.ownerId)!==String(row.userId);
+    const roomMember = businessRoom ? canonicalSlug && row.roomMember === 1
+      : visibility === 'room' && await mayUseConversation(db, orgId, row.userId, roomChannel);
+    const defaultPermission = visibility === 'workspace' ? (canOverride ? 'view' : 'edit') : roomMember ? 'view' : 'none';
     return { userId: String(row.userId), login: row.login, name: row.name || row.login,
-      role, canOverride: !['owner','admin'].includes(role) && String(row.ownerId)!==String(row.userId),
+      role, canOverride,
       permission: row.permission || defaultPermission, explicit: Boolean(row.explicit) };
   }));
 }
