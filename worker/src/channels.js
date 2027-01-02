@@ -858,6 +858,21 @@ export async function linkCard(db, orgId, messageId, cardId) {
 /// says what it answers, as its reader sees over it — so the AI knows which
 /// message "this" is, and is shown one too old to be among these lines.
 export async function transcriptUpTo(db, orgId, key, createdAt, { limit = 24, skip = null, threadId = null, throughId = null } = {}) {
+  const inThread = threadId !== null;
+  const newestFirst = "m.created_at DESC, m.rowid DESC";
+  const eligible = `m.org_id = ?1 AND m.channel = ?2 AND m.created_at <= ?3 AND m.deleted_at IS NULL AND m.kind != 'joined'
+    AND (?5 IS NULL OR m.created_at < ?3 OR m.rowid <= (SELECT rowid FROM channel_messages WHERE org_id = ?1 AND channel = ?2 AND id = ?5))`;
+  // The channel index can deliver a whole conversation in order. For a thread,
+  // look up the root and bound the replies before sorting the root ahead of them.
+  const matches = inThread ? `m.rowid IN (
+    SELECT m.rowid FROM channel_messages m WHERE ${eligible} AND m.id = ?6
+    UNION ALL
+    SELECT rowid FROM (
+      SELECT m.rowid FROM channel_messages m WHERE ${eligible} AND m.parent_id = ?6 AND m.id IS NOT ?6
+      ORDER BY ${newestFirst} LIMIT ?4
+    )
+  )` : eligible;
+  const order = inThread ? `CASE WHEN m.id = ?6 THEN 0 ELSE 1 END, ${newestFirst}` : newestFirst;
   const { results } = await db
     .prepare(
       `SELECT m.id, m.parent_id, m.kind, m.body, m.created_at, m.reply_to_id, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name, m.author_login,
@@ -865,12 +880,10 @@ export async function transcriptUpTo(db, orgId, key, createdAt, { limit = 24, sk
               (SELECT group_concat(f.name, ', ') FROM message_files f WHERE f.org_id = m.org_id AND f.message_id = m.id) AS file_names
          FROM channel_messages m
          LEFT JOIN users u ON u.login = m.author_login
-        WHERE m.org_id = ?1 AND m.channel = ?2 AND m.created_at <= ?3 AND m.deleted_at IS NULL AND m.kind != 'joined'
-          AND (?5 IS NULL OR m.id = ?5 OR m.parent_id = ?5)
-          AND (?6 IS NULL OR m.created_at < ?3 OR m.rowid <= (SELECT rowid FROM channel_messages WHERE org_id = ?1 AND channel = ?2 AND id = ?6))
-        ORDER BY CASE WHEN m.id = ?5 THEN 0 ELSE 1 END, m.created_at DESC, m.rowid DESC LIMIT ?4`
+        WHERE ${matches}
+        ORDER BY ${order} LIMIT ?4`
     )
-    .bind(orgId, key, createdAt, skip ? limit * 3 : limit, threadId, throughId)
+    .bind(orgId, key, createdAt, skip ? limit * 3 : limit, throughId, ...(inThread ? [threadId] : []))
     .all();
   // `skip`: rows left out — talk with the agents, for a decision.
   const kept = skip ? (results || []).filter((r) => !skip({ ...r, channel: key })).slice(0, limit) : (results || []);
