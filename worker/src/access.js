@@ -42,6 +42,8 @@ export async function accessFor(db, orgId, login) {
   };
 }
 
+export const isGuestRole = role => String(role || "").trim().toLowerCase() === "guest";
+
 /// Whether this person is a guest here: in only the channels they were let
 /// into.
 export async function isGuestLogin(db, orgId, login) {
@@ -49,12 +51,12 @@ export async function isGuestLogin(db, orgId, login) {
   const row = await db.prepare(
     "SELECT m.role FROM memberships m JOIN users u ON u.github_id = m.user_github_id WHERE m.org_id = ?1 AND u.login = ?2"
   ).bind(orgId, login).first();
-  return String(row?.role || "").trim().toLowerCase() === "guest";
+  return isGuestRole(row?.role);
 }
 
 export async function isGuest(db, orgId, githubId) {
   const row = await db.prepare("SELECT role FROM memberships WHERE org_id = ?1 AND user_github_id = ?2").bind(orgId, String(githubId)).first();
-  return String(row?.role || "").trim().toLowerCase() === "guest";
+  return isGuestRole(row?.role);
 }
 
 /// Whether the workspace has any guest at all — when it has none, a public
@@ -155,6 +157,29 @@ export async function audienceOf(db, orgId, key) {
     return null;
   }
   return null;
+}
+
+/// Read current access for one named delivery to a stored room.
+export async function mayDeliverRoomMessage(db, orgId, slug, login) {
+  // Start with the named login so the workspace roster never drives the join.
+  const row = await db.prepare(`
+    SELECT m.role, b.private, EXISTS (
+      SELECT 1 FROM conversation_members c
+      WHERE c.org_id = ?1 AND c.channel = ?4 AND c.login = u.login
+    ) AS room_member
+    FROM users u
+    CROSS JOIN memberships m ON m.org_id = ?1 AND m.user_github_id = u.github_id
+    CROSS JOIN businesses b ON b.org_id = ?1 AND b.slug = ?2
+    WHERE u.login = ?3 AND b.archived_at IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM hx_room_access r
+        WHERE r.org_id = ?1 AND r.channel = ?4 AND r.deleted_at IS NOT NULL
+      )
+  `).bind(orgId, slug, login, `b:${slug}`).first();
+  if (typeof row?.role !== "string" ||
+      (typeof row.private !== "string" && !Number.isFinite(row.private)) ||
+      (row.room_member !== 0 && row.room_member !== 1)) return false;
+  return row.room_member === 1 || (!row.private && !isGuestRole(row.role));
 }
 
 /// Check the audience against current workspace and channel access in one read.

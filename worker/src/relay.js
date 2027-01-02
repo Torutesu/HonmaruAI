@@ -1,5 +1,4 @@
 import { noteActivity } from "./pushes.js";
-import { resolveChannel } from './channels.js';
 import { settleUsage } from "./ledger.js";
 import {
   joinEvents, upsertEvents, removeEvents,
@@ -27,7 +26,7 @@ import { validateIncomingCard, MAX_CONTEXT_BYTES, PRIORITIES } from "./agui/vali
 import { applyAutoRule } from "./autorules.js";
 import { redirectIfAway } from "./people.js";
 import { listMembers } from "./team.js";
-import { isGuest, isPersonal, isPrivate, accessFor, mayReadCard, liveChannelReaders } from "./access.js";
+import { isGuest, isPersonal, isPrivate, accessFor, mayReadCard, liveChannelReaders, mayDeliverRoomMessage } from "./access.js";
 import { learnFromDecision } from "./memory.js";
 import { settleWorkflowApproval } from "./harness/workflows.js";
 import { settleAgentAccessRequest } from "./harness/agentAccessRequests.js";
@@ -244,9 +243,9 @@ export class OrgRelay {
           }
           if (typeof channel === 'string' && channel.startsWith('b:')) {
             try {
-              if (!await isOrgMemberLogin(this.db,orgId,d.to)) continue;
-              const room = await this.db.prepare("SELECT 1 FROM businesses WHERE org_id=?1 AND 'b:'||slug=?2 AND archived_at IS NULL").bind(orgId,channel).first();
-              if (!room || !await resolveChannel(this.db,orgId,{login:d.to},channel)) continue;
+              const slug = channel.slice(2);
+              if (!d.to || businessSlug(slug) !== slug) continue;
+              if (!await mayDeliverRoomMessage(this.db, orgId, slug, d.to)) continue;
             } catch { continue; }
           }
           this.sendTo(orgId, d.to, d.event);
