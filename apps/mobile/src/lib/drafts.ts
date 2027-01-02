@@ -14,6 +14,15 @@ const previousKey = (orgId: string, channel: string) => `honmaru.draft.${`${orgI
 type Store = 'chat' | 'v2'
 const keyOf = (orgId: string, channel: string, store: Store) => store === 'v2' ? previousKey(orgId, channel) : `honmaru.draft.${JSON.stringify([orgId, channel]).replace(/[^A-Za-z0-9.-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}`
 
+export async function clearSentChatDraft(orgId: string, box: string, sentId: string): Promise<void> {
+  const saved = await loadDraft(orgId, box)
+  // An edit can arrive while reading. Compare and queue the clear together.
+  const latest = current.get(keyOf(orgId, box, 'chat')) ?? saved
+  if (latest && JSON.parse(latest)?.id === sentId) {
+    void saveDraft(orgId, box, '').catch(() => {})
+  }
+}
+
 async function index(): Promise<string[]> {
   try { return JSON.parse((await SecureStore.getItemAsync(INDEX_KEY)) || '[]') } catch { return [] }
 }
