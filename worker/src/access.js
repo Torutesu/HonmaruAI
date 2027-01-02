@@ -165,10 +165,12 @@ export async function liveChannelReaders(db, orgId, key, logins) {
   const parties = direct ? await audienceOf(db, orgId, key) : null;
   const candidates = parties ? logins.filter(login => parties.includes(login)) : logins;
   if (!candidates.length) return [];
+  // Keep the online logins first so SQLite looks up each candidate instead of
+  // walking the workspace membership list when planner statistics are missing.
   const { results = [] } = await db.prepare(`
     SELECT u.login FROM json_each(?3) AS candidate
-    JOIN users u ON u.login = candidate.value
-    JOIN memberships m ON m.org_id = ?1 AND m.user_github_id = u.github_id
+    CROSS JOIN users u ON u.login = candidate.value
+    CROSS JOIN memberships m ON m.org_id = ?1 AND m.user_github_id = u.github_id
     LEFT JOIN businesses b ON b.org_id = ?1 AND b.slug = ?4
     WHERE ?5 = 1 OR (
       b.archived_at IS NULL
