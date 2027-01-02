@@ -34,6 +34,8 @@ import { harnessApi, type AppConversation } from '../utils/harness'
 import { HarnessRoomResources } from './HarnessRoomResources'
 import { closedThreadView, type ShowLatestReplies, type ThreadSnapshot } from '../utils/threadMessageCache'
 import { channelMessageCache, mergeLatestMessages } from '../utils/channelMessageCache'
+import { desktopApp } from '../utils/desktop'
+import { LONG_ABSENCE_MS } from '../utils/resync'
 import { reconcileMessage } from '../utils/messageState'
 import { ReadGuard } from '../utils/readGuard'
 import { mergeInboxRows, trackInboxRead, useReplyInboxUpdates } from '../utils/replyInboxUpdates'
@@ -491,8 +493,12 @@ export const ClassicList: React.FC<Props> = ({
     const before = referenceReads.current.begin()
     const identity = referenceIdentityRef.current
     const accountCurrent = translationFence()
-    return (list: ChannelMessage[]) => {
-      if (accountCurrent() && referenceIdentityRef.current === identity) referenceReads.current.apply(before, list)
+    return (list: ChannelMessage[], history = false) => {
+      if (!accountCurrent() || referenceIdentityRef.current !== identity) return list
+      const references = referenceReads.current
+      const page = history ? references.protectHistory(before, list) : list
+      references.apply(before, page)
+      return page
     }
   }
   const authHeaders = useMemo(() => ({ 'x-session-token': api.sessionToken }), [api.sessionToken])
@@ -500,7 +506,8 @@ export const ClassicList: React.FC<Props> = ({
   /// once when a list, a thread or a profile is opened again, and replaced
   /// by what the server says behind it.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const views = useMemo(() => channelMessageCache(api).views, [api.httpBase, api.orgId, api.sessionToken])
+  const messageCache = useMemo(() => channelMessageCache(api), [api.httpBase, api.orgId, api.sessionToken])
+  const views = messageCache.views
   /// What this device has marked read, held against lists fetched before it
   /// (#217): an older answer never brings the unread back.
   const readGuard = useRef(new ReadGuard()).current
@@ -1045,13 +1052,14 @@ export const ClassicList: React.FC<Props> = ({
   const [threadItems, setThreadItems] = useState<ThreadItem[] | null>(() => views.get<ThreadItem[]>('threads') ?? null)
   useEffect(() => { if (threadItems) views.set('threads', threadItems, { read: false }) }, [threadItems, views])
   const loadThreads = useCallback(() => {
+    const allowed = messageCache.beginRead()
     const ticket = readGuard.ask('threads')
     const readReferences = referenceRead()
     return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/threads?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!data || !readGuard.fresh('threads', ticket)) return
-        const list = readGuard.threadList<ThreadItem>(data.threads || [])
+        const list = readGuard.threadList<ThreadItem>(data.threads || []).filter(item => allowed(item.parent.channel))
         readReferences(list.flatMap(x => [x.parent, ...x.replies]))
         views.set('threads', list); setThreadItems(list)
       })
@@ -1093,6 +1101,7 @@ export const ClassicList: React.FC<Props> = ({
   const [activityPick, setActivityPick] = useState<string | null>(null)
   const [appActivityUnavailable, setAppActivityUnavailable] = useState(false)
   const loadActivity = useCallback(() => {
+    const allowed = messageCache.beginRead()
     const ticket = readGuard.ask('activity')
     const readReferences = referenceRead()
     return trackInboxRead(inboxReads, fetch(`${api.httpBase}/channels/activity?orgId=${encodeURIComponent(api.orgId)}`, { headers: authHeaders })
@@ -1100,7 +1109,7 @@ export const ClassicList: React.FC<Props> = ({
       .then((data) => {
         if (!data || !readGuard.fresh('activity', ticket)) return
         setAppActivityUnavailable(data.appActivityUnavailable === true)
-        const list = readGuard.activity<ActivityItem>(data.items || [], activityKey)
+        const list = readGuard.activity<ActivityItem>(data.items || [], activityKey).filter(item => allowed(item.message.channel))
         readReferences(list.map(x => x.message))
         views.set('activity', list); setActivityItems(list)
       })
@@ -1804,7 +1813,6 @@ export const ClassicList: React.FC<Props> = ({
     for (const c of [...pending, ...sent, ...decided]) map.set(c.id, c)
     return map
   }, [pending, sent, decided])
-  const messageCache = useMemo(() => channelMessageCache(api), [api.httpBase, api.orgId, api.sessionToken])
   const cacheScope = useRef<typeof messageCache | null>(messageCache)
   cacheScope.current = messageCache
   const [messages, setMessages] = useState<Record<string, ChannelMessage[]>>(() => ({ ...messageCache.messages }))
@@ -1881,65 +1889,107 @@ export const ClassicList: React.FC<Props> = ({
   // Whether there is more above what is loaded, per conversation: the
   // Worker's `more`, or, from one that does not say, a full page of PAGE.
   const [more, setMore] = useState<Record<string, boolean>>(() => ({ ...messageCache.more }))
+  // A complete refresh proves there is nothing before the first row,
+  // even when its ID still matches a pending pagination cursor.
+  const completeHistory = useRef(new Map<string, number>())
+  const loadingOlder = useRef<{ channel: string; controller: AbortController } | null>(null)
   useEffect(() => {
     cacheScope.current = messageCache
     // Events are not received by this component while it is unmounted.
-    return () => { cacheScope.current = null; messageCache.invalidate() }
+    return () => {
+      cacheScope.current = null
+      loadingOlder.current?.controller.abort()
+      messageCache.invalidate()
+    }
   }, [messageCache])
   useEffect(() => { messageCache.remember(messages, more) }, [messageCache, messages, more])
+  const onRoomDenied = useRef<((channel: string) => void) | null>(null)
+  const denyRoom = useCallback((channel: string) => {
+    if (cacheScope.current !== messageCache) return
+    messageCache.forget(channel)
+    if (loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
+    setThreadItems(items => items && items.filter(item => item.parent.channel !== channel))
+    setActivityItems(items => items && items.filter(item => item.message.channel !== channel))
+    if (shownNow.current.view === channel) setPins(null)
+    if (shownNow.current.threadChannel === channel) setThread(null)
+    referenceReads.current.deny(channel)
+    setReplyingTo(prev => prev?.view === channel ? null : prev)
+    setThreadReplying(prev => prev?.quote.source?.channel === channel ? null : prev)
+    setMessages(prev => { const next = { ...prev }; delete next[channel]; return next })
+    onRoomDenied.current?.(channel)
+    setMore(prev => ({ ...prev, [channel]: false }))
+  }, [messageCache])
   const PAGE = 150
+  const passiveRows = useRef(new WeakSet<ChannelMessage>())
   /// The newest page, laid over what is loaded rather than in place of it:
   /// it is read again on every answer from the AI and after a reconnect, and
   /// replacing took away the older pages somebody had scrolled up to read.
   /// Whether there is more above stays loadOlder's to say once those are
   /// loaded; only a hole too big to join starts again from the page.
-  const loadMessages = useCallback((channel: string, force = true) => messageCache.load(channel, async (isCurrent) => {
+  const loadMessages = useCallback((channel: string, force = true, returnedAt?: number) => messageCache.load(channel, async (isCurrent, signal) => {
     const before = messagesRef.current[channel] || []
     const readReferences = referenceRead()
-    return fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}`, { headers: authHeaders })
+    return fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}`, { headers: authHeaders, signal })
       .then((r) => {
         // The server's own share of the read, apart from the network's (#845).
         const server = r.ok ? serverTotal(r) : null
         if (server !== null) perfSample('read.server', server)
-        if ([401, 403, 404].includes(r.status) && isCurrent() && cacheScope.current === messageCache) {
-          messageCache.forget(channel)
-          readReferences([...referenceUpdates.current.values()].filter(m => m.channel === channel).map(m => missingReplySource(m.id, channel)))
-          setReplyingTo(prev => prev?.view === channel ? { ...prev, quote: { ...prev.quote, deleted: true, source: undefined, excerpt: '' } } : prev)
-          setThreadReplying(prev => prev?.quote.source?.channel === channel ? { ...prev, quote: { ...prev.quote, deleted: true, source: undefined, excerpt: '' } } : prev)
-          setMessages((prev) => { const next = { ...prev }; delete next[channel]; return next })
-        }
+        if ([401, 403, 404, 410].includes(r.status) && isCurrent()) denyRoom(channel)
         return r.ok ? r.json() : null
       })
       .then((data) => {
         if (!data || !isCurrent() || cacheScope.current !== messageCache) return false
         // What is still on its way, or did not go, is only here: kept —
         // and what did not go before this page loaded, back where it was.
-        const page = (data.messages || []) as ChannelMessage[]
-        readReferences(page)
+        const snapshot = (data.messages || []) as ChannelMessage[]
         const had = messagesRef.current[channel]
+        const gap = leavesGap(had, snapshot, PAGE)
+        // Keep the loaded pages if the latest page can't join them while
+        // the reader is scrolled up or has moved to a different Room.
+        if (returnedAt !== undefined && gap && (shownNow.current.view !== channel || !pinned.current)) return false
+        const page = readReferences(snapshot, true)
+        const hasMore = hasOlder(data, PAGE)
+        if (returnedAt !== undefined) {
+          // A post from another device is history, even when it is mine.
+          for (const row of page) passiveRows.current.add(row)
+          if (gap && loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
+        }
         const back = heldFor(channel, undefined, page)
-        setMessages((prev) => ({ ...prev, [channel]: withHeld(mergeLatestMessages(prev[channel] || [], page, before, leavesGap(prev[channel], page, PAGE), !hasOlder(data, PAGE)), back) }))
-        if (!hasOlder(data, PAGE) || leavesGap(had, page, PAGE) || !reachesPast(had, page)) setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
+        setMessages((prev) => ({
+          ...prev,
+          [channel]: withHeld(mergeLatestMessages(prev[channel] || [], page, before, gap, !hasMore)
+            .filter(m => !m.deleted || (!m.parentId && m.replyCount)), back),
+        }))
+        if (!hasMore || gap || !reachesPast(had, snapshot)) setMore((prev) => ({ ...prev, [channel]: hasMore }))
         maybeNewEmoji(page.map((m) => `${m.body || ''} ${(m.reactions || []).map((r) => r.emoji).join(' ')}`).join(' '))
+        if (!hasOlder(data, PAGE)) {
+          completeHistory.current.set(channel, (completeHistory.current.get(channel) || 0) + 1)
+          if (loadingOlder.current?.channel === channel) loadingOlder.current.controller.abort()
+        }
+        messageCache.threads.authorize(channel)
         return true
       })
       .catch(() => false) // Keep cached messages visible offline; failed loads may retry.
-  }, force), [api.httpBase, api.orgId, authHeaders, maybeNewEmoji, messageCache])
+  }, force, returnedAt), [api.httpBase, api.orgId, authHeaders, maybeNewEmoji, messageCache])
   // Scrolled to the top: the page before, kept in place as it arrives.
   // Keep the request flag out of the timeline's render while history is waiting.
   const olderRequest = useMemo(createOlderRequest, [messageCache])
   const keepScroll = useRef<number | null>(null)
   const loadOlder = useCallback(async (channel: string) => {
+    const allowed = messageCache.beginRead()
     const list = messagesRef.current[channel]
-    if (olderRequest.getChannel() || !list?.length || !more[channel]) return
+    if (loadingOlder.current || !list?.length || !more[channel]) return
+    const controller = new AbortController()
+    loadingOlder.current = { channel, controller }
     olderRequest.setChannel(channel)
+    const readReferences = referenceRead()
     try {
-      const readReferences = referenceRead()
-      const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders })
+      const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders, signal: controller.signal })
+      if (!allowed(channel) || cacheScope.current !== messageCache) return
+      if ([401, 403, 404, 410].includes(res.status)) { denyRoom(channel); return }
       const data = res.ok ? await res.json() : null
-      if (!data || cacheScope.current !== messageCache) return
-      const older = (data.messages || []) as ChannelMessage[]
-      readReferences(older)
+      if (!data || !allowed(channel) || controller.signal.aborted || cacheScope.current !== messageCache) return
+      const older = readReferences(data.messages || [], true).filter(m => !m.deleted || (!m.parentId && m.replyCount))
       // A place is kept only for a page that puts something above. One that
       // adds nothing (the conversation had exactly a page) changes no length,
       // and the place kept would be used by whatever arrived next — a jump
@@ -1957,6 +2007,7 @@ export const ClassicList: React.FC<Props> = ({
       })
       setMore((prev) => ({ ...prev, [channel]: hasOlder(data, PAGE) }))
     } catch { /* try again on the next scroll */ } finally {
+      loadingOlder.current = null
       olderRequest.setChannel(null)
     }
   }, [api.httpBase, api.orgId, authHeaders, messageCache, more, olderRequest])
@@ -1970,15 +2021,18 @@ export const ClassicList: React.FC<Props> = ({
   }, [view, loadMessages])
   /// A thread's replies, the same way: kept for when it is opened, from
   /// Threads, Activity or its "replies" line.
-  const readThreadPage = useCallback(async (channel: string, parentId: string, before?: string) => {
+  const readThreadPage = useCallback(async (channel: string, parentId: string, before?: string, signal?: AbortSignal) => {
     if (cacheScope.current !== messageCache) return { status: 0, data: null }
     const readReferences = referenceRead()
     const query = new URLSearchParams({ orgId: api.orgId, channel, messageId: parentId, limit: '50' })
     if (before) query.set('before', before)
-    const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders })
+    const response = await fetch(`${api.httpBase}/channels/thread?${query}`, { headers: authHeaders, signal })
+    const error = response.status === 404 ? await response.json().catch(() => null) : null
     const data = response.ok ? await response.json() : null
+    // Only an explicit missing thread is scoped to the conversation.
+    const roomDenied = [401, 403, 404, 410].includes(response.status) && !(response.status === 404 && error?.message === 'No such thread.')
     const onCommit = data?.parent ? () => readReferences([data.parent, ...(data.replies || [])]) : undefined
-    return { status: response.status, data, onCommit }
+    return { status: response.status, data, onCommit, onRoomDenied: roomDenied ? () => denyRoom(channel) : undefined }
   }, [api.httpBase, api.orgId, authHeaders, messageCache])
   const loadThread = useCallback((channel: string, parentId: string, force = false, showLatest?: ShowLatestReplies) => messageCache.threads.load(channel, parentId, before => readThreadPage(channel, parentId, before), force, showLatest), [messageCache, readThreadPage])
   const prefetchThread = useCallback((channel: string, parentId: string | null | undefined) => {
@@ -2749,6 +2803,25 @@ export const ClassicList: React.FC<Props> = ({
   // Which conversation is on screen, for the sound a new message makes.
   const openView = !special ? (current?.view || null) : null
   useEffect(() => { setOpenView(openView); return () => { setOpenView(null) } }, [openView])
+  useEffect(() => {
+    if (!openView?.startsWith('b:') || desktopApp()) return
+    let hiddenAt: number | null = null
+    const onVisibility = () => {
+      const now = Date.now()
+      if (document.visibilityState !== 'visible') {
+        hiddenAt ??= now
+        return
+      }
+      const away = hiddenAt === null ? 0 : now - hiddenAt
+      hiddenAt = null
+      // Let Dashboard handle long sleeps. A shorter sleep can strand an
+      // apparently open socket until the next heartbeat.
+      if (away >= 15_000 && away <= LONG_ABSENCE_MS && navigator.onLine) void loadMessages(openView, true, now)
+    }
+    onVisibility()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [openView, loadMessages])
   const [laterItems, setLaterItems] = useState<Array<{ id: string; remindAt: string | null; remindedAt: string | null; message: ChannelMessage }> | null>(null)
   // Marked done here: kept out of the list even when a load that began
   // before the Done lands after it.
@@ -3048,7 +3121,8 @@ export const ClassicList: React.FC<Props> = ({
   const refreshQuotedSources = useCallback(async (channel: string, ids: string[]) => {
     const accountCurrent = translationFence()
     const readReferences = referenceRead()
-    const current = () => accountCurrent() && referenceIdentityRef.current === referenceIdentity && cacheScope.current === messageCache
+    const allowed = messageCache.beginRead()
+    const current = () => allowed(channel) && accountCurrent() && referenceIdentityRef.current === referenceIdentity && cacheScope.current === messageCache
     for (const batch of translationBatches(ids)) {
       if (!current()) return
       const query = new URLSearchParams({ orgId: api.orgId, channel, sourceIds: JSON.stringify(batch) })
@@ -3056,11 +3130,13 @@ export const ClassicList: React.FC<Props> = ({
       if (!current()) return
       const data = res?.ok ? await res.json().catch(() => null) : null
       if (!current()) return
-      const missing: unknown[] = Array.isArray(data?.missingIds) ? data.missingIds : ([401, 403, 404].includes(res?.status || 0) ? batch : [])
+      const denied = [401, 403, 404, 410].includes(res?.status || 0)
+      const missing: unknown[] = denied ? batch : Array.isArray(data?.missingIds) ? data.missingIds : []
       if (!data && !missing.length) continue
       const sources: ChannelMessage[] = [
         ...(Array.isArray(data?.messages) ? data.messages : []),
-        ...missing.filter((id): id is string => typeof id === 'string' && batch.includes(id)).map((id) => missingReplySource(id, channel)),
+        ...missing.filter((id): id is string => typeof id === 'string' && batch.includes(id)).map((id) =>
+          denied ? referenceReads.current.hiddenSource(id, channel) : missingReplySource(id, channel)),
       ]
       readReferences(sources)
       void translate(channel, sources)
@@ -3325,8 +3401,8 @@ export const ClassicList: React.FC<Props> = ({
   const messagesRef = useRef(messages)
   messagesRef.current = messages
   /// Where you are now, for a send that answers after you may have moved on.
-  const shownNow = useRef({ view: openView, thread: threadOpenParent })
-  shownNow.current = { view: openView, thread: threadOpenParent }
+  const shownNow = useRef({ view: openView, thread: threadOpenParent, threadChannel: thread?.channel })
+  shownNow.current = { view: openView, thread: threadOpenParent, threadChannel: thread?.channel }
   /// What is in the boxes now — words, and files going with them — for an
   /// answer that comes after more may have been written.
   const boxes = useRef({ draft, thread: threadDraft, files: uploads.items.length, threadFiles: threadUploads.items.length })
@@ -3788,9 +3864,11 @@ export const ClassicList: React.FC<Props> = ({
   }, [])
   const loadPins = async (channel: string) => {
     if (pins) { setPins(null); return }
+    const allowed = messageCache.beginRead()
     const readReferences = referenceRead()
     const res = await fetch(`${api.httpBase}/channels/pins?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}`, { headers: authHeaders }).catch(() => null)
     const data = res?.ok ? await res.json().catch(() => null) : null
+    if (!allowed(channel) || cacheScope.current !== messageCache) return
     if (data) readReferences(data.messages || [])
     setPins(data?.messages || [])
   }
@@ -3889,8 +3967,10 @@ export const ClassicList: React.FC<Props> = ({
     knowsReply: message => Boolean(threadItems?.some(item => item.parent.id === message.parentId)
       || activityItems?.some(item => item.message.id === message.id)),
     prepareUpdate: parentId => {
+      const allowed = messageCache.beginRead()
       const readReferences = referenceRead()
       return ({ thread, items }) => {
+        if ((thread && !allowed(thread.parent.channel)) || items.some(item => !allowed(item.message.channel))) return
         const threadList = thread ? readGuard.threadList([thread]) : []
         const activityList = readGuard.activity(items, activityKey)
         readReferences([...threadList.flatMap(item => [item.parent, ...item.replies]), ...activityList.map(item => item.message)])
@@ -4168,23 +4248,48 @@ export const ClassicList: React.FC<Props> = ({
       void openThread(channel, parent)
       return true
     }
-    let list = messagesRef.current[channel] || []
+    const allowed = messageCache.beginRead()
+    const current = () => cacheScope.current === messageCache && allowed(channel)
+    const revision = completeHistory.current.get(channel)
+    const historyCurrent = () => current() && revision === completeHistory.current.get(channel)
+    const initial = messagesRef.current[channel] || []
+    const anchor = initial[0]?.id
+    let cursor = initial[0]
     let older = more[channel]
-    for (let page = 0; page < 20 && older && list.length && !list.some((m) => m.id === cite.id); page += 1) {
-      const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(list[0])}`, { headers: authHeaders }).catch(() => null)
+    const pages: ChannelMessage[][] = []
+    const readReferences = referenceRead()
+    const seen = new Set(initial.map(row => row.id))
+    for (let page = 0; page < 20 && older && cursor && !seen.has(cite.id); page += 1) {
+      const res = await fetch(`${api.httpBase}/channels/messages?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(channel)}&${olderThan(cursor)}`, { headers: authHeaders }).catch(() => null)
+      if (!current()) return false
+      if (res && [401, 403, 404, 410].includes(res.status)) { denyRoom(channel); return false }
       const data = res?.ok ? await res.json().catch(() => null) : null
-      if (!data) break
-      const got = (data.messages || []) as ChannelMessage[]
-      const known = new Set(list.map((m) => m.id))
-      list = [...got.filter((m) => !known.has(m.id)), ...list]
+      if (!current()) return false
+      if (!data || !historyCurrent() || messagesRef.current[channel]?.[0]?.id !== anchor) break
       older = hasOlder(data, PAGE)
+      const got = ((data.messages || []) as ChannelMessage[]).filter(row => !seen.has(row.id))
+      if (!got.length) break
+      pages.push(got)
+      for (const row of got) seen.add(row.id)
+      cursor = got[0]
     }
-    // Pages loaded around what was held; what is only here is as it is now.
-    const merged = list.filter((m) => !isTemp(m))
-    setMessages((prev) => ({ ...prev, [channel]: keepTemps(merged, prev[channel]) }))
-    setMore((prev) => ({ ...prev, [channel]: Boolean(older) }))
-    setTimeout(() => jumpTo(cite.id), 80)
-    return list.some((m) => m.id === cite.id)
+    // Only prepend the requested history. A refresh or a live edit may have
+    // changed everything after the cursor while the quote was loading.
+    const latest = messagesRef.current[channel] || []
+    let found = latest.some(row => row.id === cite.id)
+    if (historyCurrent() && latest[0]?.id === anchor && pages.length) {
+      const history = readReferences(pages.reverse().flat(), true).filter(row => !row.deleted || (!row.parentId && row.replyCount))
+      found ||= history.some(row => row.id === cite.id)
+      setMessages(prev => {
+        const rows = prev[channel]
+        if (!historyCurrent() || !rows || rows[0]?.id !== anchor) return prev
+        const known = new Set(rows.map(row => row.id))
+        return { ...prev, [channel]: [...history.filter(row => !known.has(row.id)), ...rows] }
+      })
+      setMore(prev => historyCurrent() ? { ...prev, [channel]: Boolean(older) } : prev)
+    }
+    setTimeout(() => { if (current()) jumpTo(cite.id) }, 80)
+    return found
   }
   /// An inline reply's quote, pressed: to the original where it is on
   /// screen, loading back to it when it is further up — and a word, not
@@ -4413,7 +4518,7 @@ export const ClassicList: React.FC<Props> = ({
     const newest = list[list.length - 1]
     const last = followed.current
     const opened = last.el !== el || last.key !== current?.key
-    const newestIsMine = Boolean(newest?.mine && newest.createdAt > last.newestAt)
+    const newestIsMine = Boolean(newest?.mine && newest.createdAt > last.newestAt && !passiveRows.current.has(newest))
     followed.current = { el, key: current?.key, view: current?.view, newestAt: newest?.createdAt || '' }
     const restoring = keepScroll.current !== null
     if (shouldFollow({ opened, atBottom: pinned.current, restoring, newestIsMine })) {

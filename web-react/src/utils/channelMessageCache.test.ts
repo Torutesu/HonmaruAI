@@ -73,3 +73,29 @@ it('keeps older loaded pages until a gap requires starting from the latest page'
   expect(mergeLatestMessages(rows, [rows[2]], rows, false, false)).toEqual(rows)
   expect(mergeLatestMessages(rows, [rows[2]], rows, true, false)).toEqual([rows[2]])
 })
+it('keeps earlier rows on the same timestamp as the latest page boundary', () => {
+  const first = message('1'), second = { ...message('2'), createdAt: first.createdAt }, third = message('3')
+  const rows = [first, second, third]
+  expect(mergeLatestMessages(rows, [second, third], rows, false, false)).toEqual(rows)
+})
+
+it('allows an immediate room retry without reviving pre-denial reads', async () => {
+  const cache = new ChannelMessageCache()
+  const before = cache.beginRead()
+  let finish!: () => void
+  const first = cache.load('a', async current => {
+    await new Promise<void>(done => { finish = done })
+    return current()
+  })
+  await Promise.resolve()
+  cache.forget('a')
+  const retry = vi.fn(async () => true)
+  const next = cache.load('a', retry)
+  await Promise.resolve()
+  expect(retry).toHaveBeenCalledTimes(1)
+  finish()
+  await Promise.all([first, next])
+  expect(before('a')).toBe(false)
+  expect(before('b')).toBe(true)
+  expect(cache.beginRead()('a')).toBe(true)
+})

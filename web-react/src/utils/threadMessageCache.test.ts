@@ -9,6 +9,27 @@ const snapshot = (parent = 'root', replies = [message('1', parent)]): ThreadSnap
 const ok = (data = snapshot()) => ({ status: 200, data })
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done }); return { promise, resolve } }
 afterEach(() => { clearMessageCaches(); vi.restoreAllMocks() })
+it('evicts every denied room thread and fences delayed reads without losing other rooms', async () => {
+  const owner = channelMessageCache({ orgId: 'one', sessionToken: 'a', httpBase: 'https://a.test' })
+  const cache = owner.threads
+  await cache.load('b:a', 'root', async () => ok())
+  cache.remember('b:other', { ...message('root'), channel: 'b:other' }, [], true)
+  const response = deferred<ReturnType<typeof ok>>()
+  const pending = cache.load('b:a', 'second', () => response.promise)
+  await Promise.resolve()
+  owner.forget('b:a')
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+  cache.remember('b:a', message('root'), [message('1', 'root')])
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+  expect(cache.fresh('b:other', 'root')).toBe(true)
+  const fresh = vi.fn(async () => ok(snapshot('second', [])))
+  await cache.load('b:a', 'second', fresh)
+  response.resolve(ok(snapshot('second')))
+  expect(await pending).toBe('obsolete')
+  expect(cache.get('b:a', 'second')?.replies).toEqual([])
+  expect(fresh).toHaveBeenCalledTimes(1)
+})
+
 it('joins hover, click and reopen, with zero new reads for a fresh reopen', async () => {
   const cache = new ThreadMessageCache(), response = deferred<ReturnType<typeof ok>>()
   const read = vi.fn(() => response.promise)
@@ -218,7 +239,24 @@ it('waits for the offline gap to join displayed history before offering replies'
   expect(cache.get('b:a', 'root')).toBeUndefined()
 })
 
-it('discards preview callbacks and denials from an invalidated page read', async () => {
+it('honors a room denial when another reconnect has invalidated the pending page', async () => {
+  const cache = new ThreadMessageCache()
+  await cache.load('b:a', 'root', async () => ok(page(1, 50)))
+  const onRoomDenied = vi.fn()
+  const response = deferred<{ status: number; data: null; onRoomDenied: () => void }>()
+  const read = vi.fn(() => response.promise)
+  const first = cache.load('b:a', 'root', read, true)
+  await Promise.resolve()
+  cache.invalidate()
+  expect(cache.load('b:a', 'root', read, true)).toBe(first)
+  response.resolve({ status: 403, data: null, onRoomDenied })
+  expect(await first).toBe('denied')
+  expect(onRoomDenied).toHaveBeenCalledTimes(1)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(cache.get('b:a', 'root')).toBeUndefined()
+})
+
+it('discards preview callbacks and thread-only failures from an invalidated page read', async () => {
   const cache = new ThreadMessageCache()
   await cache.load('b:a', 'root', async () => ok(page(1, 50)))
   const older = deferred<{ status: number; data: ThreadSnapshot | null }>()
@@ -233,7 +271,7 @@ it('discards preview callbacks and denials from an invalidated page read', async
   const retry = cache.load('b:a', 'root', read, true, vi.fn())
   expect(retry).toBe(refresh)
   expect(isCurrent()).toBe(false)
-  older.resolve({ status: 403, data: null })
+  older.resolve({ status: 404, data: null })
   expect(await retry).toEqual(page(1, 52))
   expect(cache.fresh('b:a', 'root')).toBe(true)
 })

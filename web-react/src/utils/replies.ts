@@ -127,6 +127,8 @@ interface ReferenceRead {
 export class ReferenceReads {
   readonly sources = new Map<string, ChannelMessage>()
   private events = new Map<string, number>()
+  private deniedAt = new Map<string, number>()
+  private hidden = new WeakSet<ChannelMessage>()
   private applied = new Map<string, number>()
   private sequence = 0
   private epoch = 0
@@ -135,17 +137,53 @@ export class ReferenceReads {
     this.sources.clear()
     this.events.clear()
     this.applied.clear()
+    this.deniedAt.clear()
     this.epoch += 1
+  }
+
+  // Losing access hides a source, but doesn't mean the author deleted it.
+  // Only an authenticated read begun after denial can replace the mask.
+  hiddenSource(id: string, channel: string): ChannelMessage {
+    const mask = missingReplySource(id, channel)
+    this.hidden.add(mask)
+    return mask
+  }
+
+  deny(channel: string): void {
+    this.deniedAt.set(channel, ++this.sequence)
+    for (const [key, source] of this.sources) {
+      if (source.channel !== channel || source.deleted) continue
+      this.sources.set(key, this.hiddenSource(source.id, channel))
+    }
   }
 
   receive(source: ChannelMessage): void {
     const key = `${source.channel}:${source.id}`
-    this.sources.set(key, reconcileMessage(this.sources.get(key), source))
+    const previous = this.sources.get(key)
+    if (previous && this.hidden.has(previous) && !source.deleted) return
+    this.sources.set(key, reconcileMessage(previous, source))
     this.events.set(key, ++this.sequence)
   }
 
   begin(): ReferenceRead {
     return { epoch: this.epoch, sequence: ++this.sequence }
+  }
+
+  // A deletion can arrive for a row the reader has never loaded. Keep the
+  // tombstone through the merge so the old page cannot bring that row back.
+  protectHistory(read: ReferenceRead, list: ChannelMessage[]): ChannelMessage[] {
+    return list.map(row => {
+      const key = `${row.channel}:${row.id}`
+      const live = this.sources.get(key)
+      // A refreshed quote can confirm deletion outside the newest page.
+      if (live?.deleted && (!this.hidden.has(live) || (this.applied.get(key) || 0) > read.sequence)) {
+        // A deleted quote has no thread metadata. The deleted starter still
+        // carries the count and timestamp needed to reach surviving replies.
+        return row.deleted && !row.parentId && row.replyCount ? row : live
+      }
+      if ((this.events.get(key) || 0) <= read.sequence) return row
+      return live?.deleted ? live : reconcileMessage(live, row)
+    })
   }
 
   apply(read: ReferenceRead, list: ChannelMessage[]): void {
@@ -156,7 +194,9 @@ export class ReferenceReads {
     }
     const unique = new Map(sources.map(source => [`${source.channel}:${source.id}`, source]))
     for (const [key, source] of unique) {
-      if (this.sources.get(key)?.deleted) continue
+      if ((this.deniedAt.get(source.channel) || 0) > read.sequence) continue
+      const previous = this.sources.get(key)
+      if (previous?.deleted && !this.hidden.has(previous)) continue
       if (source.deleted) {
         this.sources.set(key, source)
         this.applied.set(key, Math.max(this.applied.get(key) || 0, read.sequence))
