@@ -117,6 +117,8 @@ export class WebSocketClient {
         const wsUrl = new URL(url)
         wsUrl.searchParams.set('orgId', orgId)
         const ws = new WebSocket(wsUrl.toString())
+        // A replacement can stay CONNECTING indefinitely.
+        this.stopHeartbeat()
         this.ws = ws
 
         // Every handler answers only for the socket that is current. One that
@@ -212,8 +214,9 @@ export class WebSocketClient {
     if (this.ws !== ws || ws.readyState !== WebSocket.OPEN || this.deadline) return
     try { ws.send('ping') } catch { /* closing already */ }
     this.deadline = setTimeout(() => {
-      this.deadline = null
       if (this.ws !== ws) return
+      // close() may never deliver an event, or deliver it after replacement.
+      this.stopHeartbeat()
       this.reconnectDelay = RECONNECT_MIN_MS
       try { ws.close() } catch { /* already gone */ }
       // A socket that never got as far as closing still gets a new one.
