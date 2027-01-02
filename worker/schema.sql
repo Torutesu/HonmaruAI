@@ -871,6 +871,11 @@ CREATE TABLE IF NOT EXISTS message_files (
 );
 CREATE INDEX IF NOT EXISTS idx_message_files ON message_files(org_id, message_id);
 CREATE INDEX IF NOT EXISTS idx_message_files_unsent ON message_files(message_id, created_at);
+/* The gallery looks up message links and claimed files together. */
+CREATE INDEX IF NOT EXISTS idx_gallery_message_links ON channel_messages(org_id, channel) WHERE instr(body, '://') > 0;
+/* The unary plus makes this an opt-in partial index for the gallery.
+   Other file reads keep using the message or upload indexes. */
+CREATE INDEX IF NOT EXISTS idx_gallery_claimed_files ON message_files(org_id, channel) WHERE +message_id IS NOT NULL;
 
 /* R2 keys whose delete failed, tried again by the cron with backoff until they
    go (files.js deleteMediaKeys / retryMediaDeletions). Without this a refused

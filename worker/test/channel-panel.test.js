@@ -362,15 +362,30 @@ test("a gallery page with a cursor keeps reading past filtered links until it ho
   expect(first.nextCursor).toBeNull();
 });
 
-test("a gallery request stops reading at its scan limit and hands back a cursor", async () => {
+test.each(["missing link index", "missing file index", "many claims", "many links"])("a gallery keeps paging at the scan limit with %s", async (condition) => {
   const { sharedItems, SHARED_SCAN_LIMIT } = await import("../src/channelDetails.js");
   const channel = "b:cafe";
   const base = Date.UTC(2026, 8, 1);
   const old = await say(channel, "mika", "https://example.org/old", new Date(base).toISOString());
-  const rows = [];
-  for (let i = 1; i <= SHARED_SCAN_LIMIT + 5; i++) rows.push([`talk-${i}`, new Date(base + i * 1000).toISOString()]);
-  for (let i = 0; i < rows.length; i += 50) {
-    await env.DB.batch(rows.slice(i, i + 50).map(([id, time]) => env.DB.prepare("INSERT INTO channel_messages(id,org_id,channel,author_login,kind,body,created_at) VALUES(?1,?2,?3,'toru','message','plain talk',?4)").bind(id, ORG, channel, time)));
+  const seq = "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?4)";
+  await env.DB.prepare(`${seq}
+    INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at)
+    SELECT 'talk-' || n,?1,?2,'toru','plain text',?3 FROM seq`)
+    .bind(ORG, channel, new Date(base + 1000).toISOString(), SHARED_SCAN_LIMIT + 5).run();
+  if (condition === "missing link index") {
+    await env.DB.exec("DROP INDEX idx_gallery_message_links");
+  } else if (condition === "missing file index") {
+    await env.DB.exec("DROP INDEX idx_gallery_claimed_files");
+  } else if (condition === "many claims") {
+    await env.DB.prepare(`${seq}
+      INSERT INTO message_files(id,org_id,channel,message_id,uploader,name,type,size,created_at)
+      SELECT 'claim-' || n,?1,?2,'missing-' || n,'toru','old.jpg','image/jpeg',100,?3 FROM seq`)
+      .bind(ORG, channel, new Date(base - 1000).toISOString(), 300).run();
+  } else {
+    await env.DB.prepare(`${seq}
+      INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at,deleted_at)
+      SELECT 'removed-' || n,?1,?2,'toru','https://removed.test',?3,?3 FROM seq`)
+      .bind(ORG, channel, new Date(base - 1000).toISOString(), 300).run();
   }
   let reads = 0;
   const counting = new Proxy(env.DB, { get(db, key) {
@@ -385,4 +400,41 @@ test("a gallery request stops reading at its scan limit and hands back a cursor"
   const second = await sharedItems(env.DB, ORG, channel, [], { limit: 24, before: cursor });
   expect(second.items.map(item => item.id)).toEqual([old]);
   expect(second.nextCursor).toBeNull();
+});
+
+test("the gallery finds older shares after a full page of plain messages", async () => {
+  const { SHARED_SCAN_LIMIT } = await import("../src/channelDetails.js");
+  const channel = "b:cafe", time = "2026-09-23T10:00:00.000Z";
+  const fileOnly = await say(channel, "toru", "", time);
+  const mixed = await say(channel, "mika", "HTTPS://example.org/old, https://user:pass@example.org", time);
+  const removed = await say(channel, "toru", "https://removed.test", time);
+  await say(channel, "mika", "https://hidden.test", time, { parentId: removed });
+  await say(channel, "toru", "https://[", time);
+  const wrongRoom = await say(channel, "toru", "", time);
+  await env.DB.prepare("UPDATE channel_messages SET deleted_at=?1 WHERE org_id=?2 AND id=?3").bind(time, ORG, removed).run();
+  await env.DB.prepare(`INSERT INTO message_files(id,org_id,channel,message_id,uploader,name,type,size,created_at)
+    VALUES ('gallery-old-file',?1,?2,?3,'toru','photo.jpg','image/jpeg',100,?4),
+           ('gallery-mixed-file',?1,?2,?5,'mika','doc.pdf','application/pdf',100,?4),
+           ('gallery-wrong-room',?1,'b:other',?6,'toru','wrong.jpg','image/jpeg',100,?4),
+           ('gallery-wrong-org','personal:other',?2,?6,'stranger','wrong.jpg','image/jpeg',100,?4),
+           ('gallery-unclaimed',?1,?2,NULL,'toru','draft.jpg','image/jpeg',100,?4)`)
+    .bind(ORG, channel, fileOnly, time, mixed, wrongRoom).run();
+  // The shares and the plain rows have the same time so the cursor must use rowid.
+  await env.DB.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?4)
+    INSERT INTO channel_messages(id,org_id,channel,author_login,body,created_at)
+    SELECT 'gallery-plain-' || n,?1,?2,'toru','plain text',?3 FROM seq`)
+    .bind(ORG, channel, time, SHARED_SCAN_LIMIT + 5).run();
+  const page = (before, token = mika) => get("/channels/details?" + q({
+    orgId: ORG, channel, shared: "1", limit: "1", ...(before ? { before } : {}),
+  }), token);
+  const first = await (await page()).json();
+  expect(first.items).toEqual([expect.objectContaining({
+    id: mixed, links: ["HTTPS://example.org/old"], files: [expect.objectContaining({ id: "gallery-mixed-file" })],
+  })]);
+  expect(first.nextCursor).toBeTruthy();
+  const last = await (await page(first.nextCursor)).json();
+  expect(last.items).toEqual([expect.objectContaining({ id: fileOnly, links: [], files: [expect.objectContaining({ id: "gallery-old-file" })] })]);
+  expect(last.nextCursor).toBeNull();
+  expect((await page("bad")).status).toBe(400);
+  expect((await page(null, outsider)).ok).toBe(false);
 });
