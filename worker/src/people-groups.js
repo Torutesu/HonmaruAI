@@ -147,13 +147,16 @@ export async function sidebarSnapshot(db, orgId, login) {
   return { sidebar, version };
 }
 
-export async function saveSidebarIfVersion(db, orgId, login, input, version) {
+export async function saveSidebarIfVersion(db, orgId, login, input, version, writeGuard) {
   const sidebar = cleanSidebar(input);
   const data = JSON.stringify(sidebar);
-  const stmt = version === null
-    ? db.prepare('INSERT INTO sidebar_prefs (org_id,login,data,updated_at) VALUES (?1,?2,?3,?4) ON CONFLICT(org_id,login) DO NOTHING').bind(orgId, login, data, new Date().toISOString())
-    : db.prepare('UPDATE sidebar_prefs SET data=?3,updated_at=?4 WHERE org_id=?1 AND login=?2 AND data=?5').bind(orgId, login, data, new Date().toISOString(), version);
-  const result = await stmt.run();
+  const bindings = [orgId, login, data, new Date().toISOString()];
+  if (version !== null) bindings.push(version);
+  const guard = writeGuard ? writeGuard.sql('?1', '?2', bindings.length + 1) : '1';
+  const sql = version === null
+    ? `INSERT INTO sidebar_prefs (org_id,login,data,updated_at) SELECT ?1,?2,?3,?4 WHERE ${guard} ON CONFLICT(org_id,login) DO NOTHING`
+    : `UPDATE sidebar_prefs SET data=?3,updated_at=?4 WHERE org_id=?1 AND login=?2 AND data=?5 AND ${guard}`;
+  const result = await db.prepare(sql).bind(...bindings, ...(writeGuard?.binds || [])).run();
   return result.meta?.changes ? { sidebar, version: data } : null;
 }
 
