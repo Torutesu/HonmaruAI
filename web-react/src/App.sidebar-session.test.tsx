@@ -2,8 +2,22 @@ import React from 'react'
 import {act, create} from 'react-test-renderer'
 import {afterEach, expect, test, vi} from 'vitest'
 import {SidebarEditQueue, trackSidebarQueue, clearSidebarSessionQueues, hasPendingSidebarQueues} from './utils/sidebarSync'
+import type { ForwardSender } from './utils/forward'
 
-vi.mock('./components/Dashboard', () => ({Dashboard: ({onLogout,onAccountDeleted,onLeft,onSwitchOrg}: {onLogout:()=>void;onAccountDeleted:()=>void;onLeft:()=>void;onSwitchOrg:(org:string)=>void}) => <div><button data-logout onClick={onLogout}>logout</button><button data-deleted onClick={onAccountDeleted}>deleted</button><button data-left onClick={onLeft}>left</button><button data-switch onClick={()=>onSwitchOrg('org2')}>switch</button></div>}))
+vi.mock('./components/Dashboard', () => ({
+  Dashboard: ({ onLogout, onAccountDeleted, onLeft, onSwitchOrg, forwardMessage }: {
+    onLogout: () => void; onAccountDeleted: () => void; onLeft: () => void; onSwitchOrg: (org: string) => void;
+    forwardMessage: ForwardSender;
+  }) => {
+    return <div>
+      <button data-logout onClick={onLogout}>logout</button>
+      <button data-deleted onClick={onAccountDeleted}>deleted</button>
+      <button data-left onClick={onLeft}>left</button>
+      <button data-switch onClick={() => onSwitchOrg('org2')}>switch</button>
+      <button data-forward onClick={() => forwardMessage({ id: 'source', body: 'Source' }, 'b:target', 'Note', 'Reader').catch(() => {})}>forward</button>
+    </div>
+  },
+}))
 vi.mock('./components/ReauthDialog',()=>({ReauthDialog:()=>null}))
 vi.mock('./components/DlpDialog',()=>({DlpDialog:()=>null}))
 vi.mock('./screens/SharedThread',()=>({SharedThread:()=> <div>public thread</div>}))
@@ -36,11 +50,11 @@ async function setup(orgs=[{id:'org'}]) {
   const remove=(type:string,fn:(e:any)=>void)=>listeners.get(type)?.delete(fn)
   const confirm=vi.fn(()=>true)
   vi.stubGlobal('localStorage',localStorage)
-  const location={hash:'#/feed',protocol:'http:',pathname:'/',search:''}
+  const location={hash:'#/feed',protocol:'http:',pathname:'/',search:'',origin:'http://chat.test',href:'http://chat.test/'}
   vi.stubGlobal('location',location)
   vi.stubGlobal('history',{replaceState:vi.fn()})
   vi.stubGlobal('navigator',{onLine:true})
-  vi.stubGlobal('window',{addEventListener:add,removeEventListener:remove,dispatchEvent:(event:Event)=>{for(const fn of listeners.get(event.type)||[])fn(event);return !event.defaultPrevented},confirm,location:{href:''}})
+  vi.stubGlobal('window',{addEventListener:add,removeEventListener:remove,dispatchEvent:(event:Event)=>{for(const fn of listeners.get(event.type)||[])fn(event);return !event.defaultPrevented},confirm,location})
   vi.stubGlobal('document',{addEventListener:add,removeEventListener:remove,visibilityState:'visible'})
   vi.stubGlobal('fetch',vi.fn(async (url:string)=>({ok:true,status:200,json:async()=>url.endsWith('/me')?{login:'reader',orgs}:{}})))
   let tree!:ReturnType<typeof create>
@@ -235,4 +249,54 @@ test('a different session found on returning from a public page clears the old q
   expect(pending.aborted).toBe(true)
   expect(JSON.stringify(ui.tree.toJSON())).toContain('Pending sidebar changes were discarded')
   act(()=>ui.tree.unmount())
+})
+
+
+test('forward retry survives a public page remount and resets on account change', async () => {
+  const ui = await setup()
+  const sends: Array<{ id: string; token: string | null }> = []
+  const delivered = new Set<string>()
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const url = String(input)
+    const token = new Headers(init?.headers).get('x-session-token')
+    if (url.endsWith('/me')) return Response.json({ login: token === 'new-token' ? 'other' : 'reader', orgs: [{ id: 'org' }] })
+    if (!url.endsWith('/channels/messages')) return original(input, init)
+    const id = JSON.parse(String(init?.body)).clientId
+    sends.push({ id, token })
+    delivered.add(id)
+    if (sends.length === 1 || sends.length === 3) throw Error('Response lost')
+    return Response.json({})
+  })
+  const forward = () => act(async () => ui.tree.root.findByProps({ 'data-forward': true }).props.onClick())
+  const go = (hash: string) => act(async () => {
+    ui.location.hash = hash
+    ui.fire('hashchange', {})
+  })
+
+  try {
+    await forward()
+    expect(delivered.size).toBe(1)
+
+    await go('#/shared/synthetic')
+    expect(JSON.stringify(ui.tree.toJSON())).toContain('public thread')
+    await go('#/feed')
+    await forward()
+    expect(delivered.size).toBe(1)
+    expect(sends[1]).toEqual(sends[0])
+
+    await forward()
+    expect(delivered.size).toBe(2)
+    await go('#/shared/synthetic')
+    ui.values.set('sessionToken', 'new-token')
+    ui.values.set('userId', 'other')
+    await act(async () => ui.fire('storage', { key: 'sessionToken', oldValue: 'old-token', newValue: 'new-token' }))
+    await go('#/feed')
+    await forward()
+    expect(delivered.size).toBe(3)
+    expect(sends[3].id).not.toBe(sends[2].id)
+    expect(sends[3].token).toBe('new-token')
+  } finally {
+    act(() => ui.tree.unmount())
+  }
 })

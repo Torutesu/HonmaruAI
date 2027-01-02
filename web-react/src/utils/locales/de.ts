@@ -1024,6 +1024,7 @@ const table: Record<string, string> = {
   'Enter to send · ⌘Enter sends and asks your AI for a decision': 'Enter sendet · ⌘Enter sendet und bittet deine KI um eine Entscheidung',
   'Send as a decision': 'Als Entscheidung senden',
   'That did not send. Try again.': 'Nicht gesendet. Versuch es noch einmal.',
+  'Too many forwards are still unconfirmed. Retry an earlier forward before starting another.': 'Zu viele Weiterleitungen sind noch unbestätigt. Versuche zuerst, eine frühere Weiterleitung erneut zu senden.',
   'That could not become a decision. Try again.': 'Daraus wurde keine Entscheidung. Versuch es noch einmal.',
   'New messages': 'Neue Nachrichten',
   '1 reply': '1 Antwort',

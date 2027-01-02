@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
 import { myNumberValid, luhnValid, cleanPattern, scan, DETECTORS } from "../src/dlp.js";
@@ -14,14 +14,16 @@ const ORG = "personal:dlp";
 let toru; let mika;
 const pending = [];
 const ctx = { waitUntil: (p) => pending.push(p) };
-const call = async (path, token, { method = "GET", body } = {}) => {
+const call = async (path, token, { method = "GET", body } = {}, bindings = {}) => {
   const res = await worker.fetch(new Request("https://example.com" + path, {
     method, headers: { "content-type": "application/json", "x-session-token": token }, ...(body ? { body: JSON.stringify(body) } : {}),
-  }), { ...env, OPENAI_API_KEY: undefined }, ctx);
+  }), { ...env, OPENAI_API_KEY: undefined, ...bindings }, ctx);
   while (pending.length) await pending.shift();
   return res;
 };
-const post = (token, text, extra = {}) => call("/channels/messages", token, { method: "POST", body: { orgId: ORG, channel: "b:cafe", body: text, ...extra } });
+const post = (token, text, extra = {}, bindings) => call("/channels/messages", token, {
+  method: "POST", body: { orgId: ORG, channel: "b:cafe", body: text, ...extra },
+}, bindings);
 const rule = (token, body) => call("/orgs/dlp", token, { method: "POST", body: { orgId: ORG, ...body } });
 
 beforeEach(async () => {
@@ -153,6 +155,138 @@ const upload = async (token, bytes, type, name) => {
   expect(res.status).toBe(201);
   return (await res.json()).file.id;
 };
+
+// Run a hook around the metadata or rule read while all other queries use D1.
+function interceptReads(match, read) {
+  return new Proxy(env.DB, {
+    get(db, prop) {
+      if (prop === "prepare") return (sql) => {
+        const stmt = db.prepare(sql);
+        if (!match(sql)) return stmt;
+        return { bind: (...args) => ({ all: () => read(() => stmt.bind(...args).all()) }) };
+      };
+      const value = db[prop];
+      return typeof value === "function" ? value.bind(db) : value;
+    },
+  });
+}
+
+const readsFileMetadata = (sql) => sql.startsWith("SELECT id, name, type, size");
+const readsEnabledRules = (sql) => sql.startsWith("SELECT * FROM dlp_rules") && sql.includes("AND enabled = 1");
+
+async function expectUnsent(id) {
+  const file = await env.DB.prepare("SELECT message_id FROM message_files WHERE org_id = ?1 AND id = ?2").bind(ORG, id).first();
+  expect(file.message_id).toBeNull();
+  for (const table of ["channel_messages", "channel_message_delivery", "scheduled_messages"]) {
+    const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE org_id = ?1`).bind(ORG).first();
+    expect(count.n).toBe(0);
+  }
+}
+
+test("an attachment sends without storage reads when only another workspace has an enabled rule", async () => {
+  const { rule: ownRule } = await (await rule(toru, { kind: "keywords", name: "Marker", keywords: "marker", action: "block" })).json();
+  await call(`/orgs/dlp/${ownRule.id}`, toru, { method: "PATCH", body: { orgId: ORG, enabled: false } });
+  await env.DB.prepare(`INSERT INTO dlp_rules (id,org_id,name,kind,pattern,action,enabled,created_by,created_at,updated_at)
+    SELECT 'other-rule','other',name,kind,pattern,action,1,created_by,created_at,updated_at FROM dlp_rules WHERE org_id = ?1 AND id = ?2`)
+    .bind(ORG, ownRule.id).run();
+  const id = await upload(mika, "marker", "text/plain", "notes.txt");
+  const get = vi.fn(async () => { throw new Error("Storage unavailable"); });
+  const res = await post(mika, "", { files: [id] }, { MEDIA: { get } });
+  expect(res.status).toBe(201);
+  expect((await res.json()).message.files.map((file) => file.id)).toEqual([id]);
+  expect(get).not.toHaveBeenCalled();
+});
+
+test("a file-only send sees a rule enabled during preparation and tightened during extraction", async () => {
+  const { rule: ownRule } = await (await rule(toru, { kind: "keywords", name: "Marker", keywords: "marker", action: "warn" })).json();
+  await call(`/orgs/dlp/${ownRule.id}`, toru, { method: "PATCH", body: { orgId: ORG, enabled: false } });
+  const id = await upload(mika, "marker", "text/plain", "notes.txt");
+  const order = [];
+  const DB = interceptReads((sql) => readsFileMetadata(sql) || readsEnabledRules(sql), async (read) => {
+    const result = await read();
+    if (!order.length) {
+      order.push("metadata");
+      await env.DB.prepare("UPDATE dlp_rules SET enabled = 1 WHERE org_id = ?1 AND id = ?2").bind(ORG, ownRule.id).run();
+    } else {
+      order.push("rules");
+    }
+    return result;
+  });
+  const MEDIA = { async get(...args) {
+    order.push("storage");
+    await env.DB.prepare("UPDATE dlp_rules SET action = 'block' WHERE org_id = ?1 AND id = ?2").bind(ORG, ownRule.id).run();
+    return env.MEDIA.get(...args);
+  } };
+  const relay = vi.fn();
+  const res = await post(mika, "", { files: [id], dlpAck: true }, { DB, MEDIA, ORG_RELAY: { idFromName: relay } });
+  expect(res.status).toBe(422);
+  expect(await res.json()).toMatchObject({ code: "dlp-blocked", rules: ["Marker"], files: ["notes.txt"] });
+  expect(order).toEqual(["metadata", "rules", "storage", "rules"]);
+  await expectUnsent(id);
+  expect(relay).not.toHaveBeenCalled();
+});
+
+test.each(["throw", "unsuccessful result"])("an unavailable attachment rule hint (%s) still checks active rules", async (failure) => {
+  await rule(toru, { kind: "keywords", name: "Marker", keywords: "marker", action: "block" });
+  const id = await upload(mika, "marker", "text/plain", "notes.txt");
+  const unavailable = vi.fn(async () => {
+    if (failure === "throw") throw new Error("D1 hint unavailable");
+    return { success: false, results: [] };
+  });
+  const DB = interceptReads((sql) => readsFileMetadata(sql) && sql.includes("EXISTS"), unavailable);
+  const res = await post(mika, "", { files: [id] }, { DB });
+  expect(res.status).toBe(422);
+  expect(unavailable).toHaveBeenCalledTimes(1);
+  await expectUnsent(id);
+});
+
+test.each([
+  { part: "metadata" },
+  { part: "metadata", result: { success: false, results: [] } },
+  { part: "rules" },
+  { part: "rules", result: { success: false, results: [] } },
+  { part: "rules", result: { success: false, results: [] }, noRules: true },
+  { part: "rules", result: { success: true }, noRules: true },
+  { part: "storage" },
+  { part: "body" },
+])("attachment $part failure ($result, no rules: $noRules) refuses then retries once", async ({ part, result, noRules }) => {
+  if (!noRules) await rule(toru, { kind: "keywords", name: "Marker", keywords: "marker", action: "block" });
+  const id = await upload(mika, "clean text", "text/plain", "notes.txt");
+  const unavailable = vi.fn(async () => {
+    if (result) return result;
+    throw new Error("Attachment policy dependency unavailable");
+  });
+  const DB = interceptReads(part === "metadata" ? readsFileMetadata : (sql) => part === "rules" && readsEnabledRules(sql), unavailable);
+  const get = part === "storage" ? unavailable : vi.fn(part === "body" ? async () => ({ arrayBuffer: unavailable }) : env.MEDIA.get.bind(env.MEDIA));
+  const fetch = vi.fn(async () => new Response("{}"));
+  const ORG_RELAY = { idFromName: (name) => name, get: () => ({ fetch }) };
+  const send = { files: [id], clientId: "tmp-dlp-retry" };
+
+  const refused = await post(mika, "", send, { DB, MEDIA: { get }, ORG_RELAY });
+  expect(refused.status).toBe(503);
+  expect(await refused.json()).toMatchObject({ code: "dlp-unavailable" });
+  expect(unavailable).toHaveBeenCalled();
+  if (noRules) expect(get).not.toHaveBeenCalled();
+  await expectUnsent(id);
+  expect(fetch).not.toHaveBeenCalled();
+
+  const retried = await post(mika, "", send, { ORG_RELAY });
+  expect(retried.status).toBe(201);
+  const { message } = await retried.json();
+  expect(message.files.map((file) => file.id)).toEqual([id]);
+
+  const replayed = await post(mika, "", send, { ORG_RELAY });
+  expect(replayed.status).toBe(200);
+  expect((await replayed.json()).message).toMatchObject({ id: message.id, files: [{ id }] });
+  const events = fetch.mock.calls.flatMap(([, init]) => JSON.parse(init.body).events || []);
+  expect(events.filter((event) => event.name === "channel_message").map((event) => event.value.message.id)).toEqual([message.id]);
+  expect((await env.DB.prepare("SELECT id FROM channel_messages WHERE org_id = ?1").bind(ORG).all()).results)
+    .toEqual([{ id: message.id }]);
+  expect((await env.DB.prepare("SELECT id FROM message_files WHERE org_id = ?1 AND message_id = ?2").bind(ORG, message.id).all()).results)
+    .toEqual([{ id }]);
+  expect((await env.DB.prepare("SELECT kind, status FROM channel_message_delivery WHERE org_id = ?1 AND message_id = ?2 ORDER BY kind").bind(ORG, message.id).all()).results)
+    .toEqual([{ kind: "live", status: "done" }, { kind: "push", status: "done" }]);
+});
 
 test("what a file says is read: plain text, and the words inside Word, Excel and PowerPoint", async () => {
   expect(readerFor("text/csv", "people.csv")).toBe("text");

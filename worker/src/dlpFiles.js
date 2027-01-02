@@ -149,24 +149,39 @@ export async function fileText(bytes, { type, name }, { readPictures = null } = 
   }
 }
 
-/// The texts of the files a person is about to send: theirs, uploaded to
-/// this conversation and not yet sent. `githubId` is whose allowance reads
-/// the pictures, where the workspace reads them.
-export async function attachedTexts(env, { orgId, key, login, ids, githubId = null }) {
+/// Prepare to read the sender's unsent files from this conversation.
+export async function prepareAttachmentScan(env, { orgId, key, login, ids, githubId = null }) {
   const wanted = [...new Set((Array.isArray(ids) ? ids : []).filter((x) => typeof x === "string" && /^f_[0-9a-f]{24}$/.test(x)))].slice(0, 10);
-  if (!wanted.length || !env.MEDIA) return [];
+  if (!wanted.length) return null;
   const marks = wanted.map((_, j) => `?${j + 4}`).join(", ");
-  const { results } = await env.DB.prepare(
-    `SELECT id, name, type, size FROM message_files WHERE org_id = ?1 AND channel = ?2 AND uploader = ?3 AND message_id IS NULL AND id IN (${marks})`
-  ).bind(orgId, key, login, ...wanted).all();
-  const files = results || [];
+  const select = `FROM message_files WHERE org_id = ?1 AND channel = ?2 AND uploader = ?3 AND message_id IS NULL AND id IN (${marks})`;
+  const read = async (extra) => {
+    const result = await env.DB.prepare(`SELECT id, name, type, size${extra} ${select}`)
+      .bind(orgId, key, login, ...wanted).all();
+    if (result?.success === false || !Array.isArray(result?.results)) {
+      throw new Error("Attachment metadata unavailable.");
+    }
+    return result.results;
+  };
+  // A failed hint still takes the normal scan path with the original metadata query.
+  const files = await read(
+    ", EXISTS (SELECT 1 FROM dlp_rules WHERE org_id = ?1 AND enabled = 1) AS has_enabled_rules"
+  ).catch(() => read(""));
+  if (!files.length) return null;
+  return {
+    mayHaveRules: files[0].has_enabled_rules !== 0,
+    readText: () => readAttachmentText(env, orgId, githubId, files),
+  };
+}
+
+async function readAttachmentText(env, orgId, githubId, files) {
   const pictured = files.some((f) => OCR_TYPES.test(f.type || "") || readerFor(f.type, f.name) === "pdf");
   const readPictures = pictured && githubId ? await pictureReader(env, { orgId, githubId }).catch(() => null) : null;
   const out = [];
   for (const f of files) {
     if (!readerFor(f.type, f.name) && !(readPictures && OCR_TYPES.test(f.type || ""))) continue;
-    const obj = await getFileObject(env, orgId, f.id).catch(() => null);
-    if (!obj) continue;
+    const obj = await getFileObject(env, orgId, f.id);
+    if (!obj) throw new Error("Attachment unavailable for policy scan.");
     const text = await fileText(await obj.arrayBuffer(), f, { readPictures });
     if (text) out.push({ name: f.name, text });
   }

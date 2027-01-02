@@ -1024,6 +1024,7 @@ const table: Record<string, string> = {
   'Enter to send · ⌘Enter sends and asks your AI for a decision': 'Enter envía · ⌘Enter envía y pide una decisión a tu IA',
   'Send as a decision': 'Enviar como decisión',
   'That did not send. Try again.': 'No se envió. Inténtalo de nuevo.',
+  'Too many forwards are still unconfirmed. Retry an earlier forward before starting another.': 'Hay demasiados reenvíos sin confirmar. Vuelve a intentar uno anterior antes de iniciar otro.',
   'That could not become a decision. Try again.': 'No se pudo convertir en decisión. Inténtalo de nuevo.',
   'New messages': 'Mensajes nuevos',
   '1 reply': '1 respuesta',
