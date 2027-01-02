@@ -125,14 +125,12 @@ export async function notifyCardNow(env, { card, kind = "created", excludeLogin,
   // to replace the request's notification (the same collapse id), quietly
   // or not at all. A second nudge still replaces the first.
   const collapseId = `${card.id}-${kind}`;
-  let devices = [];
-  let subscriptions = [];
+  const useApns = apnsConfigured(env);
+  const useFcm = isFcmConfigured(env);
+  const devices = useApns || useFcm ? devicesForLogin(env.DB, recipient) : [];
 
-  if (apnsConfigured(env) || isFcmConfigured(env)) {
-    devices = await devicesForLogin(env.DB, recipient);
-  }
-
-  if (apnsConfigured(env)) {
+  async function notifyIPhones() {
+    if (!useApns) return;
     const payload = {
       aps: {
         alert,
@@ -144,7 +142,7 @@ export async function notifyCardNow(env, { card, kind = "created", excludeLogin,
       kind,
       ...(orgId ? { orgId } : {}),
     };
-    for (const device of devices.filter(isIPhone)) {
+    for (const device of (await devices).filter(isIPhone)) {
       const result = await deliverOnce(env.DB, deliveryJobId, 'apns', device.device_token, () => sendPush(env, { deviceToken: device.device_token, device, payload, collapseId }));
       retry ||= retryable(result);
       if (result.ok) {
@@ -157,8 +155,9 @@ export async function notifyCardNow(env, { card, kind = "created", excludeLogin,
     }
   }
 
-  if (isFcmConfigured(env)) {
-    for (const device of devices.filter(isAndroid)) {
+  async function notifyAndroid() {
+    if (!useFcm) return;
+    for (const device of (await devices).filter(isAndroid)) {
       const result = await deliverOnce(env.DB, deliveryJobId, 'fcm', device.device_token, () => sendFcm(env, {
         token: device.device_token,
         title: alert.title,
@@ -174,8 +173,9 @@ export async function notifyCardNow(env, { card, kind = "created", excludeLogin,
     }
   }
 
-  if (isWebPushConfigured(env)) {
-    subscriptions = await subscriptionsForLogin(env.DB, recipient);
+  async function notifyBrowsers() {
+    if (!isWebPushConfigured(env)) return;
+    const subscriptions = await subscriptionsForLogin(env.DB, recipient);
     const link = deepLink(env, card);
     const payload = {
       title: alert.title,
@@ -201,10 +201,16 @@ export async function notifyCardNow(env, { card, kind = "created", excludeLogin,
     }
   }
 
-  // The floor. Nothing above reached them — no device, no browser, or every
-  // one of them is gone — and they have an address and have not said no.
+  // Keep one send per provider in flight. The job must keep its lease until
+  // every provider finishes, even if one of them throws.
+  const pushes = await Promise.allSettled([notifyIPhones(), notifyAndroid(), notifyBrowsers()]);
+  const incomplete = pushes.some(({ status }) => status === "rejected");
+  retry ||= incomplete;
+
+  // Email is the fallback once all push outcomes are known. A failed ledger
+  // read could hide an earlier delivery, so retry before falling back.
   const reached = channels.apns + channels.fcm + channels.webpush > 0;
-  if (!reached && isMailConfigured(env) && user?.email && Number(user.notify_email ?? 1) !== 0) {
+  if (!incomplete && !reached && isMailConfigured(env) && user?.email && Number(user.notify_email ?? 1) !== 0) {
     const mail = composeEmail({ card, kind, locale, count, url: deepLink(env, card), comment });
     const result = await deliverOnce(env.DB, deliveryJobId, 'email', user.email, () => sendMail(env, { to: user.email, ...mail, idempotencyKey: deliveryJobId }));
     retry ||= retryable(result);

@@ -6,7 +6,8 @@ import worker from "../src/index.js";
 import { accessToken, assertion, isDeadFcmToken, isFcmConfigured, isFcmToken, resetAccessToken, sendFcm } from "../src/fcm.js";
 import { resetProviderToken } from "../src/apns.js";
 import { sendDuePushes, clearDelivered, PUSH_DELAY_MS } from "../src/pushes.js";
-import { notifyCard } from "../src/notify.js";
+import { notifyCard, notifyCardNow } from "../src/notify.js";
+import { drainCardNotifications } from "../src/notificationJobs.js";
 
 // Android phones, through Firebase Cloud Messaging (HTTP v1).
 //
@@ -327,6 +328,129 @@ test("a card reaches an Android phone too, one notification per card", async () 
   expect(result.channels).toEqual({ apns: 0, fcm: 1, webpush: 0, email: 0 });
   expect(sent[0].message.data).toMatchObject({ kind: "created", cardId: "c-fcm", tag: "c-fcm", title: "Approve the Q3 budget" });
   expect(sent[0].message.android).toMatchObject({ priority: "HIGH", collapse_key: "c-fcm" });
+});
+
+async function cardForBothPhones() {
+  const { registerDevice } = await import("../src/db.js");
+  await registerDevice(env.DB, { deviceToken: IPHONE, githubId: "9902", login: "mika", environment: "sandbox" });
+  await registerDevice(env.DB, { deviceToken: ANDROID, githubId: "9902", login: "mika", platform: "android" });
+  await env.DB.prepare("UPDATE users SET email = 'mika@example.com' WHERE github_id = '9902'").run();
+  return { card: { id: "c-both-phones", recipientUserID: "mika", senderUserID: "toru", status: "pending", title: "Approve the budget" } };
+}
+
+const cardJob = () => env.DB.prepare("SELECT state, attempts, lease_until FROM notification_jobs WHERE card_id = 'c-both-phones'").first();
+
+test("a card reaches Android while the first iPhone is stalled, then retries only the dropped push", async () => {
+  const input = await cardForBothPhones();
+  const { registerDevice } = await import("../src/db.js");
+  const secondIPhone = "d".repeat(64);
+  await registerDevice(env.DB, { deviceToken: secondIPhone, githubId: "9902", login: "mika", environment: "sandbox" });
+  const releaseApple = Promise.withResolvers();
+  const apple = fetchMock.get("https://api.sandbox.push.apple.com");
+  const appleStarts = [];
+  apple.intercept({ path: /^\/3\/device\//, method: "POST" }).reply(async ({ path }) => {
+    appleStarts.push(path);
+    await releaseApple.promise;
+    throw new Error("fixture connection reset");
+  });
+  apple.intercept({ path: /^\/3\/device\//, method: "POST" }).reply(({ path }) => {
+    appleStarts.push(path);
+    return { statusCode: 410, data: { reason: "Unregistered" } };
+  });
+  tokenEndpoint();
+  const android = fcmEndpoint();
+  const settings = { ...bothEnv(), RESEND_API_KEY: "re_test" };
+  const delivery = notifyCard(settings, input);
+  try {
+    await expect.poll(() => [appleStarts.length, android.length]).toEqual([1, 1]);
+    expect(await cardJob()).toMatchObject({ state: "pending", lease_until: expect.any(String) });
+    expect(await notifyCard(settings, input)).toEqual({ sent: 0, skipped: "already claimed or complete" });
+  } finally {
+    releaseApple.resolve();
+    await delivery;
+  }
+
+  expect(await delivery).toMatchObject({ channels: { apns: 0, fcm: 1, webpush: 0, email: 0 } });
+  expect(appleStarts).toEqual([`/3/device/${IPHONE}`, `/3/device/${secondIPhone}`]);
+  expect(await deviceRow(secondIPhone)).toBeNull();
+  expect(await cardJob()).toMatchObject({ state: "pending", attempts: 1, lease_until: null });
+
+  apple.intercept({ path: `/3/device/${IPHONE}`, method: "POST" }).reply(200, "");
+  const requests = outbound();
+  try {
+    await drainCardNotifications(settings, notifyCardNow, Date.now() + 61_000);
+    expect(requests.urls).toEqual([`https://api.sandbox.push.apple.com/3/device/${IPHONE}`]);
+  } finally {
+    requests.stop();
+  }
+  expect(await cardJob()).toMatchObject({ state: "sent", attempts: 2, lease_until: null });
+});
+
+test("a card sends one fallback email after every provider fails", async () => {
+  const input = await cardForBothPhones();
+  const releaseApple = Promise.withResolvers();
+  let appleFailed = false;
+  let androidFailed = false;
+  const mailAt = [];
+  fetchMock.get("https://api.sandbox.push.apple.com").intercept({ path: `/3/device/${IPHONE}`, method: "POST" }).reply(async () => {
+    await releaseApple.promise;
+    appleFailed = true;
+    return { statusCode: 503, data: { reason: "Unavailable" } };
+  });
+  tokenEndpoint();
+  fcmEndpoint(() => {
+    androidFailed = true;
+    return { statusCode: 503 };
+  });
+  fetchMock.get("https://api.resend.com").intercept({ path: "/emails", method: "POST" }).reply(() => {
+    mailAt.push({ appleFailed, androidFailed });
+    return { statusCode: 200, data: { id: "message" } };
+  });
+  const settings = { ...bothEnv(), RESEND_API_KEY: "re_test" };
+  const delivery = notifyCard(settings, input);
+  try {
+    await expect.poll(() => androidFailed).toBe(true);
+    expect(mailAt).toEqual([]);
+  } finally {
+    releaseApple.resolve();
+    await delivery;
+  }
+  expect(await delivery).toMatchObject({ channels: { apns: 0, fcm: 0, webpush: 0, email: 1 } });
+  expect(await notifyCard(settings, input)).toEqual({ sent: 0, skipped: "already claimed or complete" });
+  expect(mailAt).toEqual([{ appleFailed: true, androidFailed: true }]);
+  expect(await cardJob()).toMatchObject({ state: "sent", attempts: 1 });
+});
+
+test("a card job keeps its lease when one provider throws while another is still sending", async () => {
+  const input = await cardForBothPhones();
+  const releaseAndroid = Promise.withResolvers();
+  let cleanupFailed = false;
+  const DB = {
+    prepare(sql) {
+      if (sql.startsWith("DELETE FROM device_tokens")) {
+        cleanupFailed = true;
+        throw new Error("fixture cleanup failure");
+      }
+      return env.DB.prepare(sql);
+    },
+  };
+  fetchMock.get("https://api.sandbox.push.apple.com").intercept({ path: `/3/device/${IPHONE}`, method: "POST" }).reply(410, { reason: "Unregistered" });
+  tokenEndpoint();
+  const android = fcmEndpoint(async () => {
+    await releaseAndroid.promise;
+    return { statusCode: 200, data: { name: "accepted" } };
+  });
+  const delivery = notifyCard({ ...bothEnv(), DB, RESEND_API_KEY: "re_test" }, input);
+  try {
+    await expect.poll(() => cleanupFailed).toBe(true);
+    expect(await cardJob()).toMatchObject({ state: "pending", lease_until: expect.any(String) });
+    await expect.poll(() => android.length).toBe(1);
+  } finally {
+    releaseAndroid.resolve();
+    await delivery;
+  }
+  expect(await delivery).toMatchObject({ channels: { apns: 0, fcm: 1, webpush: 0, email: 0 } });
+  expect(await cardJob()).toMatchObject({ state: "pending", attempts: 1, lease_until: null });
 });
 
 test("a deploy onto a database predating the platform column files every token as an iPhone", async () => {
