@@ -556,11 +556,20 @@ test('Agent API grants are Harness-only, owner-scoped GETs and revoke on connect
  expect((await setAgentAppConnectionGrant(env,{orgId,agentId:agent.id,session:{github_id:'1'},appId:app.id,connectionName:'catalog',enabled:true})).status).toBe(404);
  await env.DB.prepare("UPDATE org_settings SET mode='harness',updated_at='harness' WHERE org_id=?1").bind(orgId).run();
  expect(await saveConnection(env.DB,orgId,app.id,'1',{name:'catalog',version:0,endpoint:'https://api.vendor.io/v1/items',method:'GET'})).toMatchObject({saved:true});
+ expect(await saveConnection(env.DB,orgId,app.id,'1',{name:'stock',version:0,endpoint:'https://api.vendor.io/v1/stock',method:'GET'})).toMatchObject({saved:true});
  const before=await agentAppConnectionsForMember(env.DB,{orgId,agentId:agent.id,githubId:'1'});
- expect(before).toEqual([expect.objectContaining({appId:app.id,name:'catalog',method:'GET',granted:false})]);
- expect(await setAgentAppConnectionGrant(env,{orgId,agentId:agent.id,session:{github_id:'1'},appId:app.id,connectionName:'catalog',enabled:true})).toHaveProperty('connections');
+ expect(before).toMatchObject([{appId:app.id,name:'catalog',method:'GET',granted:false},{appId:app.id,name:'stock',method:'GET',granted:false}]);
+ const grant=await setAgentAppConnectionGrant(env,{orgId,agentId:agent.id,session:{github_id:'1'},appId:app.id,connectionName:'catalog',enabled:true});
+ expect(grant.connections).toMatchObject([{name:'catalog',granted:true},{name:'stock',granted:false}]);
  expect(await agentAppConnectionAllowed(env,{orgId,agentId:agent.id,session:{github_id:'1'},appId:app.id,connectionName:'catalog'})).toBe(true);
- const tools=await agentAppConnectionTools(env,{orgId,agentId:agent.id,session:{github_id:'1'}});
+ let appPermissionReads=0;
+ const DB={prepare(sql){
+  if(sql.includes('LEFT JOIN hx_app_person_access')) appPermissionReads++;
+  return env.DB.prepare(sql);
+ }};
+ const tools=await agentAppConnectionTools({...env,DB},{orgId,agentId:agent.id,session:{github_id:'1'}});
+ expect(Object.values(tools).map(tool=>tool._appConnection.connectionName)).toEqual(['catalog']);
+ expect(appPermissionReads).toBe(1);
  const tool=Object.values(tools)[0];expect(tool.name).toMatch(/^app_api_/);expect(JSON.stringify(tool)).not.toContain('api.vendor.io');
  fetchMock.activate();
  fetchMock.get('https://api.vendor.io').intercept({path:'/v1/items?q=books',method:'GET'}).reply(200,{items:[{name:'book'}]},{headers:{'content-type':'application/json'}});

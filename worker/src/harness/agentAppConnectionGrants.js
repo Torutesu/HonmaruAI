@@ -54,7 +54,7 @@ export async function agentAppConnectionAllowed(env, input) {
   } catch { return false; }
 }
 
-export async function agentAppConnectionsForMember(db, { orgId, agentId, githubId }) {
+export async function agentAppConnectionsForMember(db, { orgId, agentId, githubId }, { grantedOnly = false } = {}) {
   const userId = String(githubId || '');
   // The listing has no single App yet, so check the Agent and membership here.
   if (await getMode(db, orgId).catch(() => null) !== 'harness'
@@ -70,7 +70,9 @@ export async function agentAppConnectionsForMember(db, { orgId, agentId, githubI
         AND LOWER(TRIM(COALESCE(m.role,'guest')))!='guest')
     ORDER BY a.name,c.name`).bind(orgId, agentId, userId).all();
   const safe = [];
-  for (const row of results) if (await mayUseAppAsMember(db, orgId, row.appId, userId).catch(() => false)) {
+  for (const row of results) {
+    if (grantedOnly && !row.grantedAt) continue;
+    if (!await mayUseAppAsMember(db, orgId, row.appId, userId).catch(() => false)) continue;
     safe.push({ appId: row.appId, appName: row.appName, name: row.connectionName,
       version: row.version, method: row.method, enabled: Boolean(row.enabled), granted: Boolean(row.grantedAt),
       ...(row.grantedAt ? { grantId: row.grantId || '' } : {}) });
@@ -125,7 +127,7 @@ export async function agentAppConnectionTools(env, { orgId, agentId, session, us
   const userId = identity(session);
   if (!userId || await getMode(env.DB, orgId).catch(() => null) !== 'harness'
     || !await mayRunAgent(env.DB, orgId, { id: agentId }, userId).catch(() => false)) return {};
-  const rows = await agentAppConnectionsForMember(env.DB, { orgId, agentId, githubId: userId });
+  const rows = await agentAppConnectionsForMember(env.DB, { orgId, agentId, githubId: userId }, { grantedOnly: true });
   const tools = {};
   for (const row of rows.filter(item => item.granted && item.method === 'GET')) {
     const slug = `${row.appId}_${row.name}`.toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 72);
