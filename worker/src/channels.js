@@ -925,16 +925,62 @@ export async function recentBusinessTalk(db, orgId, slugs, { since, limit = 30 }
 /// Every conversation this person can see, with its latest message — the
 /// sidebar's activity. Business channels, and direct ones they are in.
 export async function channelActivity(db, orgId, viewerLogin, members) {
+  // Clients can keep the last tied row as the preview. Use the original
+  // read when there is a tie, in the same snapshot as the index seeks.
+  // LIMIT 0 skips the original scan when the seeks found no tie.
+  const previewColumns = `m.id, m.channel, m.body, m.kind, m.created_at, m.author_login,
+    COALESCE(u.name,
+      (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login),
+      (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)
+    ) AS author_name,
+    (SELECT f.name FROM message_files f WHERE f.org_id = m.org_id AND f.message_id = m.id ORDER BY f.created_at LIMIT 1) AS file_name`;
   const { results } = await db
     .prepare(
-      `SELECT m.id, m.channel, m.body, m.kind, m.created_at, m.author_login, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name,
-              (SELECT f.name FROM message_files f WHERE f.org_id = m.org_id AND f.message_id = m.id ORDER BY f.created_at LIMIT 1) AS file_name
-         FROM channel_messages m
-         JOIN (SELECT channel, MAX(created_at) AS at FROM channel_messages
-                WHERE org_id = ?1 AND deleted_at IS NULL AND (parent_id IS NULL OR also_channel = 1) AND kind != 'joined' GROUP BY channel) latest
-           ON latest.channel = m.channel AND latest.at = m.created_at
+      `WITH RECURSIVE room_keys(channel) AS (
+         SELECT MIN(channel) FROM channel_messages WHERE org_id = ?1
+         UNION ALL
+         SELECT (
+           SELECT MIN(next.channel) FROM channel_messages next
+            WHERE next.org_id = ?1 AND next.channel > room.channel
+         ) FROM room_keys room WHERE room.channel IS NOT NULL
+       ),
+       latest_rows AS MATERIALIZED (
+         SELECT room.channel, (
+           SELECT newest.rowid FROM channel_messages newest
+            WHERE newest.org_id = ?1 AND newest.channel = room.channel
+              AND newest.deleted_at IS NULL AND (newest.parent_id IS NULL OR newest.also_channel = 1) AND newest.kind != 'joined'
+            ORDER BY newest.created_at DESC LIMIT 1
+         ) AS message_rowid
+           FROM room_keys room WHERE room.channel IS NOT NULL
+       ),
+       timestamp_tie AS MATERIALIZED (
+         SELECT 1 FROM latest_rows latest
+           CROSS JOIN channel_messages m ON m.rowid = latest.message_rowid AND m.org_id = ?1
+          WHERE EXISTS (
+            SELECT 1 FROM channel_messages tied
+             WHERE tied.org_id = ?1 AND tied.channel = latest.channel AND tied.created_at = m.created_at
+               AND tied.rowid != m.rowid
+               AND tied.deleted_at IS NULL AND (tied.parent_id IS NULL OR tied.also_channel = 1) AND tied.kind != 'joined'
+          )
+          LIMIT 1
+       ),
+       legacy AS (
+         SELECT ${previewColumns}
+           FROM channel_messages m
+           JOIN (SELECT channel, MAX(created_at) AS at FROM channel_messages
+                  WHERE org_id = ?1 AND deleted_at IS NULL AND (parent_id IS NULL OR also_channel = 1) AND kind != 'joined' GROUP BY channel) latest
+             ON latest.channel = m.channel AND latest.at = m.created_at
+           LEFT JOIN users u ON u.login = m.author_login
+          WHERE m.org_id = ?1 AND m.deleted_at IS NULL AND (m.parent_id IS NULL OR m.also_channel = 1) AND m.kind != 'joined'
+          LIMIT CASE WHEN EXISTS (SELECT 1 FROM timestamp_tie) THEN -1 ELSE 0 END
+       )
+       SELECT ${previewColumns}
+         FROM latest_rows latest
+         CROSS JOIN channel_messages m ON m.rowid = latest.message_rowid AND m.org_id = ?1
          LEFT JOIN users u ON u.login = m.author_login
-        WHERE m.org_id = ?1 AND m.deleted_at IS NULL AND (m.parent_id IS NULL OR m.also_channel = 1) AND m.kind != 'joined'`
+        WHERE NOT EXISTS (SELECT 1 FROM timestamp_tie)
+       UNION ALL
+       SELECT * FROM legacy`
     )
     .bind(orgId)
     .all();
