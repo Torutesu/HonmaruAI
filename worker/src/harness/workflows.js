@@ -653,7 +653,10 @@ export async function getWorkflow(db, orgId, id, opts = {}) {
   const wf = publicWorkflow(await sealLegacyHookSecret(db, await db.prepare("SELECT * FROM hx_workflows WHERE id = ?1 AND org_id = ?2").bind(id, orgId).first()));
   if(!wf || (opts.viewerId && !(await mayViewWorkflow(db, orgId, wf, opts.viewerId))))return null;
   const safety=await readWorkflowSafety(db,orgId,id);
-  return {...wf,safety:safety?{...safety,budget:await workflowBudgetStatus(db,orgId,id)}:null};
+  if (safety && opts.includeBudget !== false) {
+    return { ...wf, safety: { ...safety, budget: await workflowBudgetStatus(db, orgId, id) } };
+  }
+  return { ...wf, safety };
 }
 
 export async function listWorkflows(db, orgId, { viewerId } = {}) {
