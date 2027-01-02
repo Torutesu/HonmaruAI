@@ -669,8 +669,8 @@ CREATE TABLE IF NOT EXISTS channel_messages (
      Last, where migrations.sql's ALTER appends it on older databases. */
   keep_replies  INTEGER NOT NULL DEFAULT 0
 );
-/* The index for `client_id` is in migrations.sql, after the ALTER that adds
-   it, for the same reason as `ref` above. */
+/* The client ID and live pin indexes are in migrations.sql, after the ALTERs
+   that add their columns, because this file also replays on older tables. */
 CREATE INDEX IF NOT EXISTS idx_channel_messages ON channel_messages(org_id, channel, created_at);
 /* The sidebar's latest-message index (idx_channel_messages_latest) is in
    migrations.sql: it names columns added there, as client_id's does. */

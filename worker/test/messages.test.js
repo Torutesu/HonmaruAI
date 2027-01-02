@@ -266,6 +266,34 @@ test("pins: anyone in the channel pins and unpins, and the channel lists them", 
   expect((await list(mika))[0]).toMatchObject({ pinned: false, pinVersion: 2 });
 });
 
+test("pins: private room lists 50 live pins in stable order", async () => {
+  await env.DB.prepare("UPDATE businesses SET private=1 WHERE org_id=?1 AND slug='cafe'").bind(ORG).run();
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES(?1,'b:cafe','toru','2026-01-01')").bind(ORG).run();
+  await env.DB.prepare(`
+    WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<60)
+    INSERT INTO channel_messages(id,org_id,channel,body,created_at,pinned_at,deleted_at)
+    SELECT 'pin-' || n, ?1, 'b:cafe', 'Pinned text',
+      CASE WHEN n%2=0 THEN '2026-01-01' ELSE '2026-01-02' END,
+      CASE WHEN n=3 THEN NULL ELSE '2026-02-01' END,
+      CASE WHEN n=2 THEN '2026-03-01' END
+    FROM numbers`).bind(ORG).run();
+  await env.DB.prepare(`
+    INSERT INTO channel_messages(id,org_id,channel,body,created_at,pinned_at) VALUES
+      ('latest',?1,'b:cafe','Newest pin','2026-01-03','2026-02-02'),
+      ('wrong-room',?1,'b:other','Other room pin','2026-01-01','2026-02-03'),
+      ('wrong-org','personal:else','b:cafe','Other workspace pin','2026-01-01','2026-02-03')
+  `).bind(ORG).run();
+
+  const path = `/channels/pins?${q({ orgId: ORG, channel: "b:cafe" })}`;
+  const res = await get(path, toru);
+  expect(res.status).toBe(200);
+  const { messages } = await res.json();
+  const evenPins = Array.from({ length: 29 }, (_, i) => `pin-${4 + 2 * i}`);
+  const oddPins = ["pin-1", ...Array.from({ length: 19 }, (_, i) => `pin-${5 + 2 * i}`)];
+  expect(messages.map((pin) => pin.id)).toEqual(["latest", ...evenPins, ...oddPins]);
+  expect((await get(path, kenji)).status).toBe(404);
+});
+
 test("content revisions advance on edits and unsends", async () => {
   const m = await say(mika, "Draft wording");
   expect(m.contentVersion).toBe(0);
