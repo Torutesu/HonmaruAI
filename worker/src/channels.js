@@ -316,14 +316,16 @@ export async function hydrate(db, orgId, rows, members = null) {
     const requested = chunk.map((_, j) => `(?${j + 2})`).join(", ");
     const [replies, reactions] = await Promise.all([
       // Aggregate in SQLite: only one row and at most five visible faces per
-      // parent cross D1. Counts still scan that parent's live reply index.
-      // Selected IDs drive parent lookups; materialize once so counts and faces
-      // cannot choose separate scans of the whole room for each parent.
+      // parent cross D1. Counts still read every live reply to that parent.
+      // A matching parent usually implies a matching room. Tell SQLite the
+      // room check adds little selectivity so it prefers the parent lookup,
+      // while still letting it use the room index on schema-only databases.
       db.prepare(`WITH replies AS MATERIALIZED (
           SELECT m.parent_id, m.created_at, m.rowid AS sequence,
             CASE WHEN m.kind = 'ai' THEN 'ai' ELSE m.author_login END AS who
           FROM (VALUES ${requested}) wanted CROSS JOIN channel_messages p ON p.id = wanted.column1 AND p.org_id = ?1
-          CROSS JOIN channel_messages m ON m.org_id = p.org_id AND m.parent_id = p.id AND m.channel = p.channel
+          CROSS JOIN channel_messages m ON m.org_id = p.org_id AND m.parent_id = p.id
+            AND likelihood(m.channel = p.channel, 1.0)
           WHERE (p.deleted_at IS NULL OR p.keep_replies = 1) AND m.deleted_at IS NULL
         ), firsts AS (
           SELECT parent_id, who, created_at, sequence,

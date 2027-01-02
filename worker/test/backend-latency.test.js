@@ -69,6 +69,45 @@ test.each([10,1000,10000])('Summary returns one bounded metadata row for %i repl
   console.log('summary-d1',JSON.stringify({replies:count,returnedRows:summary.rows,returnedBytes:summary.bytes,rowsRead:summary.read,ms:summary.ms}));
 });
 
+test('Summary seeks by parent in busy rooms and counts only live replies in the same room and workspace', async () => {
+  const at = '2026-01-01';
+  // A busy room alongside many small rooms makes the room index look selective.
+  await env.DB.prepare(`
+    WITH RECURSIVE numbers(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 8000)
+    INSERT INTO channel_messages(id, org_id, channel, body, created_at)
+    SELECT 'history-' || n, ?1, CASE WHEN n % 5 = 1 THEN 'room-' || (n % 17) ELSE '1' END, 'fixture', ?2
+    FROM numbers`).bind(org, at).run();
+  await env.DB.prepare(`
+    INSERT INTO channel_messages(id, org_id, channel, author_login, kind, body, created_at, parent_id, deleted_at, keep_replies)
+    VALUES
+      ('kept',       ?1,      '1',  'alice', 'message', '', ?2, NULL,   ?2,   1),
+      ('removed',    ?1,      '01', 'alice', 'message', '', ?2, NULL,   ?2,   0),
+      ('live',       ?1,      '1',  'bob',   'message', '', ?2, 'kept', NULL, 0),
+      ('next',       ?1,      '1',  NULL,    'ai',      '', ?3, 'kept', NULL, 0),
+      ('duplicate',  ?1,      '1',  'bob',   'message', '', ?3, 'kept', NULL, 0),
+      ('gone',       ?1,      '1',  'alice', 'message', '', ?4, 'kept', ?4,   0),
+      ('wrong-room', ?1,      '01', 'alice', 'message', '', ?4, 'kept', NULL, 0),
+      ('wrong-org',  'other', '1',  'alice', 'message', '', ?4, 'kept', NULL, 0),
+      ('hidden',     ?1,      '01', 'alice', 'message', '', ?4, 'removed', NULL, 0)`
+  ).bind(org, at, '2026-01-02', '2026-01-03').run();
+  await env.DB.prepare('ANALYZE channel_messages').run();
+
+  const db = measured(env.DB);
+  const parents = [{ id: 'kept' }, { id: 'removed' }];
+  const result = await hydrate(db, org, parents, members);
+  expect(result.get('kept')).toEqual({
+    replyCount: 3, lastReplyAt: '2026-01-02', replyLogins: ['bob', 'ai'], reactions: [],
+  });
+  expect(result.get('removed')).toEqual({
+    replyCount: 0, lastReplyAt: null, replyLogins: [], reactions: [],
+  });
+
+  const summary = db.metrics.find(entry => entry.sql.includes('WITH replies AS MATERIALIZED'));
+  const plan = await env.DB.prepare('EXPLAIN QUERY PLAN ' + summary.sql)
+    .bind(org, 'kept', 'removed', JSON.stringify(members.map(member => member.login))).all();
+  expect(plan.results.map(row => row.detail).join('\n')).toMatch(/SEARCH m .*\(org_id=\? AND parent_id=\?/);
+});
+
 test('Summary reconciles retries, concurrent sends, reply/parent deletion and physical retention without summary backfill',async()=>{
   const root=await postMessage(env.DB,input);
   const reply={...input,parentId:root.row.id,clientId:'tmp-summary-retry'};
