@@ -67,7 +67,7 @@ import { handleGateways, isGatewayNodeRoute } from './gateways.js';
 import { setSkillAccess } from './skillAccess.js';
 import { tableContract } from "./tableContract.js";
 import { listTableContracts, publishTableContract, readTableContract } from './tableContracts.js';
-import { appAccess, appPeopleAccess, hasExplicitAppPermission, mayEditApp, mayEditTable, mayWriteTableRecords, mayUseApp, mayUseTable, mayReadAppRows, setAppAccess, visibleResources, visibleAppLinks } from './resourceAccess.js';
+import { appAccess, appPeopleAccess, hasExplicitAppPermission, mayEditApp, mayEditTable, mayWriteTableRecords, mayUseApp, mayUseTable, mayReadAppRows, setAppAccess, visibleResources, visibleAppLinks, visibleTables } from './resourceAccess.js';
 import { mayUseConversation, readableConversation } from './conversationAccess.js';
 import { browserConversationAllowed } from './executions.js';
 import { listMembers as memoryMembers } from '../team.js';
@@ -732,7 +732,7 @@ export async function handleHarness(request, env, url, context = {}) {
   if (parts[0] === "tables") {
     const [, tableId, sub, rowId] = parts;
     if (!tableId) {
-      if (request.method === "GET") return json({ tables: await visibleResources(await listTables(env.DB, orgId), t => mayUseTable(env.DB, orgId, t.id, me)) });
+      if (request.method === "GET") return json({ tables: await visibleTables(env.DB, orgId, await listTables(env.DB, orgId), me) });
       if (request.method === "POST") {
         const r = await createTable(env.DB, { orgId, name: input.name, columns: input.columns, by: me });
         return r.error ? fail(r) : json(r, 201);
