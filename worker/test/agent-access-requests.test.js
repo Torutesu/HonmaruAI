@@ -43,6 +43,51 @@ test('only inaccessible shared team agents are discoverable as access request op
  expect(await requestableAgentOptions(env.DB,ORG,'guest')).toEqual([]);
 });
 
+test('requestable options batch the first 100 candidates without changing access or order', async () => {
+ const {DB} = env;
+ await DB.batch([
+  DB.prepare(`WITH RECURSIVE numbers(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM numbers WHERE n<100)
+    INSERT INTO custom_agents(org_id,id,handle,name,instructions,scope,owner_login,created_at,updated_at)
+    SELECT ?1,printf('a%03d',n),printf('a%03d',n),'Batch Agent','Private','team','owner','now','now' FROM numbers`).bind(ORG),
+  DB.prepare(`INSERT INTO hx_agent_profiles(org_id,agent_id,access,people,updated_at)
+    SELECT org_id,id,
+      CASE id WHEN 'a000' THEN 'everyone' WHEN 'a001' THEN 'people' WHEN 'a002' THEN 'people' ELSE 'private' END,
+      CASE id WHEN 'a001' THEN '["requester"]' WHEN 'a002' THEN 'invalid json' ELSE '[]' END,'now'
+    FROM custom_agents WHERE org_id=?1 AND id LIKE 'a%' AND id!='a003'`).bind(ORG),
+  DB.prepare(`INSERT INTO hx_agent_members(org_id,agent_id,user_id,role,member_since,updated_by,updated_at)
+    SELECT m.org_id,a.id,m.user_github_id,'member',CASE a.id WHEN 'a099' THEN m.created_at ELSE 'old' END,'owner','now'
+    FROM memberships m JOIN custom_agents a ON a.org_id=m.org_id
+    WHERE m.org_id=?1 AND m.user_github_id='requester' AND a.id IN ('a098','a099')`).bind(ORG),
+  DB.prepare(`INSERT INTO hx_agent_access_requests
+    (org_id,id,agent_id,requester_id,requester_login,requester_membership,owner_login,request_key,card_id,nonce,status,created_at)
+    SELECT m.org_id,a.id,a.id,m.user_github_id,'requester',
+      CASE a.id WHEN 'a097' THEN 'old' ELSE m.created_at END,'owner',a.id,a.id,'nonce',
+      CASE a.id WHEN 'a096' THEN 'declined' ELSE 'pending' END,'now'
+    FROM memberships m JOIN custom_agents a ON a.org_id=m.org_id
+    WHERE m.org_id=?1 AND m.user_github_id='requester' AND a.id IN ('a096','a097','a098','a099')`).bind(ORG),
+ ]);
+ const db = {prepare: vi.fn(sql => DB.prepare(sql))};
+ const options = await requestableAgentOptions(db, ORG, 'requester');
+ const inaccessible = Array.from({length: 99}, (_, i) => i).filter(i => ![0,1,3].includes(i));
+ expect(options).toEqual(inaccessible.map(i => ({
+  id: `a${String(i).padStart(3,'0')}`,
+  name: 'Batch Agent',
+  emoji: null,
+  accessRequestStatus: i === 98 ? 'pending' : 'none',
+ })));
+ expect(db.prepare.mock.calls.length).toBeLessThanOrEqual(7);
+});
+
+test.each(['FROM memberships m','FROM custom_agents a','FROM hx_agent_members r','FROM hx_agent_profiles','FROM hx_agent_access_requests r'])(
+ 'requestable options propagate a failed read of %s',
+ async (source) => {
+  const db = {prepare(sql) {
+   if (sql.includes(source)) throw new Error('DB unavailable');
+   return env.DB.prepare(sql);
+  }};
+  await expect(requestableAgentOptions(db, ORG, 'requester')).rejects.toThrow('DB unavailable');
+ });
+
 test('room setup options include only Agents the caller can use and named eligible members lacking access',async()=>{
  const {default:worker}=await import('../src/index.js');
  const {createSession}=await import('../src/db.js');

@@ -1,5 +1,5 @@
-import { mayAccessAgent } from './agents.js';
-import { agentRoleState } from './agentRoles.js';
+import { mayAccessAgent, mayCall, profilesFor } from './agents.js';
+import { agentRoleState, explicitAgentRoles } from './agentRoles.js';
 
 const newId = (prefix) => `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`;
 const failure = (error, status = 409) => ({ error, status });
@@ -17,19 +17,36 @@ export async function requestableAgentOptions(db, orgId, login) {
     WHERE a.org_id=?1 AND a.scope='team' AND a.provider IS NULL AND a.deleted_at IS NULL
       AND a.owner_login!=?2
     ORDER BY a.name COLLATE NOCASE,a.id LIMIT 100`).bind(orgId,String(login)).all();
-  const options = [];
-  for (const agent of results) {
-    if (await mayAccessAgent(db,orgId,{...agent,ownerLogin:agent.owner_login},login)) continue;
-    const pending=await db.prepare(`SELECT status FROM hx_agent_access_requests r
-      JOIN users u ON u.github_id=r.requester_id
-      JOIN memberships m ON m.org_id=r.org_id AND m.user_github_id=r.requester_id
-        AND m.created_at=r.requester_membership AND LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'
-      WHERE r.org_id=?1 AND r.agent_id=?2 AND u.login=?3 AND r.status='pending' LIMIT 1`)
-      .bind(orgId,agent.id,String(login)).first();
-    options.push({id:agent.id,name:agent.name,emoji:agent.emoji||null,
-      accessRequestStatus:pending?'pending':'none'});
+  const requestable = [];
+  // D1 allows 100 parameters. The role lookup also binds the workspace and login.
+  const batchSize = 98;
+  for (let start = 0; start < results.length; start += batchSize) {
+    const candidates = results.slice(start, start + batchSize);
+    const roles = await explicitAgentRoles(db, orgId, candidates.map(agent => agent.id), login);
+    const withoutRole = candidates.filter(agent => !roles.has(agent.id));
+    const profiles = await profilesFor(db, orgId, withoutRole.map(agent => agent.id));
+    for (const agent of withoutRole) {
+      if (!mayCall({...agent, ownerLogin: agent.owner_login}, profiles.get(agent.id), login)) {
+        requestable.push(agent);
+      }
+    }
   }
-  return options;
+  if (!requestable.length) return [];
+
+  const { results: pending = [] } = await db.prepare(`SELECT r.agent_id FROM hx_agent_access_requests r
+    JOIN users u ON u.github_id=r.requester_id
+    JOIN memberships m ON m.org_id=r.org_id AND m.user_github_id=r.requester_id
+      AND m.created_at=r.requester_membership AND LOWER(TRIM(COALESCE(m.role,'guest')))!='guest'
+    WHERE r.org_id=?1 AND r.agent_id IN (SELECT value FROM json_each(?2))
+      AND u.login=?3 AND r.status='pending'`)
+    .bind(orgId, JSON.stringify(requestable.map(agent => agent.id)), String(login)).all();
+  const pendingIds = new Set(pending.map(row => row.agent_id));
+  return requestable.map(agent => ({
+    id: agent.id,
+    name: agent.name,
+    emoji: agent.emoji || null,
+    accessRequestStatus: pendingIds.has(agent.id) ? 'pending' : 'none',
+  }));
 }
 
 // The room and the Agent have independent member lists. This preview names
