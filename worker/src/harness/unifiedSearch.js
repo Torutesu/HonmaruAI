@@ -1,4 +1,5 @@
 import { parseQuery } from '../channels.js';
+import { requestContext } from '../requestContext.js';
 import { fileScopeAuthority } from './fileAuthority.js';
 import { downloadFileVersion } from './fileDownload.js';
 import { mayReadAppRows } from './resourceAccess.js';
@@ -8,6 +9,7 @@ import { mayReadAppRows } from './resourceAccess.js';
 const FILE_SCAN = 25;
 const FILE_RESULTS = 8;
 const FILE_BYTES = 128 * 1024;
+const FILE_READ_CONCURRENCY = 5;
 const ROWS_PER_APP = 11;
 const RECORD_RESULTS = 8;
 const TEXT_TYPES = new Set([
@@ -56,6 +58,25 @@ function contentQuery(raw) {
   return q.text.trim().slice(0, 120);
 }
 
+async function readFileBatch(budget, candidates, read) {
+  while (budget.active === FILE_READ_CONCURRENCY) {
+    await (budget.ready ??= Promise.withResolvers()).promise;
+  }
+  const batch = candidates.slice(0, FILE_READ_CONCURRENCY - budget.active);
+  budget.active += batch.length;
+  try {
+    const settled = await Promise.allSettled(batch.map(read));
+    return settled.map(result => {
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    });
+  } finally {
+    budget.active -= batch.length;
+    budget.ready?.resolve();
+    budget.ready = null;
+  }
+}
+
 async function searchFiles(env, orgId, userId, needle, cursorRaw, roomChannel = null) {
   const cursor = validCursor(cursorRaw, ['updatedAt', 'id']);
   const { results = [] } = await env.DB.prepare(`SELECT f.id,f.scope,f.path,f.updated_at,f.current_version,v.content_type,v.size
@@ -71,30 +92,55 @@ async function searchFiles(env, orgId, userId, needle, cursorRaw, roomChannel = 
     ORDER BY f.updated_at DESC,f.id ASC LIMIT ${FILE_SCAN + 1}`)
     .bind(orgId, FILE_BYTES, userId, roomChannel, ...TEXT_TYPES, cursor?.updatedAt ?? null, cursor?.id ?? null).all();
   const candidates = results.slice(0, FILE_SCAN);
+  // Overlapping file searches in one request share slots. Another request's
+  // storage operations and waiters belong to its own Worker I/O context.
+  const context = requestContext.getStore() ?? {};
+  const budget = (context.fileSearchReads ??= { active: 0, ready: null });
+  const matches = new Map();
   const hits = [];
-  for (const file of candidates) {
-    // Every body read is both count- and size-bounded; downloadFileVersion
-    // checks live ACL and the content hash around its R2 read.
+  const lowerNeedle = needle.toLocaleLowerCase();
+  const read = async file => {
+    // Versions are immutable. The scan caps their size, and download checks
+    // the actual object size, content hash and live ACL around the R2 read.
     let response;
     try { response = await downloadFileVersion(env, { orgId, fileId: file.id, userId, version: file.current_version }); }
-    catch { continue; }
-    if (!response) continue;
+    catch { return null; }
+    if (!response) return null;
     const bytes = await response.arrayBuffer();
-    if (bytes.byteLength > FILE_BYTES) continue;
+    if (bytes.byteLength > FILE_BYTES) return null;
     const body = decodeText(bytes);
-    if (body === null || !body.toLocaleLowerCase().includes(needle.toLocaleLowerCase())) continue;
+    if (body === null || !body.toLocaleLowerCase().includes(lowerNeedle)) return null;
+    return { id: file.id, version: file.current_version, snippet: safeSnippet(body, needle) };
+  };
 
-    // The file may have moved, been deleted, or lost access while R2 was read.
-    // Reauthorize and bind the result metadata to the same live version.
-    const live = await env.DB.prepare(`SELECT f.id,f.scope,f.path,f.updated_at,f.current_version
+  for (let offset = 0; offset < candidates.length;) {
+    const remaining = FILE_RESULTS + 1 - matches.size;
+    const batch = await readFileBatch(budget, candidates.slice(offset, offset + remaining), read);
+    offset += batch.length;
+    for (const match of batch) if (match) matches.set(match.id, match);
+    if (!matches.size || (matches.size <= FILE_RESULTS && offset < candidates.length)) continue;
+
+    // Later reads may outlast an earlier hit's authority or current version.
+    // Check every tentative hit together before ending the scan or returning.
+    const { results: liveRows = [] } = await env.DB.prepare(`SELECT f.id,f.scope,f.path,f.updated_at,f.current_version
       FROM hx_workspace_files f JOIN hx_workspace_file_versions v ON v.org_id=f.org_id AND v.file_id=f.id AND v.version=f.current_version
-      WHERE f.org_id=?1 AND f.id=?2 AND f.current_version=?3 AND v.kind='content' AND (?5 IS NULL OR f.scope=?5)
-       AND ${fileScopeAuthority('f.org_id', 'f.scope', '?4')}
+      WHERE f.org_id=?1 AND v.kind='content' AND (?3 IS NULL OR f.scope=?3)
+       AND (f.id,f.current_version) IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?4))
+       AND ${fileScopeAuthority('f.org_id', 'f.scope', '?2')}
        AND NOT EXISTS(SELECT 1 FROM hx_workspace_file_purges p WHERE p.org_id=v.org_id AND p.file_id=v.file_id AND p.version=v.version)
        AND NOT EXISTS(SELECT 1 FROM media_deletions d WHERE d.key=v.object_key)`)
-      .bind(orgId, file.id, file.current_version, userId, roomChannel).first();
-    if (!live) continue;
-    hits.push({ id: live.id, version: live.current_version, name: live.path.split('/').pop() || live.path, scope: live.scope, updatedAt: live.updated_at, snippet: safeSnippet(body, needle) });
+      .bind(orgId, userId, roomChannel, JSON.stringify([...matches.values()].map(({ id, version }) => [id, version]))).all();
+    const liveById = new Map(liveRows.map(file => [file.id, file]));
+    hits.length = 0;
+    for (const [id, match] of matches) {
+      const live = liveById.get(id);
+      if (!live) {
+        matches.delete(id);
+        continue;
+      }
+      hits.push({ id, version: live.current_version, name: live.path.split('/').pop() || live.path, scope: live.scope, updatedAt: live.updated_at, snippet: match.snippet });
+    }
+    if (hits.length > FILE_RESULTS) break;
   }
   const page = hits.slice(0, FILE_RESULTS);
   const hasMore = hits.length > FILE_RESULTS || results.length > FILE_SCAN;
