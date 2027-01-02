@@ -6163,49 +6163,99 @@ export const ClassicList: React.FC<Props> = ({
 
   /// DMs, as a phone lists them: a face, a name, the last thing said and
   /// when — your AI first, as Slack puts Slackbot.
-  const dmsView = () => {
-    const ai = apps.find((a) => a.app === 'ai')
-    // Conversations with agents sit among the people's, by when last said.
-    const lastOf = (th: Thread) => [th.lastAt || '', th.latest ? stamp(th.latest) : ''].sort().pop() || ''
-    const rows = [...(ai ? [ai] : []), ...[...people, ...agentConvos].sort((a, b) => ((b.unread || b.fresh) ? 1 : 0) - ((a.unread || a.fresh) ? 1 : 0) || lastOf(b).localeCompare(lastOf(a)))]
+  const showPhoneDms = !wide && phoneTab === 'dms'
+  const phoneDms = useMemo(() => {
+    if (!showPhoneDms) return []
+    const ai = apps.find((app) => app.app === 'ai')
+    // Compute the sort keys once. Ties keep the directory order.
+    const ranked = [...people, ...agentConvos].map((thread) => {
+      const activityTime = thread.lastAt || ''
+      const cardTime = thread.latest ? stamp(thread.latest) : ''
+      return { thread, last: activityTime > cardTime ? activityTime : cardTime }
+    })
+    ranked.sort((a, b) => Number(Boolean(b.thread.unread || b.thread.fresh))
+      - Number(Boolean(a.thread.unread || a.thread.fresh)) || b.last.localeCompare(a.last))
+    return [...(ai ? [ai] : []), ...ranked.map(({ thread }) => thread)]
+  }, [showPhoneDms, people, agentConvos, apps])
+  const phoneDmMembers = useMemo(() => {
+    const byView = new Map<string, Member>()
+    if (showPhoneDms) {
+      for (const member of members) {
+        const view = `dm:${member.ref}`
+        if (!byView.has(view)) byView.set(view, member)
+      }
+    }
+    return byView
+  }, [showPhoneDms, members])
+  const phoneDmOrigin = useRef<HTMLButtonElement | null>(null)
+  const phoneDmActions = useRef({ choose, prefetchConversation })
+  useLayoutEffect(() => {
+    phoneDmActions.current = { choose, prefetchConversation }
+  })
+  // A live preview can pick up a translation from the shared browser cache.
+  const liveDmPreviews = useMemo(() => showPhoneDms && !translateOff
+    && phoneDms.some(({ view }) => view && activity[view]?.last),
+  [showPhoneDms, translateOff, phoneDms, activity])
+  const dmDay = showPhoneDms ? new Date().toDateString() : ''
+  const dmYou = showPhoneDms ? t('You') : ''
+  const dmAiPrompt = showPhoneDms ? t('Tell your AI…') : ''
+  const dmGreeting = showPhoneDms ? t('Say hello') : ''
+  const renderPhoneDmRows = () => phoneDms.map((th) => {
+    const a = th.view ? activity[th.view] : undefined
+    const face = th.kind === 'person' && th.view ? phoneDmMembers.get(th.view) : undefined
+    const at = a?.lastAt || (th.latest ? stamp(th.latest) : '')
+    const said = a ? `${a.lastBy === 'me' ? `${dmYou}: ` : ''}${a.last ? shownBody(a.last).text.replace(/\s+/g, ' ').slice(0, 120) : translateOff ? (a.originalPreview ?? '') : a.preview}` : th.latest ? titleOf(th.latest) : (th.app === 'ai' ? dmAiPrompt : th.kind === 'agent' ? `@${th.agent?.handle || ''}` : dmGreeting)
     return (
-      <div className="cl-dms" data-dms="1">
-        <header className="cl-dms-head"><h1>{t('Direct messages')}</h1></header>
-        <button className="cl-search" onClick={onSearch}>
-          <Icon name="search" size={14} />
-          <span>{t('Jump to or search…')}</span>
+      <li key={th.key}>
+        <button type="button" className={`cl-dm${th.unread || th.fresh ? ' unread' : ''}`} onClick={event => {
+          phoneDmOrigin.current = event.detail === 0 ? event.currentTarget : null
+          phoneDmActions.current.choose(th.key)
+        }} onPointerEnter={() => phoneDmActions.current.prefetchConversation(th.view)} onFocus={() => phoneDmActions.current.prefetchConversation(th.view)}>
+          {th.app === 'ai'
+            ? <span className="cl-dm-face app" aria-hidden="true"><img src="/icon.svg" alt="" width={40} height={40} /></span>
+            : th.kind === 'agent'
+            ? <AgentAvatar className="cl-dm-face agent" agent={th.agent} />
+            : th.kind === 'group'
+              ? <span className="cl-dm-face group" aria-hidden="true">{lead(th, 'head')}</span>
+              : <span className="cl-dm-face" aria-hidden="true"><Avatar name={th.name} url={face?.avatarUrl} size={40} /></span>}
+          <span className="cl-dm-main">
+            <span className="cl-dm-line"><b>{th.name}</b>{at && <time dateTime={at}>{when(at)}</time>}</span>
+            <span className="cl-dm-said">{said}</span>
+          </span>
+          {th.unread > 0 && <span className="cl-badge">{th.unread}</span>}
         </button>
-        <ul>
-          {rows.map((th) => {
-            const a = th.view ? activity[th.view] : undefined
-            const face = th.kind === 'person' ? members.find((m) => th.view === `dm:${m.ref}`) : undefined
-            const at = a?.lastAt || (th.latest ? stamp(th.latest) : '')
-            const said = a ? `${a.lastBy === 'me' ? `${t('You')}: ` : ''}${a.last ? shownBody(a.last).text.replace(/\s+/g, ' ').slice(0, 120) : translateOff ? (a.originalPreview ?? '') : a.preview}` : th.latest ? titleOf(th.latest) : (th.app === 'ai' ? t('Tell your AI…') : th.kind === 'agent' ? `@${th.agent?.handle || ''}` : t('Say hello'))
-            return (
-              <li key={th.key}>
-                <button type="button" className={`cl-dm${th.unread || th.fresh ? ' unread' : ''}`} onClick={() => choose(th.key)} onPointerEnter={() => prefetchConversation(th.view)} onFocus={() => prefetchConversation(th.view)}>
-                  {th.app === 'ai'
-                    ? <span className="cl-dm-face app" aria-hidden="true"><img src="/icon.svg" alt="" width={40} height={40} /></span>
-                    : th.kind === 'agent'
-                    ? <AgentAvatar className="cl-dm-face agent" agent={th.agent} />
-                    : th.kind === 'group'
-                      ? <span className="cl-dm-face group" aria-hidden="true">{lead(th, 'head')}</span>
-                      : <span className="cl-dm-face" aria-hidden="true"><Avatar name={th.name} url={face?.avatarUrl} size={40} /></span>}
-                  <span className="cl-dm-main">
-                    <span className="cl-dm-line"><b>{th.name}</b>{at && <time dateTime={at}>{when(at)}</time>}</span>
-                    <span className="cl-dm-said">{said}</span>
-                  </span>
-                  {th.unread > 0 && <span className="cl-badge">{th.unread}</span>}
-                </button>
-              </li>
-            )
-          })}
-        </ul>
-      </div>
+      </li>
     )
-  }
+  })
+  // Group avatars only read members. With translation off, a live row uses its
+  // own message body. Requests and selection still use the latest commit.
+  const retainedPhoneDmRows = useMemo(() => showPhoneDms && !liveDmPreviews ? renderPhoneDmRows() : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [showPhoneDms, liveDmPreviews, phoneDms, phoneDmMembers, members, activity, translateOff, dmDay, locale, dmYou, dmAiPrompt, dmGreeting])
+  const dmsView = () => (
+    <div className="cl-dms" data-dms="1">
+      <header className="cl-dms-head"><h1>{t('Direct messages')}</h1></header>
+      <button className="cl-search" onClick={onSearch}>
+        <Icon name="search" size={14} />
+        <span>{t('Jump to or search…')}</span>
+      </button>
+      <ul>{retainedPhoneDmRows ?? renderPhoneDmRows()}</ul>
+    </div>
+  )
   const dmUnread = [...people, ...agentConvos].filter((th) => th.unread > 0 || th.fresh).length
   const phoneRoot = !wide && !current && !detail && !thread && !profile
+  useLayoutEffect(() => {
+    if (!showPhoneDms) phoneDmOrigin.current = null
+    if (!phoneRoot) return
+    const origin = phoneDmOrigin.current
+    phoneDmOrigin.current = null
+    if (origin?.isConnected) {
+      // WebKit can focus a skipped button without scrolling after a reorder.
+      // Its containing list item still has a layout box at the new position.
+      origin.parentElement?.scrollIntoView({ block: 'nearest' })
+      origin.focus({ preventScroll: true })
+    }
+  }, [showPhoneDms, phoneRoot])
   const tabOn = (which: 'home' | 'dms' | 'activity' | 'later') => (activityOpen ? 'activity' : laterOpen ? 'later' : phoneTab) === which
   const openLater = () => { forgetWanted(); setOpenKey(null); setActivityOpen(false); setThreadsOpen(false); setSentOpen(false); setLaterOpen(true); void loadLater() }
   const openThreads = () => { forgetWanted(); setOpenKey(null); setActivityOpen(false); setLaterOpen(false); setSentOpen(false); setThreadsOpen(true); void loadThreads() }
@@ -6267,7 +6317,7 @@ export const ClassicList: React.FC<Props> = ({
             <button type="button" disabled={sidebarChecking} onClick={() => void adoptSavedSidebar()}>{locale === 'ja' ? '保留を破棄して保存状態を使う' : 'Discard pending and use saved state'}</button>
           </div>}
         </div>}
-        {!wide && phoneTab === 'dms' ? dmsView() : <>
+        {showPhoneDms ? dmsView() : <>
         {harness ? <>
           <header className="hx-chat-top"><h1>{t('Chat')}</h1><div className="hx-chat-top-actions"><button type="button" onClick={() => setPhoneDraftComposer('thread')} aria-label={t('Start a new thread')} title={`${t('Start a new thread')} · ${formatCombo('Mod+Shift+O',isMac)}`} aria-keyshortcuts="Meta+Shift+O Control+Shift+O"><Icon name="thread-new" size={17} /></button><button onClick={() => setStarting('menu')} aria-label={t('New message')}><Icon name="plus" size={17} /></button></div></header>
           <div className="hx-chat-filters" role="tablist" aria-label={t('Chat')}>
