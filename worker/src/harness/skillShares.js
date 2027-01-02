@@ -4,7 +4,7 @@ import { skillSessionAuthority } from './skillSessionAuthority.js';
 import { skillPolicyFingerprint, skillSsoDeadline } from './skillPolicyProof.js';
 import { encodeSkillBytes, listSkillFiles, readSkillFile } from './skillFiles.js';
 import { skillMarkdown } from './skillMarkdown.js';
-import { MAX_SKILL_PACKAGE_BYTES, MAX_SKILL_PACKAGE_FILES, validateSkillPackage } from './skillPackage.js';
+import { MAX_SKILL_ASSET_BYTES, MAX_SKILL_PACKAGE_BYTES, MAX_SKILL_PACKAGE_FILES, validateSkillPackage } from './skillPackage.js';
 import { writeSkillZip } from './skillZip.js';
 
 const now = () => new Date().toISOString();
@@ -12,6 +12,9 @@ const newId = () => `sshare_${crypto.randomUUID().replaceAll('-', '')}`;
 const digest = async value => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))), byte => byte.toString(16).padStart(2, '0')).join('');
 const validToken = value => typeof value === 'string' && /^skl_[a-f0-9]{64}$/.test(value);
 const parse = value => { try { return JSON.parse(value); } catch { return null; } };
+// D1 returns BLOBs as arrays of JS numbers. Keep the raw byte budget well
+// below the package limit so a batch can hold those arrays and decoded bytes.
+const MAX_SHARE_BATCH_BYTES = 256 * 1024;
 
 export async function createSkillShare(db, orgId, skill, userId, { expiresInDays = 7, confirmAnyoneWithLink, memberSince, sessionToken = null, policyFingerprint = null, ssoDeadline = null } = {}) {
   if (!skill || skill.sourceScope) return { error: 'Only workspace custom Skills can be shared by link.', status: 409 };
@@ -169,20 +172,34 @@ export async function readSkillShare(db, token) {
 
 async function shareFiles(db, share) {
   const { results = [] } = await db.prepare('SELECT path, size FROM hx_skill_share_files WHERE share_id=?1 ORDER BY path LIMIT ?2').bind(share.id, MAX_SKILL_PACKAGE_FILES + 1).all();
-  const total = results.reduce((sum, row) => sum + Number(row.size || 0), 0);
-  if (!results.length || results.length > MAX_SKILL_PACKAGE_FILES || total > MAX_SKILL_PACKAGE_BYTES) return { error: 'This Skill package is unavailable.', status: 404 };
+  const unavailable = { error: 'This Skill package is unavailable.', status: 404 };
+  if (!results.length || results.length > MAX_SKILL_PACKAGE_FILES) return unavailable;
+  if (results.some(({ size }) => !Number.isSafeInteger(size) || size < 0 || size > MAX_SKILL_ASSET_BYTES)) return unavailable;
+  const total = results.reduce((sum, row) => sum + row.size, 0);
+  if (total > MAX_SKILL_PACKAGE_BYTES) return unavailable;
+
+  // Check the actual BLOB length in SQL before D1 can materialize a larger
+  // result than the metadata promised.
+  const content = db.prepare(`SELECT content FROM hx_skill_share_files
+    WHERE share_id=?1 AND path=?2 AND typeof(content)='blob' AND length(content)=?3`);
+  const batch = results.length > 1 && total <= MAX_SHARE_BATCH_BYTES
+    ? await db.batch(results.map(row => content.bind(share.id, row.path, row.size)))
+    : null;
+
   const entries = [];
-  for (const row of results) {
-    const file = await db.prepare('SELECT content FROM hx_skill_share_files WHERE share_id=?1 AND path=?2').bind(share.id, row.path).first();
-    if (!file?.content) return { error: 'This Skill package is unavailable.', status: 404 };
+  for (const [index, row] of results.entries()) {
+    const file = batch
+      ? (batch[index]?.success ? batch[index].results?.[0] : null)
+      : await content.bind(share.id, row.path, row.size).first();
+    if (!file?.content) return unavailable;
     const bytes = file.content instanceof ArrayBuffer ? new Uint8Array(file.content)
       : file.content instanceof Uint8Array ? file.content
         : Array.isArray(file.content) ? Uint8Array.from(file.content) : null;
-    if (!bytes || Number(row.size) !== bytes.byteLength) return { error: 'This Skill package is unavailable.', status: 404 };
-    entries.push({ path: row.path, size: Number(row.size), bytes });
+    if (!bytes || row.size !== bytes.byteLength) return unavailable;
+    entries.push({ path: row.path, size: row.size, bytes });
   }
   const checked = validateSkillPackage(entries);
-  return checked.error ? { error: 'This Skill package is unavailable.', status: 404 } : { entries };
+  return checked.error ? unavailable : { entries };
 }
 
 export async function downloadSkillShare(db, token) {
