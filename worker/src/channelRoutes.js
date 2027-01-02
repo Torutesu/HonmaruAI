@@ -94,7 +94,7 @@ import { audit, person } from "./audit.js";
 import { getCanvas, toClientCanvas, listRevisions, getRevision, saveCanvas, draftCanvas } from "./canvas.js";
 import { listBookmarks, toClientBookmark, addBookmark, editBookmark, removeBookmark } from "./bookmarks.js";
 import {
-  listAgents, saveAgent, deleteAgent, toClientAgent, agentsHere, channelAgents, agentChannels, agentTalkFilter, addChannelAgent, removeChannelAgent, presetsFor, agentsCalled, requestFor, askAgent, contextFor, respondingAgents, playbookFor, setAgentAvatar, MAX_CALLED,
+  listAgents, saveAgent, deleteAgent, toClientAgent, agentsHere, channelAgents, agentChannels, agentTalkFilter, addChannelAgent, removeChannelAgent, presetsFor, agentsCalled, requestFor, askAgent, contextFor, respondingAgents, playbookFor, setAgentAvatar, MAX_AGENTS, MAX_CALLED,
 } from "./customAgents.js";
 import { readImage } from "./userAvatar.js";
 import { clientAgentAvatarUrl } from "./agentAvatarAccess.js";
@@ -483,18 +483,30 @@ async function callableAgents(env, db, orgId, login, members) {
   const placed = await agentChannels(db, orgId);
   const access = placed.length ? await accessFor(db, orgId, login) : null;
   const channelsOf = new Map();
+  const candidatesByChannel = new Map();
   for (const { agent, keys } of placed) {
     const visible = keys.flatMap((key) => {
       const view = viewOf(key, login, members, access);
       return view ? [{ key, view }] : [];
     });
     if (!visible.length) continue;
-    // A room placement is a legacy call grant only for unprofiled agents.
-    // Managed Agents still require the viewer's current Agent grant; otherwise
-    // an unrelated readable room would reveal the restricted Agent in /channels.
-    const callable = ownIds.has(agent.id)
-      || (await filterResponders(db, orgId, login, [agent], { channel: visible[0].key })).length > 0;
-    if (callable) channelsOf.set(agent.id, { agent, views: visible.map(({ view }) => view) });
+    channelsOf.set(agent.id, { agent, views: visible.map(({ view }) => view) });
+    if (ownIds.has(agent.id)) continue;
+    const channel = visible[0].key;
+    const candidates = candidatesByChannel.get(channel) || [];
+    candidates.push(agent);
+    candidatesByChannel.set(channel, candidates);
+  }
+  // Recheck profiles, grants, and live placement in each agent's first visible room.
+  // Bound the SQL parameters even if existing data exceeds today's workspace cap.
+  for (const [channel, candidates] of candidatesByChannel) {
+    for (let i = 0; i < candidates.length; i += MAX_AGENTS) {
+      const batch = candidates.slice(i, i + MAX_AGENTS);
+      const allowed = new Set((await filterResponders(db, orgId, login, batch, { channel })).map(agent => agent.id));
+      for (const agent of batch) {
+        if (!allowed.has(agent.id)) channelsOf.delete(agent.id);
+      }
+    }
   }
   const out = await Promise.all(own.map(async (a) => ({ ...await face(a), channels: channelsOf.get(a.id)?.views || [] })));
   const handles = new Set(own.map((a) => a.handle));

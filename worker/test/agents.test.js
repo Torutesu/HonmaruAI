@@ -148,6 +148,59 @@ test("presets come in the reader's language, and one becomes a team agent anyone
   expect(results.map((r) => r.action)).toEqual(["agent.created", "agent.updated"]);
 });
 
+test("the overview batches callable agent checks by first visible placement", async () => {
+  const db = env.DB;
+  await db.batch([
+    db.prepare(`INSERT INTO businesses (org_id, slug, name, private, created_at)
+      VALUES (?1, 'archive', 'Archive', 1, 'test'), (?1, 'design', 'Design', 0, 'test')`).bind(ORG),
+    db.prepare(`INSERT INTO custom_agents (org_id, id, handle, name, scope, owner_login, instructions, created_at, updated_at)
+      SELECT ?1, value, value, value, CASE WHEN value IN ('team', 'restricted') THEN 'team' ELSE 'personal' END,
+        'mika', 'Help', 'test', 'test' FROM json_each(?2)`)
+      .bind(ORG, JSON.stringify(['team', 'legacy-a', 'legacy-b', 'legacy-c', 'restricted', 'hidden'])),
+    db.prepare(`INSERT INTO hx_agent_profiles (org_id, agent_id, access, updated_at)
+      VALUES (?1, 'restricted', 'private', 'test')`).bind(ORG),
+    db.prepare(`INSERT INTO channel_agents (org_id, channel, agent_id, added_by, added_at) VALUES
+      (?1, 'b:cafe', 'team', 'mika', 'test'), (?1, 'b:cafe', 'legacy-a', 'mika', 'test'),
+      (?1, 'b:cafe', 'legacy-b', 'mika', 'test'), (?1, 'b:cafe', 'restricted', 'mika', 'test'),
+      (?1, 'b:design', 'legacy-a', 'mika', 'test'), (?1, 'b:design', 'legacy-c', 'mika', 'test'),
+      (?1, 'b:archive', 'legacy-a', 'mika', 'test'), (?1, 'b:archive', 'hidden', 'mika', 'test')`).bind(ORG),
+  ]);
+
+  const checkedRooms = [];
+  const overview = async ({ removePlacement = false } = {}) => {
+    const res = await call(`/channels?${q({ orgId: ORG })}`, { headers: headers(kenji) }, { DB: {
+      batch: (statements) => db.batch(statements),
+      prepare(sql) {
+        const statement = db.prepare(sql);
+        if (!sql.startsWith('SELECT agent_id FROM channel_agents WHERE')) return statement;
+        return { bind(orgId, channel) {
+          return { async all() {
+            checkedRooms.push(channel);
+            if (removePlacement && channel === 'b:cafe') {
+              await db.prepare(`DELETE FROM channel_agents WHERE org_id = ?1 AND channel = ?2 AND agent_id = 'legacy-a'`)
+                .bind(orgId, channel).run();
+            }
+            return statement.bind(orgId, channel).all();
+          } };
+        } };
+      },
+    } });
+    expect(res.status).toBe(200);
+    return (await res.json()).agents;
+  };
+
+  expect(await overview()).toEqual([
+    expect.objectContaining({ id: 'team', channels: ['b:cafe'] }),
+    expect.objectContaining({ id: 'legacy-a', channels: ['b:cafe', 'b:design'], placed: true }),
+    expect.objectContaining({ id: 'legacy-b', channels: ['b:cafe'], placed: true }),
+    expect.objectContaining({ id: 'legacy-c', channels: ['b:design'], placed: true }),
+  ]);
+  expect(checkedRooms).toEqual(['b:cafe', 'b:design']);
+
+  // A stale placement list cannot grant the agent, even with another readable placement.
+  expect((await overview({ removePlacement: true })).map(agent => agent.id)).toEqual(['team', 'legacy-b', 'legacy-c']);
+});
+
 test("a handle that means someone else, an agent already, or nothing is refused; a guest makes none", async () => {
   expect((await send("POST", "/channels/agents", toru, { orgId: ORG, markdown: HAYAO })).status).toBe(201);
   expect((await send("POST", "/channels/agents", mika, { orgId: ORG, markdown: HAYAO })).status).toBe(409);
