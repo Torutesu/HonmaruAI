@@ -3,7 +3,7 @@ import { fetchMock } from "./helpers/fetch-mock.js";
 import { beforeEach, afterEach, expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
-import { sweepUnsent, cleanName, validUntil, byteRange, UNSATISFIABLE } from "../src/files.js";
+import { sweepUnsent, cleanName, validUntil, byteRange, UNSATISFIABLE, fileKey } from "../src/files.js";
 import { transcriptUpTo, channelActivity } from "../src/channels.js";
 
 // Files and pictures in a conversation: uploaded into a place you can read,
@@ -15,8 +15,8 @@ let toru; let mika; let kenji; let outsider; let refs;
 const pending = [];
 const ctx = { waitUntil: (p) => pending.push(p) };
 const settle = async () => { while (pending.length) await pending.shift(); };
-const call = async (path, init) => {
-  const res = await worker.fetch(new Request("https://example.com" + path, init), env, ctx);
+const call = async (path, init, bindings = env) => {
+  const res = await worker.fetch(new Request("https://example.com" + path, init), bindings, ctx);
   await settle();
   return res;
 };
@@ -37,10 +37,10 @@ const SAMPLE = {
   "audio/x-wav": new Uint8Array([...enc("RIFF"), 36, 0, 0, 0, ...enc("WAVEfmt ")]),
   "text/plain": enc("notes for the week"),
 };
-const upload = (token, channel, { name = "photo.png", type = "image/png", bytes = SAMPLE[type] || PNG, width = 640, height = 480 } = {}) =>
+const upload = (token, channel, { name = "photo.png", type = "image/png", bytes = SAMPLE[type] || PNG, width = 640, height = 480 } = {}, bindings = env) =>
   call(`/channels/files?${q({ orgId: ORG, channel, name, width, height })}`, {
     method: "POST", headers: auth(token, { "content-type": type, "content-length": String(bytes.byteLength ?? enc(bytes).byteLength) }), body: bytes,
-  });
+  }, bindings);
 const say = async (token, channel, body, files) => call("/channels/messages", {
   method: "POST", headers: auth(token, { "content-type": "application/json" }), body: JSON.stringify({ orgId: ORG, channel, body, files }),
 });
@@ -454,6 +454,39 @@ const failing = (match) => new Proxy(env.DB, {
   },
 });
 const stored = async () => (await env.MEDIA.list({ prefix: `org/${encodeURIComponent(ORG)}/files/` })).objects.length;
+
+const workspaceRoster = /SELECT m\.user_github_id\s+AS userId/;
+
+test.each([
+  ["b:cafe", "b:cafe"],
+  ["ag:helper", "ag:helper|mika"],
+])("uploads to %s store bytes and metadata during a roster outage", async (channel, storedChannel) => {
+  if (channel === "ag:helper") {
+    const at = new Date().toISOString();
+    await env.DB.prepare("INSERT INTO custom_agents (org_id, id, handle, name, instructions, scope, owner_login, created_at, updated_at) VALUES (?, 'helper', 'helper', 'Helper', '', 'personal', 'mika', ?, ?)")
+      .bind(ORG, at, at).run();
+  }
+  const response = await upload(mika, channel, {}, { ...env, DB: failing(workspaceRoster) });
+  expect(response.status).toBe(201);
+  const { file } = await response.json();
+  const metadata = { name: "photo.png", type: "image/png", size: PNG.byteLength, width: 640, height: 480 };
+  expect(file).toMatchObject(metadata);
+  expect(file.url).toContain("/files/" + file.id);
+  const row = await env.DB.prepare("SELECT * FROM message_files WHERE org_id = ? AND id = ?").bind(ORG, file.id).first();
+  expect(row).toMatchObject({ ...metadata, channel: storedChannel, uploader: "mika", message_id: null });
+  const object = await env.MEDIA.get(fileKey(ORG, file.id));
+  expect(object.httpMetadata.contentType).toBe(metadata.type);
+  expect(new Uint8Array(await object.arrayBuffer())).toEqual(PNG);
+});
+
+test("uploads still require Room access reads and the DM roster", async () => {
+  const roomAccessDown = { ...env, DB: failing(/SELECT private, created_at FROM businesses/) };
+  expect((await upload(mika, "b:cafe", {}, roomAccessDown)).status).toBe(404);
+  const dmRosterDown = { ...env, DB: failing(workspaceRoster) };
+  expect((await upload(mika, "dm:" + refs.Toru, {}, dmRosterDown)).status).toBe(500);
+  expect(await stored()).toBe(0);
+  expect(await env.DB.prepare("SELECT id FROM message_files WHERE org_id = ?").bind(ORG).all()).toMatchObject({ results: [] });
+});
 
 /// The database, with `between` done just after the statement `match` picks
 /// has read what it read: another request landing in the middle of this one.
