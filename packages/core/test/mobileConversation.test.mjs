@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { test } from 'vitest'
-import { Api } from '../src/api'
+import * as paging from '../../../apps/mobile/src/lib/threadHistory'
+import { Api, ApiError } from '../src/api'
 
 const source = readFileSync(new URL('../../../apps/mobile/src/app/c/[channel].tsx', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source + '\nexport { ChannelConversation }', {
@@ -35,6 +36,7 @@ function roomHarness({ ignoreAbort = false } = {}) {
   let active
   const createElement = (type, props, ...children) => ({ type, props, children })
   const react = {
+    useMemo: fn => fn(), useLayoutEffect: () => {},
     useState(initial) {
       const room = active
       const i = room.index++
@@ -56,6 +58,7 @@ function roomHarness({ ignoreAbort = false } = {}) {
       return callback
     },
   }
+  const session = { api, token: 'a', isCurrentToken: token => token === 'a' }
   const imports = {
     react,
     '@shopify/flash-list': { FlashList: 'FlashList' },
@@ -71,7 +74,9 @@ function roomHarness({ ignoreAbort = false } = {}) {
     },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0 }) },
     '../../components/ChatComposer': { ChatComposer: 'ChatComposer' },
-    '../../lib/session': { useSession: () => ({ api }) },
+    '../../lib/threadHistory': paging,
+    '@honmaru/core': { ApiError },
+    '../../lib/session': { useSession: () => session },
   }
   const exports = {}
   new Function('exports', 'require', 'React', outputText)(exports, name => imports[name] ?? {}, { createElement })
@@ -88,7 +93,7 @@ function roomHarness({ ignoreAbort = false } = {}) {
     room.list = tree.children.find(node => node?.type === 'FlashList').props
     room.error = tree.children.find(node => node?.children?.includes(' · Retry'))
     room.composer = tree.children.find(node => node?.type === 'ChatComposer')?.props
-    room.back = tree.children.find(node => node?.props?.testID === 'thread-back')?.props.onPress
+    room.back = tree.children.flatMap(node => node?.children ?? []).find(node => node?.props?.testID === 'thread-back')?.props.onPress
   }
   return {
     reads, receipts, render,

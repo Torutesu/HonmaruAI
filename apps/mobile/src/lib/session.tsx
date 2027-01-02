@@ -38,6 +38,7 @@ interface SessionValue {
   ready: boolean
   api: Api
   token: string | null
+  isCurrentToken: (token: string | null) => boolean
   me: Me | null
   orgId: string | null
   /// `orgId`: where to land — the workspace an invitation just let them into.
@@ -49,22 +50,27 @@ interface SessionValue {
 const SessionContext = createContext<SessionValue | null>(null)
 
 // Keep the request-time credential behind a stable client, outside render.
-function createSessionClient() {
+function createSessionClient(clearIdentity: () => void) {
   let currentToken: string | null = null
   return {
     api: new Api({ base: API_BASE, token: () => currentToken }),
     getToken: () => currentToken,
-    setToken: (next: string | null) => { currentToken = next },
+    isCurrentToken: (token: string | null) => token !== null && token === currentToken,
+    setToken: (next: string | null) => {
+      // The previous profile cannot authorize screens under a replacement token.
+      if (currentToken !== next) clearIdentity()
+      currentToken = next
+    },
   }
 }
 
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [client] = useState(createSessionClient)
-  const api = client.api
   const [ready, setReady] = useState(false)
   const [token, setToken] = useState<string | null>(null)
   const [me, setMe] = useState<Me | null>(null)
   const [orgId, setOrgId] = useState<string | null>(null)
+  const [client] = useState(() => createSessionClient(() => { setMe(null); setOrgId(null) }))
+  const api = client.api
 
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const retries = useRef(0)
@@ -132,7 +138,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => (token ? watchPushToken(api) : undefined), [api, token])
 
   const value: SessionValue = {
-    ready, api, token, me, orgId,
+    ready, api, token, me, orgId, isCurrentToken: client.isCurrentToken,
     signIn: async (next, landIn) => {
       await SecureStore.setItemAsync(TOKEN_KEY, next)
       if (landIn) await SecureStore.setItemAsync(ORG_KEY, landIn)

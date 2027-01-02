@@ -1648,6 +1648,7 @@ const table: Record<string, string> = {
   'Last used {when}': 'Último uso {when}',
   'Link': 'Enlace',
   'Load more': 'Cargar más',
+  'Load all replies': 'Cargar todas las respuestas',
   'Manage': 'Gestionar',
   'Manages the workspace': 'Administra el espacio de trabajo',
   'My keywords': 'Mis palabras clave',
