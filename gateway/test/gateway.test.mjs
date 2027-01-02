@@ -48,6 +48,117 @@ test('App action runtime logs redact configured secrets even when output splits 
  assert.ok(transmitted.every(text=>!text.includes('super-secret-token')&&!text.includes('super-sec')));
  assert.equal(transmitted.at(-1),'prefix [REDACTED] suffix');
 });
+for (const liveOutcome of ['stalled', 'failed']) {
+  test(`App action finish carries a bounded redacted log with a ${liveOutcome} live upload`, async () => {
+    const liveStarted = Promise.withResolvers();
+    const finishes = [];
+    let liveSignal, releaseLive, executions = 0, liveCalls = 0;
+    const call = async (path, body, options) => {
+      if (path === 'claim') {
+        return { job: { id: 'job', lease: 'lease', payload: { appAction: true },
+          environment: { API_TOKEN: 'synthetic-secret' }, runtimeLogOnFinish: true } };
+      }
+      if (path === 'jobs/job/log') {
+        liveCalls++;
+        liveSignal = options.signal;
+        liveStarted.resolve();
+        if (liveCalls > 1) return { ok: true };
+        if (liveOutcome === 'failed') throw Object.assign(new Error('Unavailable'), { status: 503 });
+        return new Promise((resolve, reject) => {
+          releaseLive = resolve;
+          liveSignal.addEventListener('abort', () => reject(liveSignal.reason), { once: true });
+        });
+      }
+      finishes.push(body);
+      if (finishes.length === 1) throw new TypeError('Finish response dropped');
+      throw Object.assign(new Error('Already stored'), { status: 409, code: 'already_finished' });
+    };
+    await processOne(call, { retryMs: [0], run: async (_payload, { onOutput }) => {
+      executions++;
+      await onOutput({ stream: 'stdout', text: 'started' });
+      await liveStarted.promise;
+      if (liveOutcome === 'failed') await new Promise(resolve => setImmediate(resolve));
+      await onOutput({ stream: 'stdout', text: 'あ'.repeat(3200) + ' synthetic-' });
+      await onOutput({ stream: 'stdout', text: 'secret ended' });
+      // The open transport is released on regression too, so this test fails
+      // with an assertion rather than leaving a pending finish.
+      const release = setTimeout(() => releaseLive?.(), 250);
+      await onOutput({ flush: true });
+      clearTimeout(release);
+      return { status: 'failed', stdout: '', stderr: 'fixture failure', exitCode: 1 };
+    } });
+    assert.equal(liveCalls, 1);
+    assert.equal(liveSignal.aborted, true);
+    assert.equal(executions, 1);
+    assert.equal(finishes.length, 2);
+    assert.deepEqual(finishes[0], finishes[1]);
+    const { runtimeLog, ...result } = finishes[0];
+    assert.deepEqual(result, { lease: 'lease', appActionStatus: 'failed', stdout: '', stderr: 'fixture failure', exitCode: 1 });
+    assert.equal(runtimeLog.sequence, 2);
+    assert.equal(runtimeLog.text.length, 3000);
+    assert.ok(runtimeLog.text.endsWith(' [REDACTED] ended'));
+  });
+}
+for (const logOutcome of ['accepted', 'failed', 'stalled', 'delayed']) {
+  test(`App action result survives older Worker fallback when log is ${logOutcome}`, { timeout: 4000 }, async () => {
+    const finishes = [];
+    const logs = [];
+    let executions = 0, logSignal, completeLog, logFinished = false, logPendingAtFinish;
+    const call = async (path, body, options) => {
+      if (path === 'claim') return { job: { id: 'job', lease: 'lease', payload: { appAction: true },
+        environment: { API_TOKEN: 'synthetic-secret' }, runtimeLogOnFinish: true } };
+      if (path === 'jobs/job/log') {
+        logs.push(body);
+        if (logOutcome === 'failed') throw Object.assign(new Error('Unavailable'), { status: 503 });
+        if (logOutcome === 'stalled' || logOutcome === 'delayed') {
+          logSignal = options.signal;
+          await new Promise((resolve, reject) => {
+            const watchdog = setTimeout(() => reject(new Error('Fallback waited too long')), 3000);
+            completeLog = () => { clearTimeout(watchdog); resolve(); };
+            logSignal.addEventListener('abort', () => {
+              clearTimeout(watchdog);
+              reject(logSignal.reason);
+            }, { once: true });
+          });
+        }
+        logFinished = true;
+        return { ok: true };
+      }
+      finishes.push(body);
+      if (body.status === undefined) throw Object.assign(new Error('Invalid execution status.'), { status: 400 });
+      if (finishes.length === 2) {
+        logPendingAtFinish = logSignal?.aborted === false;
+        if (logOutcome === 'delayed') {
+          completeLog();
+          throw Object.assign(new Error('Finish temporarily unavailable'), { status: 503 });
+        }
+        throw new TypeError('Finish response dropped');
+      }
+      if (logOutcome === 'delayed') return { ok: true };
+      throw Object.assign(new Error('Already stored'), { status: 409, code: 'already_finished' });
+    };
+    await processOne(call, { retryMs: [0], run: async (_payload, { onOutput }) => {
+      executions++;
+      await onOutput({ stream: 'stdout', text: 'synthetic-' });
+      await onOutput({ stream: 'stdout', text: 'secret done' });
+      await onOutput({ flush: true });
+      return { status: 'succeeded', stdout: '42', stderr: '', exitCode: 0 };
+    } });
+    assert.equal(executions, 1);
+    assert.equal(finishes.length, 3);
+    if (logOutcome === 'stalled') {
+      assert.equal(logPendingAtFinish, true);
+      assert.equal(logSignal.aborted, true);
+      assert.equal(logFinished, false);
+    }
+    if (logOutcome === 'delayed') assert.equal(logFinished, true);
+    const runtimeLog = { sequence: 1, text: '[REDACTED] done' };
+    assert.deepEqual(logs, [{ lease: 'lease', ...runtimeLog }]);
+    assert.deepEqual(finishes[0], { lease: 'lease', appActionStatus: 'succeeded', stdout: '42', stderr: '', exitCode: 0, runtimeLog });
+    assert.deepEqual(finishes[1], { lease: 'lease', status: 'succeeded', stdout: '42', stderr: '', exitCode: 0 });
+    assert.deepEqual(finishes[2], finishes[1]);
+  });
+}
 test('workflow programs receive the Kylon-aligned fifteen-minute hard cap while generic jobs stay short',async()=>{
  let observed;
  const call=async path=>path==='claim'?{job:{id:'workflow-job',lease:'lease',workflow:true,payload:{workflowProgram:true,code:'await work()'}}}:{ok:true};

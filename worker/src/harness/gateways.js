@@ -60,6 +60,31 @@ function cleanAcpProgress(value) {
   return progress;
 }
 
+const MAX_RUNTIME_LOG_CHARS = 4000;
+
+function cleanRuntimeLog(input) {
+  if (!Number.isSafeInteger(input?.sequence) || input.sequence < 1 || typeof input.text !== 'string') return null;
+  const text = input.text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').slice(-MAX_RUNTIME_LOG_CHARS);
+  return text && new TextEncoder().encode(text).length <= 16000 ? { text, sequence: input.sequence } : null;
+}
+
+const runtimeLogColumns = 'runtime_log=?5, runtime_log_seq=?6, runtime_log_at=?4';
+const runtimeLogGuard = `runtime_log_seq<?6
+  AND COALESCE(json_extract(payload,'$.appAction'),0)=1
+  AND EXISTS(SELECT 1 FROM hx_app_action_jobs j WHERE j.org_id=hx_gateway_jobs.org_id AND j.job_id=hx_gateway_jobs.id
+    AND j.created_by=hx_gateway_jobs.created_by AND j.app_id=?7)`;
+
+async function runtimeLogApp(db, guard, jobKey) {
+  const current = await db.prepare(`${workflowProgramAccessCTE('?4')} SELECT payload,created_by,org_id FROM hx_gateway_jobs WHERE ${guard}`)
+    .bind(...jobKey).first();
+  if (!current || JSON.parse(current.payload).appAction !== true) return null;
+  const appAction = await db.prepare('SELECT app_id FROM hx_app_action_jobs WHERE org_id=?1 AND job_id=?2 AND created_by=?3')
+    .bind(current.org_id, jobKey[0], current.created_by).first();
+  if (!appAction || !(await allowed(db,current.org_id,current.created_by,'harness.build')) ||
+      !(await mayUseApp(db,current.org_id,appAction.app_id,current.created_by))) return null;
+  return appAction.app_id;
+}
+
 async function acpWorkspacePrincipal(db, row, payload) {
   if (await getMode(db, row.org_id) !== 'harness' || !(await allowed(db,row.org_id,row.created_by,'harness.build'))) return null;
   const agent = await db.prepare(`SELECT id,scope,owner_login FROM custom_agents
@@ -239,7 +264,7 @@ export async function handleGateways(request, env, url, input) {
           environment[variable.name]=value;
         }
       }
-      return json({ job: row ? { ...jobView(row), workflow:Boolean(workflow), payload, ...(appAction?{environment}:{}), lease, timeoutMs: payload?.workflowProgram===true?WORKFLOW_PROGRAM_TIMEOUT_MS:payload?.browserTools===true?270000:payload?.nativeBrowserAction===true?60000:payload?.acp===true?110000:60000 } : null });
+      return json({ job: row ? { ...jobView(row), workflow:Boolean(workflow), payload, ...(appAction?{environment,runtimeLogOnFinish:true}:{}), lease, timeoutMs: payload?.workflowProgram===true?WORKFLOW_PROGRAM_TIMEOUT_MS:payload?.browserTools===true?270000:payload?.nativeBrowserAction===true?60000:payload?.acp===true?110000:60000 } : null });
     }
     if (typeof input?.lease !== 'string' || input.lease.length > 150) return failure('Execution lease required.', 409);
     const leaseHash = await digest(input.lease);
@@ -254,27 +279,14 @@ export async function handleGateways(request, env, url, input) {
       return changed.meta?.changes ? json({ ok: true }) : failure('ACP execution is no longer authorized.', 409);
     }
     if (parts[3] === 'log') {
-      if (request.method !== 'POST') return failure('Method not allowed.', 405);
-      const text = typeof input.text === 'string'
-        ? input.text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').slice(-4000)
-        : '';
-      if (!text || !Number.isSafeInteger(input.sequence) || input.sequence < 1 || new TextEncoder().encode(text).length > 16000)
-        return failure('Invalid app runtime log update.', 400);
-      const current = await db.prepare(`${workflowProgramAccessCTE('?4')} SELECT payload,created_by,org_id FROM hx_gateway_jobs WHERE ${guard}`)
-        .bind(parts[2],g.id,leaseHash,at).first();
-      let payload;
-      try { payload=JSON.parse(current?.payload||'{}'); } catch { return failure('Execution payload is invalid.',400); }
-      const appAction = current && await db.prepare('SELECT app_id FROM hx_app_action_jobs WHERE org_id=?1 AND job_id=?2 AND created_by=?3')
-        .bind(current.org_id,parts[2],current.created_by).first();
-      if (!current || payload.appAction !== true || !appAction ||
-          !(await allowed(db,current.org_id,current.created_by,'harness.build')) ||
-          !(await mayUseApp(db,current.org_id,appAction.app_id,current.created_by)))
-        return failure('App execution is no longer authorized.',409);
-      const changed = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs SET runtime_log=?5,runtime_log_seq=?6,runtime_log_at=?7
-        WHERE ${guard} AND status='running' AND runtime_log_seq<?6
-          AND COALESCE(json_extract(payload,'$.appAction'),0)=1
-          AND EXISTS(SELECT 1 FROM hx_app_action_jobs j WHERE j.org_id=hx_gateway_jobs.org_id AND j.job_id=hx_gateway_jobs.id AND j.created_by=hx_gateway_jobs.created_by)`)
-        .bind(parts[2],g.id,leaseHash,at,text,input.sequence,at).run();
+      const log = cleanRuntimeLog(input);
+      if (!log) return failure('Invalid app runtime log update.', 400);
+      const jobKey = [parts[2], g.id, leaseHash, at];
+      const appId = await runtimeLogApp(db, guard, jobKey);
+      if (!appId) return failure('App execution is no longer authorized.',409);
+      const changed = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs SET ${runtimeLogColumns}
+        WHERE ${guard} AND ${runtimeLogGuard}`)
+        .bind(...jobKey, log.text, log.sequence, appId).run();
       return changed.meta?.changes ? json({ ok: true }) : failure('App execution is no longer authorized.',409);
     }
     if (parts[3] === 'browser') {
@@ -386,7 +398,9 @@ export async function handleGateways(request, env, url, input) {
       const r = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs SET lease_until = MIN(?4 + 90000, deadline) WHERE ${guard}`).bind(parts[2], g.id, leaseHash, at).run();
       return r.meta?.changes ? json({ ok: true }) : failure('Execution is no longer authorized.', 409);
     }
-    if (!['succeeded', 'failed', 'timed_out'].includes(input.status)) return failure('Invalid execution status.');
+    const appActionStatus = parts[3] === 'finish' && input.status === undefined ? input.appActionStatus : undefined;
+    const status = appActionStatus ?? input.status;
+    if (!['succeeded', 'failed', 'timed_out'].includes(status)) return failure('Invalid execution status.');
     let messages;
     if(input.messages!==undefined){
       try { messages=cleanWorkflowMessageDrafts(input.messages); }
@@ -443,6 +457,7 @@ export async function handleGateways(request, env, url, input) {
         .bind(parts[2],g.id,leaseHash).first();
       let payload; try{payload=JSON.parse(candidate?.payload||'{}');}catch{return failure('Execution payload is invalid.',400);}
       finishedPayload = payload;
+      if (appActionStatus && candidate && payload.appAction !== true) return failure('Only App actions can use App action finish status.',400);
       if(payload.nativeBrowserAction===true){
         const active=await db.prepare(`${workflowProgramAccessCTE('?4')} SELECT payload,org_id,created_by,gateway_id FROM hx_gateway_jobs WHERE ${guard}`)
           .bind(parts[2],g.id,leaseHash,now()).first();
@@ -452,13 +467,13 @@ export async function handleGateways(request, env, url, input) {
     }
     let fallbackReason;
     if (input.fallbackReason !== undefined) {
-      if (finishedPayload?.acp !== true || input.status !== 'failed' || !Number.isInteger(input.exitCode) || input.exitCode === 0 || !['signed_out', 'runtime_unavailable', 'provider_limited'].includes(input.fallbackReason)) return failure('Invalid local ACP fallback signal.', 400);
+      if (finishedPayload?.acp !== true || status !== 'failed' || !Number.isInteger(input.exitCode) || input.exitCode === 0 || !['signed_out', 'runtime_unavailable', 'provider_limited'].includes(input.fallbackReason)) return failure('Invalid local ACP fallback signal.', 400);
       fallbackReason = input.fallbackReason;
     }
     const result = { stdout: String(input.stdout || ''), stderr: String(input.stderr || ''), exitCode: Number.isInteger(input.exitCode) ? input.exitCode : null, ...(fallbackReason ? { fallbackReason } : {}), ...(messages!==undefined?{messages}:{}),...(tableWrites!==undefined?{tableWrites}:{}),...(tableMutations!==undefined?{tableMutations}:{}),...(connectionWrites!==undefined?{connectionWrites}:{}) };
-    if (new TextEncoder().encode(JSON.stringify(result)).length > 70000) return failure('Result is too large.', 413);
+    const encodedResult = JSON.stringify(result);
+    if (new TextEncoder().encode(encodedResult).length > 70000) return failure('Result is too large.', 413);
     if(messages!==undefined||tableWrites!==undefined||tableMutations!==undefined||connectionWrites!==undefined){
-      const encodedResult=JSON.stringify(result);
       const matched=await db.prepare(`${workflowProgramAccessCTE('?4')} SELECT payload FROM hx_gateway_jobs WHERE id=?1 AND gateway_id=?2 AND lease_hash=?3
        AND ((${guard}) OR (status IN ('succeeded','failed','timed_out') AND result=?5))`)
         .bind(parts[2],g.id,leaseHash,at,encodedResult).first();
@@ -466,14 +481,35 @@ export async function handleGateways(request, env, url, input) {
       try { if(JSON.parse(matched.payload).workflowProgram!==true)return failure('Only workflow programs may stage App row writes or report messages.',400); }
       catch { return failure('Workflow program is invalid.',400); }
     }
+    const jobKey = [parts[2], g.id, leaseHash, at];
+    const log = appActionStatus && finishedPayload?.appAction === true && typeof input.runtimeLog?.text === 'string' &&
+      input.runtimeLog.text.length <= MAX_RUNTIME_LOG_CHARS ? cleanRuntimeLog(input.runtimeLog) : null;
+    let changed;
+    if (log) {
+      // A valid snapshot and its result become visible together. If the log
+      // cannot be stored, apply the same finish checks to the result alone.
+      try {
+        const appId = await runtimeLogApp(db, guard, jobKey);
+        if (appId) {
+          changed = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs
+            SET status=?8, result=?9, finished_at=?4, ${runtimeLogColumns}
+            WHERE ${guard} AND ${runtimeLogGuard}`)
+            .bind(...jobKey, log.text, log.sequence, appId, status, encodedResult).run();
+        }
+      } catch {
+        // A failure reading permissions or writing the log must preserve result delivery.
+      }
+    }
+    if (!changed?.meta?.changes) {
+      changed = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs SET status = ?5, result = ?6, finished_at = ?4 WHERE ${guard}`)
+        .bind(...jobKey, status, encodedResult).run();
+    }
+    if (changed.meta?.changes) { await settleWorkflowProgram(db,parts[2],env); return json({ ok: true }); }
     // The lease's hash stays on a finished job, so the same node sending the
     // same result again (its first reply was lost) is told it is already
     // in rather than that it was refused. Nothing about the job changes.
-    const r = await db.prepare(`${workflowProgramAccessCTE('?4')} UPDATE hx_gateway_jobs SET status = ?5, result = ?6, finished_at = ?4 WHERE ${guard}`)
-      .bind(parts[2], g.id, leaseHash, at, input.status, JSON.stringify(result)).run();
-    if (r.meta?.changes) { await settleWorkflowProgram(db,parts[2],env); return json({ ok: true }); }
     const done = await db.prepare('SELECT 1 FROM hx_gateway_jobs WHERE id = ?1 AND gateway_id = ?2 AND lease_hash = ?3 AND status = ?4 AND result = ?5')
-      .bind(parts[2], g.id, leaseHash, input.status, JSON.stringify(result)).first();
+      .bind(parts[2], g.id, leaseHash, status, encodedResult).first();
     if(done)await settleWorkflowProgram(db,parts[2],env);
     return done ? json({ message: 'This execution already has this result.', code: 'already_finished' }, 409) : failure('Execution is no longer authorized.', 409);
   }

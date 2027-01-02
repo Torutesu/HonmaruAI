@@ -25,6 +25,7 @@ export const FINISH_RETRY_MS = [1000, 2000, 4000, 8000, 15000, 15000, 15000];
 // Worth trying again: no answer at all (the network, a timeout), or the
 // server saying it could not take it just now.
 const transient = (error) => !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
+const APP_RUNTIME_LOG_FALLBACK_WAIT_MS = 1000;
 
 // Remote MCP requests are deliberately handled by this host-side HTTPS client;
 // code running in runner.mjs remains isolated with networking disabled.
@@ -103,6 +104,7 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
   const cancel = new AbortController();
   const controlStop = new AbortController();
   let controlPump = null;
+  let fallbackLogStop;
   let browserTail = Promise.resolve();
   const withBrowser = fn => {
     const pending = browserTail.then(fn, fn);
@@ -116,6 +118,8 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
   let checking = false, leaseLost = false, refused = false, browserAuthorizationLost = false, lastHeartbeatAt = Date.now();
   let controlAuthorizationLost = false;
   let runtimeLogSequence = 0, runtimeLogText = '', runtimeLogPending = '', runtimeLogAvailable = job.payload?.appAction === true;
+  const runtimeLogStop = runtimeLogAvailable && job.runtimeLogOnFinish === true ? new AbortController() : null;
+  const runtimeLogSignal = runtimeLogStop ? AbortSignal.any([cancel.signal, runtimeLogStop.signal]) : cancel.signal;
   const runtimeLogSecrets = [...new Set(Object.values(job.environment || {}).filter(value => typeof value === 'string' && value.length > 0))];
   const runtimeLogLookbehind = Math.max(0, ...runtimeLogSecrets.map(secret => secret.length - 1));
   let runtimeLogTail = Promise.resolve(), runtimeLogTimer = null, runtimeLogDirty = false, runtimeLogLastSentAt = 0;
@@ -125,22 +129,29 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
     const sequence = ++runtimeLogSequence;
     const text = runtimeLogText;
     runtimeLogLastSentAt = Date.now();
-    runtimeLogTail = runtimeLogTail.then(() => call(`jobs/${job.id}/log`,{lease:job.lease,sequence,text},{signal:cancel.signal}))
+    runtimeLogTail = runtimeLogTail.then(() => {
+      if (!runtimeLogStop?.signal.aborted) return call(`jobs/${job.id}/log`, { lease: job.lease, sequence, text }, { signal: runtimeLogSignal });
+    })
       .catch(() => { runtimeLogAvailable = false; });
     return runtimeLogTail;
   };
   const reportAppOutput = runtimeLogAvailable ? event => {
-    if (!runtimeLogAvailable) return runtimeLogTail;
+    if (!runtimeLogAvailable && !runtimeLogStop) return runtimeLogTail;
     if (event?.flush === true) {
       clearTimeout(runtimeLogTimer); runtimeLogTimer = null;
       appendSafeRuntimeLog('', true);
+      if (runtimeLogStop) {
+        // The finish request carries the terminal snapshot even if live uploads stalled.
+        runtimeLogStop.abort();
+        return;
+      }
       return sendRuntimeLog();
     }
     const {stream,text}=event||{};
     if (!['stdout','stderr'].includes(stream) || typeof text !== 'string' || !text) return runtimeLogTail;
     appendSafeRuntimeLog((stream === 'stderr' ? '[stderr] ' : '') + text);
     runtimeLogDirty = true;
-    if (!runtimeLogTimer) {
+    if (runtimeLogAvailable && !runtimeLogTimer) {
       const delay = Math.max(0, 250 - (Date.now() - runtimeLogLastSentAt));
       runtimeLogTimer = setTimeout(() => { runtimeLogTimer = null; void sendRuntimeLog(); }, delay);
     }
@@ -304,21 +315,48 @@ export async function processOne(call, { signal, run = runIsolated, runWorkflow 
     catch { result = { status: 'failed', stdout: '', stderr: 'The local runtime could not start this execution.', exitCode: null }; }
     controlStop.abort();
     if(controlPump)await controlPump.catch(()=>{});
+    // The runner can throw before calling its output flush.
+    if (runtimeLogStop && !runtimeLogStop.signal.aborted) reportAppOutput({ flush: true });
     if (leaseLost || browserAuthorizationLost) return true;
+    const finish = { lease: job.lease, ...result };
+    const { status, ...finishFields } = finish;
+    const runtimeLog = runtimeLogStop && runtimeLogText ? { sequence: ++runtimeLogSequence, text: runtimeLogText } : null;
+    // An old Worker rejects a missing status before committing the result.
+    // This lets a job claimed on a newer Worker recover after a rollout switches versions.
+    let finishRequest = runtimeLog ? { ...finishFields, appActionStatus: status, runtimeLog } : finish;
     // The result is kept until the server has it. A failed upload is tried
     // again, the heartbeat holding the lease meanwhile, rather than the job
     // left to expire as a failure; the code is never run again for it. A
     // refusal (cancelled, revoked, the lease gone) ends it at once, and a
     // reply saying the result is already in counts as delivered.
-    for (let attempt = 0; ; attempt += 1) {
-      try { await call(`jobs/${job.id}/finish`, { lease: job.lease, ...result }); return true; }
+    let attempt = 0;
+    for (;;) {
+      try { await call(`jobs/${job.id}/finish`, finishRequest); return true; }
       catch (error) {
         if (error.code === 'already_finished') return true;
+        if (finishRequest !== finish && error.status === 400 && error.message === 'Invalid execution status.') {
+          finishRequest = finish;
+          fallbackLogStop = new AbortController();
+          const logSignal = AbortSignal.any([cancel.signal, fallbackLogStop.signal]);
+          // Give the upload a head start, then let it complete during any
+          // finish retry. The Worker rejects log writes after commit.
+          try {
+            await Promise.race([
+              call(`jobs/${job.id}/log`, { lease: job.lease, ...runtimeLog }, { signal: logSignal }),
+              sleep(APP_RUNTIME_LOG_FALLBACK_WAIT_MS, undefined, { signal: logSignal }),
+            ]);
+          } catch { /* A failed log upload must let the plain finish proceed. */ }
+          continue;
+        }
         if (!transient(error) || refused || attempt >= retryMs.length || signal?.aborted) throw error;
       }
-      try { await sleep(retryMs[attempt], undefined, { signal }); } catch { return true; }
+      try { await sleep(retryMs[attempt++], undefined, { signal }); } catch { return true; }
     }
-  } finally { clearInterval(heartbeat); signal?.removeEventListener('abort', abort); }
+  } finally {
+    fallbackLogStop?.abort();
+    clearInterval(heartbeat);
+    signal?.removeEventListener('abort', abort);
+  }
 }
 
 export async function serve(call, { signal, once = false, onError = () => {}, beforeClaim = async () => {}, document = null, documentRun = processDocumentOne, acpAgents = {}, enableRemoteMcpEgress = true } = {}) {
