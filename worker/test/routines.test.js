@@ -3,7 +3,7 @@ import { fetchMock } from "./helpers/fetch-mock.js";
 import { beforeEach, afterEach, expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
-import { runDueRoutines, digestReport } from "../src/routines.js";
+import { runDueRoutines, digestReport, writeReport } from "../src/routines.js";
 import { runAutomations } from "../src/scheduled.js";
 
 // Routines: the AI does work on a schedule and the result arrives in the
@@ -145,6 +145,62 @@ test("with a model, the report is written from the team's material and its cost 
   expect(body.routine.lastUsd).toBeGreaterThan(0);
   const ledger = await env.DB.prepare("SELECT purpose FROM ai_calls WHERE org_id = ?1").bind(ORG).all();
   expect(ledger.results.map((r) => r.purpose)).toContain("routine");
+});
+
+test("team reports exclude private rooms and look them up by workspace and slug", async () => {
+  const since = "2026-12-01T00:00:00.000Z";
+  const latest = "2026-12-01T00:01:00.000Z";
+  const until = "2026-12-02T00:00:00.000Z";
+  const db = env.DB;
+  const room = db.prepare(`INSERT INTO businesses (org_id, slug, name, created_at, private)
+    VALUES (?1, ?2, 'Fixture room', ?3, ?4)`);
+  await db.batch([
+    room.bind(ORG, "計画", since, 0),
+    room.bind(ORG, "財務", since, 1),
+    room.bind("personal:other", "計画", since, 1),
+    db.prepare(`INSERT INTO businesses (org_id, slug, name, created_at, private) VALUES
+      (?1, '計画' || char(0) || '非公開', 'NUL room', ?2, 1),
+      (?1, CAST('binary-room' AS BLOB), 'Blob room', ?2, 1)`).bind(ORG, since),
+  ]);
+
+  const message = db.prepare(`INSERT INTO channel_messages (id, org_id, channel, kind, body, created_at, deleted_at)
+    VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6)`);
+  await db.batch([
+    message.bind("public update", ORG, "b:計画", "message", since, null),
+    message.bind("legacy channel update", ORG, "b:former-room", "message", latest, null),
+    message.bind("private update", ORG, "b:財務", "message", latest, null),
+    message.bind("blob room update", ORG, "b:binary-room", "message", latest, null),
+    message.bind("direct message", ORG, "dm:mika|toru", "message", latest, null),
+    message.bind("deleted update", ORG, "b:計画", "message", latest, until),
+    message.bind("agent update", ORG, "b:計画", "agent", latest, null),
+    message.bind("other workspace update", "personal:other", "b:計画", "message", latest, null),
+    message.bind("older update", ORG, "b:計画", "message", "2026-11-30T23:59:59.000Z", null),
+    db.prepare(`INSERT INTO channel_messages (id, org_id, channel, body, created_at)
+      VALUES ('nul-room-message', ?1, 'b:計画' || char(0) || '非公開', 'NUL room update', ?2)`).bind(ORG, latest),
+  ]);
+
+  let prompt;
+  let teamQuery;
+  const reportDb = { prepare(sql) {
+    if (sql.includes("SELECT m.channel, m.kind, m.body")) teamQuery = sql;
+    return db.prepare(sql);
+  } };
+  const provider = {
+    request: async (_, init) => {
+      prompt = JSON.parse(init.body).messages[1].content;
+      return Response.json({ choices: [{ message: { content: '{"markdown":"Team report"}' } }] });
+    },
+  };
+  const routine = { org_id: ORG, owner_github_id: "8401", title: "Team report", instruction: "Summarise room updates" };
+  const material = { since, until, waiting: [], stuck: [], decided: [], created: 0 };
+  const result = await writeReport({ DB: reportDb }, routine, material, { provider, locale: "en" });
+  expect(result.byModel).toBe(true);
+  expect(JSON.parse(prompt.split("<material>\n")[1].split("\n</material>")[0]).teamConversation).toEqual([
+    { channel: "#計画", who: "someone", text: "public update", when: since },
+    { channel: "#former-room", who: "someone", text: "legacy channel update", when: latest },
+  ]);
+  const plan = await db.prepare(`EXPLAIN QUERY PLAN ${teamQuery}`).bind(ORG, since).all();
+  expect(plan.results.map(({ detail }) => detail)).toContainEqual(expect.stringMatching(/SEARCH b .*\(org_id=\? AND slug=\?\)/));
 });
 
 test("the cron runs what is due, advances it, and leaves the rest", async () => {

@@ -901,15 +901,19 @@ export async function transcriptUpTo(db, orgId, key, createdAt, { limit = 24, sk
 /// about that business: "Ask anything" on its cards, routines about it.
 export async function recentBusinessTalk(db, orgId, slugs, { since, limit = 30 } = {}) {
   const keys = [...new Set((slugs || []).filter(Boolean))].slice(0, 20).map((s) => `b:${s}`);
-  const where = (keys.length ? `AND m.channel IN (${keys.map((_, i) => `?${i + 3}`).join(", ")})` : "AND m.channel LIKE 'b:%'")
-    // What a private channel said stays in it: this feeds the AI's answers
-    // on cards and routines anyone in the workspace may read.
-    + " AND NOT EXISTS (SELECT 1 FROM businesses b WHERE b.org_id = ?1 AND 'b:' || b.slug = m.channel AND b.private = 1)";
+  const where = keys.length ? `AND m.channel IN (${keys.map((_, i) => `?${i + 3}`).join(", ")})` : "AND m.channel LIKE 'b:%'";
+  // Team reports can seek by slug. Slice bytes to keep any embedded NUL,
+  // and look up both text and blob slugs because concatenation accepts both.
+  const slugBytes = "substr(CAST(m.channel AS BLOB), length(CAST('b:' AS BLOB)) + 1)";
+  const slugLookup = keys.length ? "" : `AND b.slug IN (CAST(${slugBytes} AS TEXT), ${slugBytes})`;
+  // Keep the exact channel comparison before sending anything to the model.
   const { results } = await db
     .prepare(
       `SELECT m.channel, m.kind, m.body, m.created_at, COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name FROM channel_messages m
          LEFT JOIN users u ON u.login = m.author_login
         WHERE m.kind != 'agent' AND m.org_id = ?1 AND m.created_at >= ?2 AND m.deleted_at IS NULL ${where}
+          AND NOT EXISTS (SELECT 1 FROM businesses b
+            WHERE b.org_id = ?1 ${slugLookup} AND 'b:' || b.slug = m.channel AND b.private = 1)
         ORDER BY m.created_at DESC LIMIT ${Math.max(1, Math.min(100, limit))}`
     )
     .bind(orgId, since || "1970-01-01", ...keys)
