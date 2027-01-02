@@ -88,7 +88,7 @@ import { channelDetails, sharedItems, setDescription, channelRow } from "./chann
 import { channelJournal, forgetJournalDay, validDay, validZone } from "./journal.js";
 import { settleUsage } from "./ledger.js";
 import { readCapped } from "./media.js";
-import { uploadFile, dropFiles } from "./files.js";
+import { uploadFile, dropDeletedMessageFiles } from "./files.js";
 import { queueMessagePushes, clearDelivered, clearDeliveredMessages } from "./pushes.js";
 import { audit, person } from "./audit.js";
 import { getCanvas, toClientCanvas, listRevisions, getRevision, saveCanvas, draftCanvas } from "./canvas.js";
@@ -2412,7 +2412,7 @@ export async function handleChannels(request, env, url, { route, after }) {
     if (out.error) return json({ message: out.error, ...(out.code ? { code: out.code, others: out.others } : {}) }, out.status || 400);
     // Unsent: its files go with its words.
     if (request.method === "DELETE") {
-      for (const mid of [body.messageId, ...(out.replies || [])]) await dropFiles(env, body.orgId, mid);
+      await dropDeletedMessageFiles(env, body.orgId, [body.messageId, ...(out.replies || [])]);
     }
     after(async () => {
       await broadcastWithParent(env, body.orgId, ctx.resolved, out.row, ctx.members);
