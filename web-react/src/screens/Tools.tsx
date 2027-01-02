@@ -207,49 +207,112 @@ export const Tools: React.FC<Props> = ({ httpBase, orgId, sessionToken, onClose 
   const [ghRepos, setGhRepos] = useState<Array<{ repo: string; url: string; private: boolean }> | null>(null)
   const [ghUseToken, setGhUseToken] = useState(false)
   const [ghWaiting, setGhWaiting] = useState(false)
-  const loadGithubStatus = useCallback(async (): Promise<GitHubStatus | null> => {
+  const githubConnection = useRef<AbortController | null>(null)
+  const stopGithubConnection = useCallback(() => {
+    githubConnection.current?.abort()
+    githubConnection.current = null
+  }, [])
+  useEffect(() => {
+    setGhWaiting(false)
+    setGhOpen(false)
+    return stopGithubConnection
+  }, [httpBase, orgId, sessionToken, stopGithubConnection])
+  const loadGithubStatus = useCallback(async (signal: AbortSignal): Promise<GitHubStatus | null> => {
     try {
-      const res = await fetch(`${httpBase}/connectors/github?orgId=${encodeURIComponent(orgId)}`, { headers: { 'x-session-token': sessionToken } })
+      const res = await fetch(`${httpBase}/connectors/github?orgId=${encodeURIComponent(orgId)}`, { headers: { 'x-session-token': sessionToken }, signal })
       if (!res.ok) return null
       const data = await res.json() as GitHubStatus
+      if (signal.aborted) return null
       setGithub(data)
       return data
     } catch { return null }
   }, [httpBase, orgId, sessionToken])
-  const loadGithubRepos = useCallback(async () => {
+  const loadGithubRepos = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`${httpBase}/connectors/github/repos`, { headers: { 'x-session-token': sessionToken } })
+      const res = await fetch(`${httpBase}/connectors/github/repos`, { headers: { 'x-session-token': sessionToken }, signal })
       const data = await res.json().catch(() => ({}))
+      if (signal?.aborted) return
       if (!res.ok) { setGhError(data.message || t('Could not list your repositories.')); return }
       setGhRepos(data.repos || [])
       if (!ghRepo && data.repos?.[0]) setGhRepo(data.repos[0].repo)
-    } catch (err) { setGhError(err instanceof Error ? err.message : String(err)) }
+    } catch (err) {
+      if (!signal?.aborted) setGhError(err instanceof Error ? err.message : String(err))
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [httpBase, sessionToken])
   // The OAuth journey: a page opens, GitHub asks, they say yes. Back here,
   // the status is watched until their GitHub shows as connected, then the
   // repositories are offered.
   const connectGithubAccount = async () => {
+    if (githubConnection.current) return
     setGhError(null)
     const tab = window.open('', '_blank')
+    const connection = new AbortController()
+    const { signal } = connection
+    githubConnection.current = connection
     try {
-      const res = await fetch(`${httpBase}/connectors/github/connect`, { method: 'POST', headers: { 'x-session-token': sessionToken } })
+      const res = await fetch(`${httpBase}/connectors/github/connect`, { method: 'POST', headers: { 'x-session-token': sessionToken }, signal })
       const data = await res.json().catch(() => ({}))
-      if (!res.ok || !data.redirectUrl) { tab?.close(); setGhError(data.message || t('Could not start that connection.')); return }
+      if (signal.aborted) { tab?.close(); return }
+      if (!res.ok || !data.redirectUrl) {
+        githubConnection.current = null
+        tab?.close()
+        setGhError(data.message || t('Could not start that connection.'))
+        return
+      }
       if (tab) tab.location.href = data.redirectUrl
       else window.location.href = data.redirectUrl
       setGhWaiting(true)
       setGhOpen(true)
-      const started = Date.now()
-      const tick = async () => {
-        const status = await loadGithubStatus()
-        if (status?.mine) { setGhWaiting(false); await loadGithubRepos(); return }
-        if (Date.now() - started < 3 * 60 * 1000) setTimeout(tick, 3000)
-        else setGhWaiting(false)
+
+      let timer: ReturnType<typeof setTimeout>
+      let deadline: ReturnType<typeof setTimeout>
+      let reading: Promise<void> | undefined
+      let checkedOnFocus = false
+      const stopPolling = () => {
+        clearTimeout(timer)
+        clearTimeout(deadline)
+        window.removeEventListener('focus', onFocus)
+        signal.removeEventListener('abort', stopPolling)
       }
-      setTimeout(tick, 3000)
+      const check = () => {
+        reading = (async () => {
+          const status = await loadGithubStatus(signal)
+          if (!status?.mine || signal.aborted) return
+          stopPolling()
+          setGhWaiting(false)
+          await loadGithubRepos(signal)
+          if (!signal.aborted) githubConnection.current = null
+        })().finally(() => { reading = undefined })
+        return reading
+      }
+      const onFocus = () => {
+        // One extra check per polling gap keeps repeated focus events cheap.
+        if (reading || checkedOnFocus) return
+        checkedOnFocus = true
+        void check()
+      }
+      const tick = async () => {
+        // If a focus check is still running, let it finish before the scheduled check.
+        await reading
+        if (githubConnection.current !== connection) return
+        await check()
+        if (githubConnection.current !== connection) return
+        checkedOnFocus = false
+        timer = setTimeout(tick, 3000)
+      }
+      signal.addEventListener('abort', stopPolling, { once: true })
+      window.addEventListener('focus', onFocus)
+      timer = setTimeout(tick, 3000)
+      deadline = setTimeout(() => {
+        stopGithubConnection()
+        setGhWaiting(false)
+        setGhOpen(false)
+      }, 3 * 60 * 1000)
     } catch (err) {
       tab?.close()
+      if (signal.aborted) return
+      stopGithubConnection()
       setGhError(err instanceof Error ? err.message : String(err))
     }
   }
@@ -787,7 +850,7 @@ export const Tools: React.FC<Props> = ({ httpBase, orgId, sessionToken, onClose 
       title={opened.label}
       lede={opened.id === 'github' ? t(BLURB.github) : opened.blurb}
       art={appIcon(opened.id, 24)}
-      onClose={() => { setAppOpen(null); setGhOpen(false) }}
+      onClose={() => { stopGithubConnection(); setGhWaiting(false); setAppOpen(null); setGhOpen(false) }}
       footer={opened.id !== 'github' && opened.id !== 'email' ? (
         opened.connected
           ? <button className="dlg-btn primary" onClick={() => void pull()} disabled={syncing}>{syncing ? t('Pulling…') : t('Pull now')}</button>
