@@ -469,6 +469,32 @@ test('a hold introduced after selection prevents current expiration',async()=>{
  expect(await expireCurrentFiles(db,{now:retentionNow})).toEqual({examined:1,expired:0});expect(await read()).not.toBeNull();
 });
 
+test('retention looks up file versions only after checking workspace policy',async()=>{
+ await historicalForRetention(true);
+ const plans=[];
+ const db={
+  prepare(query){
+   return {bind(...args){
+    const statement=env.DB.prepare(query).bind(...args);
+    return {async all(){
+     const plan=await env.DB.prepare(`EXPLAIN QUERY PLAN ${query}`).bind(...args).all();
+     plans.push(plan.results.map(row=>row.detail));
+     return statement.all();
+    }};
+   }};
+  },
+  batch(){throw Error('Retention must leave files alone without a policy');},
+ };
+ expect(await maintainFileRetention(db,{now:retentionNow})).toEqual({
+  current:{examined:0,expired:0},history:{examined:0,purged:0},
+ });
+ expect(plans).toHaveLength(2);
+ for(const plan of plans){
+  expect(plan[0]).toMatch(/^SCAN g\b/);
+  expect(plan.some(detail=>/^SEARCH v\b.*\(org_id=\?/.test(detail))).toBe(true);
+ }
+});
+
 const fileRequest=(path,identity={},method='GET')=>{const request=new Request('https://example.test'+path,{method});return handleFileReads(request,env,new URL(request.url),{...base,headers:{'access-control-allow-origin':'*'},...identity});};
 test('file read transport returns scoped metadata, history and verified downloadable bytes',async()=>{
  await upload();let response=await fileRequest('/hx/files?scope=workspace');expect(response.status).toBe(200);expect((await response.json()).files).toHaveLength(1);

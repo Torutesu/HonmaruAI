@@ -1,6 +1,8 @@
 // Retire expired historical content under the existing workspace file policy.
 // Current content expiration uses a separate atomic tombstone transition;
 // historical purging never silently removes the current version.
+// Start candidate scans with governance so SQLite skips version lookups for workspaces with retention disabled.
+const candidateJoins='FROM org_governance g CROSS JOIN hx_workspace_file_versions v ON v.org_id=g.org_id CROSS JOIN hx_workspace_files f ON f.org_id=v.org_id AND f.id=v.file_id';
 const eligible=`v.kind='content' AND v.version!=f.current_version
  AND typeof(g.retention_files_days)='integer' AND g.retention_files_days>0
  AND julianday(v.created_at)<julianday(?1)-g.retention_files_days
@@ -13,7 +15,7 @@ export async function pruneHistoricalFiles(db,{now=Date.now(),limit=25}={}) {
  if(!Number.isSafeInteger(now)||!Number.isInteger(limit)||limit<1||limit>100)throw new TypeError('Invalid retention bounds.');
  const at=new Date(now).toISOString();
  const joins='FROM hx_workspace_file_versions v JOIN hx_workspace_files f ON f.org_id=v.org_id AND f.id=v.file_id JOIN org_governance g ON g.org_id=f.org_id';
- const rows=(await db.prepare(`SELECT v.org_id,v.file_id,v.version ${joins} WHERE ${eligible} ORDER BY v.created_at,v.org_id,v.file_id,v.version LIMIT ?2`).bind(at,limit).all()).results;
+ const rows=(await db.prepare(`SELECT v.org_id,v.file_id,v.version ${candidateJoins} WHERE ${eligible} ORDER BY v.created_at,v.org_id,v.file_id,v.version LIMIT ?2`).bind(at,limit).all()).results;
  let purged=0;
  for(const row of rows){
   const results=await db.batch([
@@ -38,7 +40,7 @@ export async function expireCurrentFiles(db,{now=Date.now(),limit=25}={}) {
  const at=new Date(now).toISOString();
  const currentEligible=eligible.replace('v.version!=f.current_version','v.version=f.current_version');
  const joins='FROM hx_workspace_file_versions v JOIN hx_workspace_files f ON f.org_id=v.org_id AND f.id=v.file_id JOIN org_governance g ON g.org_id=f.org_id';
- const rows=(await db.prepare(`SELECT v.org_id,v.file_id,v.version ${joins} WHERE ${currentEligible} AND v.version<9007199254740991 ORDER BY v.created_at,v.org_id,v.file_id LIMIT ?2`).bind(at,limit).all()).results;
+ const rows=(await db.prepare(`SELECT v.org_id,v.file_id,v.version ${candidateJoins} WHERE ${currentEligible} AND v.version<9007199254740991 ORDER BY v.created_at,v.org_id,v.file_id LIMIT ?2`).bind(at,limit).all()).results;
  let expired=0;
  for(const row of rows){
   const operation=crypto.randomUUID();
