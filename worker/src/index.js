@@ -1016,6 +1016,10 @@ async function handle(request, env, url, ctx) {
         const owner = await getUserByGithubId(env.DB, assigned).catch(() => null);
         await audit(env, request, { orgId, action: "owner.assigned", actor: { type: "system" }, entity: { type: "user", id: owner?.login || null, name: owner?.name || null } });
       }
+      // The Dashboard needs the name and the same legacy owner setup.
+      if (url.searchParams.get("view") === "header") {
+        return json({ name: await teamName(env.DB, orgId) });
+      }
       return json({
         members: await listMembersForClient(env.DB, orgId, session.github_id),
         // An offer to hand the workspace on, when one is standing.
