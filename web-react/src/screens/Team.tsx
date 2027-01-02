@@ -105,7 +105,7 @@ export const Team: React.FC<Props> = ({ httpBase, orgId, sessionToken, onLeft, o
   const load = useCallback(async () => {
     try {
       const [m, i] = await Promise.all([
-        fetch(`${httpBase}/members?orgId=${org}`, { headers }),
+        fetch(`${httpBase}/members?orgId=${org}&view=team`, { headers }),
         fetch(`${httpBase}/invites?orgId=${org}`, { headers }),
       ])
       const mine = await m.json().catch(() => ({}))

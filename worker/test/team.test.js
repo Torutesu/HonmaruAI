@@ -127,6 +127,58 @@ test("a team is not public", async () => {
   expect(JSON.stringify(await res.json())).not.toContain("Dana");
 });
 
+test("the Team view returns only roster fields and keeps workspace controls for each viewer", async () => {
+  const { upsertUser, upsertMembership } = await import("../src/db.js");
+  const guestAddress = "guest@example.test";
+  const guestId = `email:${guestAddress}`;
+  const guestLogin = `u:${guestAddress}`;
+  const avatarUrl = "https://example.test/guest.png";
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  await upsertUser(env.DB, { githubId: guestId, login: guestLogin, name: "Guest", avatarUrl, locale: "en" });
+  await upsertMembership(env.DB, TEAM, guestId, "guest");
+  await env.DB.prepare("UPDATE memberships SET role='owner' WHERE org_id=? AND user_github_id='9001'").bind(TEAM).run();
+  await env.DB.prepare("UPDATE memberships SET role='admin' WHERE org_id=? AND user_github_id='9003'").bind(TEAM).run();
+  await env.DB.prepare("UPDATE memberships SET title='Designer', joined_via='sso' WHERE org_id=? AND user_github_id=?").bind(TEAM, guestId).run();
+  await env.DB.prepare("INSERT INTO conversation_members (org_id, channel, login, added_at) VALUES (?, ?, ?, ?)")
+    .bind(TEAM, "b:design", guestLogin, createdAt).run();
+  await env.DB.prepare("INSERT INTO owner_transfers (org_id, from_github_id, to_github_id, step_down, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(TEAM, "9001", "9002", 1, createdAt, "2099-01-01T00:00:00.000Z").run();
+
+  const path = `/members?orgId=${encodeURIComponent(TEAM)}`;
+  const teamPath = `${path}&view=team`;
+  for (const [role, token] of [
+    ["owner", adminToken], ["admin", await sessionFor("9003")],
+    ["member", memberToken], ["guest", await sessionFor(guestId)],
+  ]) {
+    const full = await (await get(path, token)).json();
+    const res = await get(teamPath, token);
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).not.toContain(guestAddress);
+    expect(full.members[0]).toHaveProperty("presence");
+
+    const { members, ...workspace } = full;
+    expect(workspace.canRename).toBe(role === "owner" || role === "admin");
+    expect(workspace.ownerTransfer).toEqual(expect.objectContaining({
+      mine: role === "owner" ? "from" : role === "member" ? "to" : null,
+    }));
+    const projected = members.map(({ ref, name, role, title, mine, avatarUrl, joinedVia, channels }) => ({
+      ref, name, role, title, mine, avatarUrl, joinedVia, ...(channels === undefined ? {} : { channels }),
+    }));
+    const team = JSON.parse(body);
+    expect(team).toEqual({ ...workspace, members: projected });
+    expect(team.members.find((member) => member.mine)?.role).toBe(role);
+    expect(team.members.find((member) => member.role === "guest")).toMatchObject({
+      avatarUrl, channels: ["design"], title: "Designer", joinedVia: "sso",
+    });
+  }
+
+  const full = await (await get(path, adminToken)).json();
+  expect(await (await get(`${path}&view=unknown`, adminToken)).json()).toEqual(full);
+  expect((await get(teamPath, outsiderToken)).status).toBe(403);
+  expect((await worker.fetch(new Request(`https://example.com${teamPath}`), env)).status).toBe(401);
+});
+
 test("a repository-backed team is shown, and said to be GitHub's to change", async () => {
   const res = await get(`/members?orgId=${encodeURIComponent(REPO_ORG)}`, await sessionFor("9101"));
   const { members, editable } = await res.json();

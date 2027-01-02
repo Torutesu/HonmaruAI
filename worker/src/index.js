@@ -36,7 +36,7 @@ import { triageMessage } from "./triage.js";
 import { notifyCard, anyChannelConfigured } from "./notify.js";
 import { proxyGitHub } from "./githubProxy.js";
 import { deleteAccount, exportAccount } from "./account.js";
-import { listMembers, listMembersForClient, removeMember, previewMemberDeparture, listInvites, revokeInvite, membershipIsOurs, returnOrphanedCards, changeRole, memberRef } from "./team.js";
+import { listMembers, listMembersForClient, listTeamMembersForClient, removeMember, previewMemberDeparture, listInvites, revokeInvite, membershipIsOurs, returnOrphanedCards, changeRole, memberRef } from "./team.js";
 import { authorizeOrgAccess } from "./membership.js";
 import { isConfigured, isDeviceToken } from "./apns.js";
 import { isFcmToken, isFcmConfigured } from "./fcm.js";
@@ -1017,7 +1017,9 @@ async function handle(request, env, url, ctx) {
         await audit(env, request, { orgId, action: "owner.assigned", actor: { type: "system" }, entity: { type: "user", id: owner?.login || null, name: owner?.name || null } });
       }
       return json({
-        members: await listMembersForClient(env.DB, orgId, session.github_id),
+        members: url.searchParams.get("view") === "team"
+          ? await listTeamMembersForClient(env.DB, orgId, session.github_id)
+          : await listMembersForClient(env.DB, orgId, session.github_id),
         // An offer to hand the workspace on, when one is standing.
         ownerTransfer: await transferFor(env.DB, orgId, session.github_id),
         // Whether this list is ours to change. A repository-backed org's
