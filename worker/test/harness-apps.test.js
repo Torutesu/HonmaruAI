@@ -1300,6 +1300,50 @@ test('revoked app access removes pins from the response without leaking app name
   expect(await (await get(`/hx/app-pins?orgId=${ORG}`,mika)).json()).toEqual({pins:[]});
 });
 
+test('rail app pins return only current display fields for readable pins, in pin order', async () => {
+  const { app: first } = await (await send('POST', '/apps', toru, { orgId: ORG, template: 'crm' })).json();
+  const { app: second } = await (await send('POST', '/apps', toru, { orgId: ORG, template: 'tracker' })).json();
+  await send('POST', '/apps', toru, { orgId: ORG, template: 'tracker' });
+
+  const path = `/hx/app-pins?orgId=${ORG}`;
+  const rail = `${path}&view=rail`;
+  expect(await (await get(rail, toru)).json()).toEqual({ pins: [], apps: [] });
+  expect((await get(rail, outsider)).status).toBe(403);
+  expect((await get(rail, guest)).status).toBe(403);
+  const createdAt = '2026-01-01';
+  await env.DB.prepare("INSERT INTO businesses(org_id,slug,name,private,created_by,created_at) VALUES (?1,'pinned','Pinned room',1,'9101',?2)")
+    .bind(ORG, createdAt).run();
+  await env.DB.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?1,'b:pinned','mika',?2)")
+    .bind(ORG, createdAt).run();
+  await env.DB.prepare("INSERT INTO hx_app_access (org_id,app_id,visibility,room_channel,version) VALUES (?1,?2,'private','b:pinned',1)")
+    .bind(ORG, second.id).run();
+  for (const appId of [second.id, first.id]) {
+    const response = await send('PUT', '/hx/app-pins?view=rail', mika, { orgId: ORG, appId, pinned: true });
+    expect(response.status).toBe(200);
+    expect(await response.json()).not.toHaveProperty('apps');
+  }
+  await env.DB.prepare("UPDATE hx_app_pins SET created_at = ?3 WHERE org_id = ?1 AND app_id = ?2")
+    .bind(ORG, second.id, createdAt).run();
+  await env.DB.prepare("UPDATE hx_apps SET name = 'Updated', icon = '' WHERE org_id = ?1 AND id = ?2")
+    .bind(ORG, first.id).run();
+  const pins = [second.id, first.id];
+  expect(await (await get(path, mika)).json()).toEqual({ pins });
+  expect(await (await get(rail, mika)).json()).toEqual({
+    pins,
+    apps: [{ id: second.id, name: second.name, icon: second.icon }, { id: first.id, name: 'Updated', icon: '📋' }],
+  });
+
+  await env.DB.prepare("DELETE FROM conversation_members WHERE org_id = ?1 AND channel = 'b:pinned' AND login = 'mika'")
+    .bind(ORG).run();
+  expect(await (await get(rail, mika)).json()).toEqual({
+    pins: [first.id],
+    apps: [{ id: first.id, name: 'Updated', icon: '📋' }],
+  });
+  await env.DB.prepare("UPDATE hx_apps SET deleted_at = '2026-12-01' WHERE org_id = ?1 AND id = ?2")
+    .bind(ORG, first.id).run();
+  expect(await (await get(rail, mika)).json()).toEqual({ pins: [], apps: [] });
+});
+
 test('saved filters and grouping persist when a view is read again', async () => {
   const {app}=await (await send('POST','/apps',toru,{orgId:ORG,template:'crm'})).json();
   const data=await (await get(`/apps/${app.id}?orgId=${ORG}`,toru)).json();
