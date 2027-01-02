@@ -1,5 +1,6 @@
 import {appActivityReadFailed} from '../utils/appActivityStatus'
-import {agentProgressLabel} from '../utils/agentProgress'
+import type { AgentProgress } from '../utils/agentProgress'
+import { AgentWritingLines, createAgentWritingStore } from './AgentWritingLines'
 import {workspaceFileForThread} from '../utils/workspaceFileThread'
 import {workspaceFileViewKey} from '../utils/workspaceFileView'
 import {RoomFilesPanel} from './WorkspaceFilesPanel'
@@ -269,8 +270,6 @@ interface ProfileData { name: string; handle: string | null; title: string; time
 /// `last`: the message the preview is, as it arrived live — for its preview
 /// to be put into the reader's language.
 interface Activity { channel: string; lastAt: string; preview: string; originalPreview?: string; lastBy: string | null; last?: ChannelMessage }
-/// One of the team's agents answering somewhere.
-interface AgentWriting { id: string; name: string; emoji: string | null; avatarUrl?: string | null; parentId: string | null; at?: number; activity?: {kind:'reply'|'thinking'|'tool'|'plan';title:string;status?:'pending'|'in_progress'|'completed'|'failed';steps?:Array<{title:string;status:'pending'|'in_progress'|'completed'}>} }
 /// Whose face goes beside something: a name, and their photo if they have one.
 /// `emoji`: an agent's face — a tile, not a person's photo.
 interface Face { name: string; url?: string | null; emoji?: string | null; picture?: string | null }
@@ -1867,13 +1866,8 @@ export const ClassicList: React.FC<Props> = ({
   // Conversations where the AI is writing a card right now.
   // …and which step it is on: reading, routing, writing.
   const [thinking, setThinking] = useState<Record<string, string | false>>({})
-  // The team's agents writing, per conversation: "🎨 Hayao is writing…"
-  // in the thread it answers in.
-  const [agentsWriting, setAgentsWriting] = useState<Record<string, AgentWriting[]>>({})
-  const agentDone = useCallback((channel: string, id?: string | null) => {
-    if (!id) return
-    setAgentsWriting((prev) => (prev[channel]?.some((a) => a.id === id) ? { ...prev, [channel]: prev[channel].filter((a) => a.id !== id) } : prev))
-  }, [])
+  const [agentWritingStore] = useState(createAgentWritingStore)
+  const agentDone = agentWritingStore.remove
   const composer = useRef<HTMLTextAreaElement>(null)
   const view = current?.view
   useEffect(() => {
@@ -2208,7 +2202,7 @@ export const ClassicList: React.FC<Props> = ({
         // Sent to the conversation too: there as well.
         if (m.alsoChannel) inConversationToo(m.channel, msg)
         if (m.kind === 'ai') setThinking((prev) => ({ ...prev, [m.channel]: false }))
-        if (m.kind === 'agent') agentDone(m.channel, m.agent?.id)
+        if (m.kind === 'agent') agentDone(m.channel, m.agent?.id, m.parentId || null)
         return
       }
       if (m.channel.startsWith('g:') && !groupsRef.current.some((g) => g.view === m.channel)) setChannelsTick((n) => n + 1)
@@ -2230,7 +2224,7 @@ export const ClassicList: React.FC<Props> = ({
         setThinking((prev) => ({ ...prev, [m.channel]: false }))
         void loadMessages(m.channel)
       }
-      if (m.kind === 'agent') agentDone(m.channel, m.agent?.id)
+      if (m.kind === 'agent') agentDone(m.channel, m.agent?.id, m.parentId || null)
     }
     window.addEventListener('honmaru:channel-message', on)
     return () => window.removeEventListener('honmaru:channel-message', on)
@@ -2238,43 +2232,27 @@ export const ClassicList: React.FC<Props> = ({
   // The AI's steps, as it takes them.
   useEffect(() => {
     const on = (e: Event) => {
-      const p = (e as CustomEvent<{ channel: string; step: string; parentId?: string | null; agent?: { id: string; name: string; emoji?: string | null; avatarUrl?: string | null }; activity?:AgentWriting['activity'] }>).detail
+      const p = (e as CustomEvent<{ channel: string; step: string; parentId?: string | null; agent?: { id: string; name: string; emoji?: string | null; avatarUrl?: string | null }; activity?: AgentProgress }>).detail
       if (!p?.channel) return
       // One of the team's agents: its own line, not the AI's steps.
       if (p.agent?.id) {
         const a = p.agent
-        if (p.step === 'agent') {
-          setAgentsWriting((prev) => ({
-            ...prev,
-            [p.channel]: [...(prev[p.channel] || []).filter((x) => x.id !== a.id), { id: a.id, name: a.name, emoji: a.emoji || null, avatarUrl: a.avatarUrl || null, parentId: p.parentId || null, at: Date.now() }],
-          }))
-          // A "done" that never came does not leave it writing forever. A
-          // long research says it is still at it every round; only silence
-          // for two minutes ends the line.
-          setTimeout(() => setAgentsWriting((prev) => {
-            const still = prev[p.channel]?.find((x) => x.id === a.id)
-            if (!still || Date.now() - (still.at || 0) < 119_000) return prev
-            return { ...prev, [p.channel]: prev[p.channel].filter((x) => x.id !== a.id) }
-          }), 120_000)
-        } else if (p.step === 'agent_progress' && p.activity) {
-          setAgentsWriting((prev) => {
-            const current=prev[p.channel]||[]
-            const next={id:a.id,name:a.name,emoji:a.emoji||null,avatarUrl:a.avatarUrl||null,parentId:p.parentId||null,at:Date.now(),activity:p.activity}
-            return {...prev,[p.channel]:[...current.filter(x=>x.id!==a.id),next]}
+        if (p.step === 'agent' || (p.step === 'agent_progress' && p.activity)) {
+          agentWritingStore.set(p.channel, {
+            id: a.id, name: a.name, emoji: a.emoji || null, avatarUrl: a.avatarUrl || null,
+            parentId: p.parentId || null, activity: p.step === 'agent_progress' ? p.activity : undefined,
           })
-          setTimeout(() => setAgentsWriting((prev) => {
-            const still = prev[p.channel]?.find((x) => x.id === a.id)
-            if (!still || Date.now() - (still.at || 0) < 119_000) return prev
-            return { ...prev, [p.channel]: prev[p.channel].filter((x) => x.id !== a.id) }
-          }), 120_000)
-        } else agentDone(p.channel, a.id)
+        } else agentDone(p.channel, a.id, p.parentId || null)
         return
       }
       setThinking((prev) => ({ ...prev, [p.channel]: p.step === 'done' || p.step === 'failed' ? false : p.step }))
     }
     window.addEventListener('honmaru:channel-progress', on)
-    return () => window.removeEventListener('honmaru:channel-progress', on)
-  }, [agentDone])
+    return () => {
+      window.removeEventListener('honmaru:channel-progress', on)
+      agentWritingStore.reset()
+    }
+  }, [agentDone, agentWritingStore])
 
   /// Who you are in this workspace, once the team has loaded: whose name
   /// what you send goes under, and whose what is kept here must be.
@@ -5019,25 +4997,6 @@ export const ClassicList: React.FC<Props> = ({
     )
   }
 
-  /// "🎨 Hayao is writing…": the team's agents answering, in the thread
-  /// they answer in — or, from the conversation, whichever are not open.
-  const agentLines = (channel: string, only?: { parentId?: string; except?: string | null }) => {
-    const list = (agentsWriting[channel] || []).filter((a) => (only?.parentId ? a.parentId === only.parentId : !only?.except || a.parentId !== only.except))
-    if (!list.length) return null
-    const activityLabel=(a:AgentWriting)=>{const copy=agentProgressLabel(a.activity,a.name);return t(copy.key,copy.values)}
-    return (
-      <div className="slk-typing slk-agent-typing" role="status" aria-live="polite">
-        {list.map((a) => (
-          <div key={a.id} className="slk-agent-writing" data-agent-writing={a.id}>
-            <span className="slk-dots" aria-hidden="true"><i /><i /><i /></span>
-            <AgentAvatar agent={a} /> {activityLabel(a)}
-            {a.activity?.kind==='plan'&&Boolean(a.activity.steps?.length)&&<ol className="slk-agent-plan">{a.activity.steps?.map((step,i)=><li key={`${i}:${step.title}`} className={step.status}><span aria-hidden="true">{step.status==='completed'?'✓':step.status==='in_progress'?'›':'·'}</span>{step.title}</li>)}</ol>}
-          </div>
-        ))}
-      </div>
-    )
-  }
-
   type Item = { at: string; kind: 'card'; card: DecisionCard } | { at: string; kind: 'msg'; msg: ChannelMessage }
 
   /// The Activity inbox, as a conversation of its own: each item says where
@@ -5425,7 +5384,7 @@ export const ClassicList: React.FC<Props> = ({
               )
             })}
             {aiSteps(thinking[thread.channel])}
-            {agentLines(thread.channel, { parentId: thread.parent.id })}
+            <AgentWritingLines store={agentWritingStore} channel={thread.channel} parentId={thread.parent.id} />
             {harness && <AgentRunStatus api={api} channel={thread.channel} messages={[thread.parent, ...thread.replies]}/>}
           </FollowingLog>
           <TypingLine names={typingHere(thread.channel, thread.parent.id)} />
@@ -5991,7 +5950,7 @@ export const ClassicList: React.FC<Props> = ({
             </div>
           ))}
           {thread.view && aiSteps(thinking[thread.view])}
-          {thread.view && agentLines(thread.view, { except: threadOpenParent })}
+          {thread.view && <AgentWritingLines store={agentWritingStore} channel={thread.view} except={threadOpenParent} />}
           {harness && thread.view && <AgentRunStatus api={api} channel={thread.view} messages={said.filter(m => !threadOpenParent || (m.id !== threadOpenParent && m.parentId !== threadOpenParent))}/>}
           {/* Up in the history: the way back down, and what waits there. */}
           {readingUp && readingUp.view === thread.view && <JumpToPresent count={countNewBelow(said, readingUp.since)} onJump={goToPresent} />}
