@@ -1056,17 +1056,17 @@ export function businessSlug(name) {
 /// card, the AI suggesting, a broadcast to the whole room — public ones only:
 /// a private channel is never somewhere a stranger's card lands or a name
 /// the room is told.
-export async function listBusinesses(db, orgId, { viewer = null } = {}) {
+export async function listBusinesses(db, orgId, { viewer = null, roomList = false } = {}) {
   const { results } = await db
     .prepare(
-      `SELECT b.slug, b.name, b.created_by, b.created_at, b.private, b.is_default, b.fixed_membership, p.channel AS managed_room,
+      `SELECT ${roomList ? "b.slug, b.name, b.private" : `b.slug, b.name, b.created_by, b.created_at, b.private, b.is_default, b.fixed_membership, p.channel AS managed_room,
               CASE WHEN EXISTS(SELECT 1 FROM hx_room_visuals v WHERE v.org_id=b.org_id AND v.channel='b:'||b.slug) THEN p.version END AS visual_version,
               COALESCE((SELECT a.color FROM hx_room_appearance a WHERE a.org_id=b.org_id AND a.channel='b:'||b.slug),(SELECT rc.color FROM hx_room_creations rc WHERE rc.org_id=b.org_id AND rc.channel='b:'||b.slug)) AS room_color,
               CASE WHEN p.channel IS NOT NULL THEN
                 (SELECT COUNT(*) FROM conversation_members c JOIN users cu ON cu.login=c.login JOIN memberships cm ON cm.org_id=c.org_id AND cm.user_github_id=cu.github_id WHERE c.org_id=b.org_id AND c.channel=p.channel)
                 + (SELECT COUNT(*) FROM channel_agents ca JOIN custom_agents a ON a.org_id=ca.org_id AND a.id=ca.agent_id AND a.deleted_at IS NULL WHERE ca.org_id=b.org_id AND ca.channel=p.channel)
                 WHEN b.private = 1 THEN (SELECT COUNT(*) FROM conversation_members c2 WHERE c2.org_id = ?1 AND c2.channel = 'b:' || b.slug) END AS member_count,
-              CASE WHEN b.private = 1 AND ?2 IS NOT NULL THEN (SELECT GROUP_CONCAT(c3.login, char(10)) FROM conversation_members c3 WHERE c3.org_id = ?1 AND c3.channel = 'b:' || b.slug) END AS member_logins
+              CASE WHEN b.private = 1 AND ?2 IS NOT NULL THEN (SELECT GROUP_CONCAT(c3.login, char(10)) FROM conversation_members c3 WHERE c3.org_id = ?1 AND c3.channel = 'b:' || b.slug) END AS member_logins`}
          FROM businesses b LEFT JOIN hx_room_access p ON p.org_id=b.org_id AND p.channel='b:'||b.slug AND p.deleted_at IS NULL
         WHERE b.org_id = ?1 AND b.archived_at IS NULL AND ((b.private = 0 AND (?2 IS NULL OR NOT EXISTS (
           SELECT 1 FROM memberships gm JOIN users gu ON gu.github_id = gm.user_github_id
@@ -1076,6 +1076,11 @@ export async function listBusinesses(db, orgId, { viewer = null } = {}) {
     )
     .bind(orgId, viewer)
     .all();
+  if (roomList) {
+    return (results || []).map((r) => ({
+      slug: r.slug, name: r.name, ...(r.private ? { private: true } : {}),
+    }));
+  }
   // A private channel's people, for someone inside it: by the same hash of
   // their login that /members gives as `presence`, so "@" can say who is
   // not in the channel without handing out logins.

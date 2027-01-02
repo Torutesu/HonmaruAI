@@ -3,14 +3,16 @@ import type { Directory } from '../lib/chat'
 import { Link, useFocusEffect } from 'expo-router'
 import { useCallback, useRef, useState } from 'react'
 import { Alert, Linking, FlatList, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native'
-import type { Business } from '@honmaru/protocol'
 import { useSession } from '../lib/session'
 import { WorkspaceMenu } from '../components/WorkspaceMenu'
+
+type RoomRow = { slug: string; name: string; private?: boolean | number }
+type RoomReadState = { roomUnread: Record<string, boolean> } | Pick<Directory, 'activity' | 'reads'>
 
 export default function Channels() {
   const { api, orgId, signOut } = useSession()
   const requestId = useRef(0)
-  const [channels, setChannels] = useState<Business[]>([])
+  const [channels, setChannels] = useState<RoomRow[]>([])
   const [unread, setUnread] = useState<Record<string, boolean>>({})
   const [previous, setPrevious] = useState<Record<string, number>>({})
   const [loading, setLoading] = useState(false)
@@ -33,7 +35,9 @@ export default function Channels() {
     setChannels([]); setUnread({}); setPrevious({})
     setLoading(true); setError(null)
     try {
-      const { businesses } = await api.businesses(orgId)
+      const { businesses } = await api.request<{ businesses: RoomRow[] }>('/businesses', {
+        query: { orgId, view: 'room-list' },
+      })
       if (request !== requestId.current) return
       setChannels(businesses)
       // Only an opted-in workspace can have history in the earlier store.
@@ -44,9 +48,14 @@ export default function Channels() {
         for (const c of counts.channels) previousCounts[c.channel] = c.unread
         setPrevious(previousCounts)
       }).catch(() => {})
-      const directory = await api.request<Directory>('/channels', { query: { orgId } })
+      const directory = await api.request<RoomReadState>('/channels', {
+        query: { orgId, view: 'room-read-state' },
+      })
       if (request !== requestId.current) return
-      setUnread(Object.fromEntries(directory.activity.map(c => [c.channel, c.lastBy !== 'me' && c.lastAt > (directory.reads[c.channel] || '')])))
+      // Older Workers ignore the view and return the full directory.
+      setUnread('roomUnread' in directory ? directory.roomUnread : Object.fromEntries(
+        directory.activity.map(c => [c.channel, c.lastBy !== 'me' && c.lastAt > (directory.reads[c.channel] || '')]),
+      ))
     } catch (err) {
       if (request !== requestId.current) return
       setError(err instanceof Error ? err.message : String(err))
