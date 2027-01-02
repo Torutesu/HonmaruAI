@@ -29,7 +29,7 @@ import { sendLineInboxReply } from './lineInboxReplies.js';
 import {readRoomVisualImage} from './roomVisualImage.js';
 import {roomRoleState,setRoomPrivacy} from './roomRoles.js';
 import {managedRoomSettings,saveManagedRoomSettings} from './roomSettings.js';
-import {listBusinesses} from '../db.js';
+import { businessSlug, listBusinesses } from '../db.js';
 import { explicitAgentRoles, agentRoleState, setAgentRole, transferAgentOwnership } from './agentRoles.js';
 import {agentPeerRoleState,setAgentPeerRole} from './agentPeerRoles.js';
 import { announceAgentAccessChanged } from './agentAccessEvents.js';
@@ -2168,9 +2168,29 @@ export async function handleHarness(request, env, url, context = {}) {
         const rawAccess = await appAccess(env.DB, orgId, appId);
         const accessRoom = rawAccess?.roomChannel ? await readableConversation(env.DB, orgId, me, rawAccess.roomChannel) : null;
         const access = rawAccess?.roomChannel && !accessRoom ? { ...rawAccess, roomChannel: null } : rawAccess;
-        const { results: rooms = [] } = await env.DB.prepare("SELECT channel FROM hx_app_links WHERE org_id=?1 AND app_id=?2 AND channel LIKE 'b:%' ORDER BY channel").bind(orgId, appId).all();
-        const visibleRooms = [];
-        for (const row of rooms) if (await readableConversation(env.DB, orgId, me, row.channel)) visibleRooms.push(row.channel);
+        // Check the current Room audience with the links in one snapshot. A
+        // legacy virtual Room without a stored business cannot expose a link.
+        const { results: rooms = [] } = await env.DB.prepare(`
+          SELECT l.channel FROM hx_app_links l
+          JOIN businesses b ON b.org_id = l.org_id AND b.slug = substr(l.channel, 3)
+          JOIN memberships m ON m.org_id = l.org_id AND m.user_github_id = ?3
+          JOIN users u ON u.github_id = m.user_github_id
+          WHERE l.org_id = ?1 AND l.app_id = ?2 AND l.channel GLOB 'b:*'
+            AND LOWER(TRIM(COALESCE(m.role, 'guest'))) != 'guest'
+            AND NOT EXISTS (
+              SELECT 1 FROM hx_room_access r
+              WHERE r.org_id = ?1 AND r.channel = l.channel AND r.deleted_at IS NOT NULL
+            )
+            AND (b.private IN (0, '') OR EXISTS (
+              SELECT 1 FROM conversation_members c
+              WHERE c.org_id = ?1 AND c.channel = l.channel AND c.login = u.login
+            ))
+          ORDER BY l.channel
+        `).bind(orgId, appId, String(me)).all();
+        const visibleRooms = rooms.map(({ channel }) => channel).filter(channel => {
+          const slug = channel.slice(2);
+          return slug !== '' && businessSlug(slug) === slug;
+        });
         const custom = app.definition?.custom;
         const canPublicShare = typeof custom?.published === 'string' && !custom.publishedCommit && !custom.publishedCommitApprovalId;
         return json({ access, people: canEdit ? await appPeopleAccess(env.DB,orgId,appId) : [], canEdit, canManage, canPublicShare, rooms: visibleRooms });

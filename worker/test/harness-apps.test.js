@@ -283,6 +283,99 @@ test("an app from a template: its views, worked out on the server", async () => 
   expect(inRoom.apps[0].channels).toEqual(["b:sales"]);
 });
 
+test("app access lists readable linked business Rooms in order with a fixed query count", async () => {
+  const created = await send('POST', '/apps', toru, { orgId: ORG, name: 'Linked Rooms', columns: [{ name: 'Title', type: 'text' }] });
+  expect(created.status).toBe(201);
+  const { app } = await created.json();
+  const path = `/apps/${app.id}/access?orgId=${ORG}`;
+  const otherOrg = 'personal:elsewhere';
+  const db = env.DB;
+  const queries = [];
+  egressTestEnv = { ...env, DB: { prepare(sql) { queries.push(sql); return db.prepare(sql); } } };
+  const empty = await get(path, toru);
+  expect(empty.status).toBe(200);
+  expect((await empty.json()).rooms).toEqual([]);
+  const emptyQueryCount = queries.length;
+
+  const bulk = Array.from({ length: 130 }, (_, i) => `room-${String(i).padStart(3, '0')}`);
+  const malformed = ['Uppercase', 'two words', 'a'.repeat(65), ''];
+  const room = (orgId, slug, privacy = 0) => db.prepare(
+    "INSERT INTO businesses(org_id,slug,name,private,created_at) VALUES (?1,?2,?2,?3,datetime('now'))"
+  ).bind(orgId, slug, privacy);
+  const link = (orgId, channel) => db.prepare(
+    "INSERT INTO hx_app_links(org_id,app_id,channel,created_by,created_at) VALUES (?1,?2,?3,'9101',datetime('now'))"
+  ).bind(orgId, app.id, channel);
+  await db.batch([
+    ...bulk.slice().reverse().flatMap(slug => [room(ORG, slug), link(ORG, `b:${slug}`)]),
+    ...['東京', 'tombstone', ...malformed].flatMap(slug => [room(ORG, slug), link(ORG, `b:${slug}`)]),
+    room(ORG, 'legacy-public', ''), link(ORG, 'b:legacy-public'),
+    room(ORG, 'private', 1), link(ORG, 'b:private'),
+    room(ORG, 'hidden', 1), link(ORG, 'b:hidden'),
+    room(otherOrg, 'foreign-room'), link(ORG, 'b:foreign-room'),
+    room(ORG, 'foreign-link'), link(otherOrg, 'b:foreign-link'),
+    link(ORG, 'b:missing'), link(ORG, 'B:東京'), link(ORG, 'dm:mika|toru'),
+    db.prepare("INSERT INTO hx_room_access(org_id,channel,version,deleted_at) VALUES (?1,'b:tombstone',1,datetime('now'))").bind(ORG),
+    db.prepare(`INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES
+      (?1,'b:private','toru',datetime('now')), (?2,'b:hidden','toru',datetime('now'))`).bind(ORG, otherOrg),
+  ]);
+
+  queries.length = 0;
+  const populated = await get(path, toru);
+  expect(populated.status).toBe(200);
+  const publicRooms = ['b:legacy-public', ...bulk.map(slug => `b:${slug}`), 'b:東京'];
+  expect((await populated.json()).rooms).toEqual([publicRooms[0], 'b:private', ...publicRooms.slice(1)]);
+  expect(queries.filter(sql => /\bFROM hx_app_links\b/.test(sql))).toHaveLength(1);
+  expect(queries).toHaveLength(emptyQueryCount);
+  expect((await get(path, guest)).status).toBe(403);
+  expect((await get(path, outsider)).status).toBe(403);
+  expect((await get(`/apps/${app.id}/access?orgId=${otherOrg}`, outsider)).status).toBe(404);
+  await db.prepare(`INSERT INTO hx_app_person_access(org_id,app_id,user_github_id,permission,updated_at)
+    VALUES (?1,?2,'9102','none',datetime('now'))`).bind(ORG, app.id).run();
+  expect((await get(path, mika)).status).toBe(404);
+
+  await db.prepare("DELETE FROM conversation_members WHERE org_id=?1 AND channel='b:private' AND login='toru'").bind(ORG).run();
+  const revoked = await get(path, toru);
+  expect(revoked.status).toBe(200);
+  expect((await revoked.json()).rooms).toEqual(publicRooms);
+});
+
+test.each(['membership downgrade', 'room access read failure'])('app access keeps linked Rooms private on %s', async (scenario) => {
+  const created = await send('POST', '/apps', toru, { orgId: ORG, name: 'Linked Room', columns: [{ name: 'Title', type: 'text' }] });
+  expect(created.status).toBe(201);
+  const { app } = await created.json();
+  const db = env.DB;
+  const path = `/apps/${app.id}/access?orgId=${ORG}`;
+  await db.batch([
+    db.prepare("INSERT INTO businesses(org_id,slug,name,private,created_at) VALUES (?1,'restricted','Restricted',1,datetime('now'))").bind(ORG),
+    db.prepare("INSERT INTO conversation_members(org_id,channel,login,added_at) VALUES (?1,'b:restricted','toru',datetime('now'))").bind(ORG),
+    db.prepare("INSERT INTO hx_app_links(org_id,app_id,channel,created_by,created_at) VALUES (?1,?2,'b:restricted','9101',datetime('now'))").bind(ORG, app.id),
+  ]);
+  expect((await (await get(path, toru)).json()).rooms).toEqual(['b:restricted']);
+
+  const disrupt = scenario === 'membership downgrade'
+    ? () => db.prepare("UPDATE memberships SET role=' GUEST ' WHERE org_id=?1 AND user_github_id='9101'").bind(ORG).run()
+    : () => db.prepare('DROP TABLE hx_room_access').run();
+  egressTestEnv = { ...env, DB: { prepare(sql) {
+    if (!/\bFROM hx_app_links\b/.test(sql)) return db.prepare(sql);
+    return { bind(...args) {
+      return { async all() {
+        await disrupt();
+        return db.prepare(sql).bind(...args).all();
+      } };
+    } };
+  } } };
+
+  const response = await get(path, toru);
+  const body = await response.json();
+  if (scenario === 'membership downgrade') {
+    expect(response.status).toBe(200);
+    expect(body.rooms).toEqual([]);
+  } else {
+    expect(response.status).toBe(500);
+    expect(body.rooms).toBeUndefined();
+  }
+});
+
 test("room links require app authority and room access, and hidden room names are filtered from app listings", async () => {
   const at = new Date().toISOString();
   await env.DB.prepare("INSERT INTO businesses(org_id,slug,name,private,created_by,created_at) VALUES (?1,'confidential','Confidential',1,'9101',?2)").bind(ORG, at).run();
