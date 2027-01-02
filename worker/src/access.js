@@ -42,6 +42,8 @@ export async function accessFor(db, orgId, login) {
   };
 }
 
+export const isGuestRole = role => String(role || "").trim().toLowerCase() === "guest";
+
 /// Whether this person is a guest here: in only the channels they were let
 /// into.
 export async function isGuestLogin(db, orgId, login) {
@@ -49,12 +51,12 @@ export async function isGuestLogin(db, orgId, login) {
   const row = await db.prepare(
     "SELECT m.role FROM memberships m JOIN users u ON u.github_id = m.user_github_id WHERE m.org_id = ?1 AND u.login = ?2"
   ).bind(orgId, login).first();
-  return String(row?.role || "").trim().toLowerCase() === "guest";
+  return isGuestRole(row?.role);
 }
 
 export async function isGuest(db, orgId, githubId) {
   const row = await db.prepare("SELECT role FROM memberships WHERE org_id = ?1 AND user_github_id = ?2").bind(orgId, String(githubId)).first();
-  return String(row?.role || "").trim().toLowerCase() === "guest";
+  return isGuestRole(row?.role);
 }
 
 /// Whether the workspace has any guest at all — when it has none, a public
@@ -77,6 +79,10 @@ export async function publicAudience(db, orgId, key) {
   return (results || []).map((r) => r.login);
 }
 
+export function mayReadRoom({ deleted, privateRoom, guest, joined }) {
+  return !deleted && (joined || (!guest && !privateRoom));
+}
+
 /// Whether `access` (from accessFor) lets its person read `key`. A DM is
 /// decided by its key; the rest by membership.
 export function mayRead(key, access) {
@@ -85,8 +91,7 @@ export function mayRead(key, access) {
     const slug = k.slice(2);
     // A missing businesses row can be a legacy virtual public Room. Only an
     // authoritative deletion tombstone closes that key across internal paths.
-    if (access.deleted?.has(slug)) return false;
-    return access.guest ? access.in.has(k) : (!access.closed.has(k) || access.in.has(k));
+    return mayReadRoom({ deleted: access.deleted?.has(slug), privateRoom: access.closed.has(k), guest: access.guest, joined: access.in.has(k) });
   }
   if (k.startsWith("g:")) return access.in.has(k);
   if (k.startsWith("dm:")) return k.slice(3).split("|").includes(access.login);
