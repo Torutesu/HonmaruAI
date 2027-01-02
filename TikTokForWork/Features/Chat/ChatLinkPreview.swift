@@ -26,16 +26,19 @@ final class ChatLinkMetadata {
         }
     }
 
+    private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
     /// The first link in some text worth a card, if any.
     static func firstLink(in text: String) -> URL? {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
         let range = NSRange(text.startIndex..., in: text)
-        for match in detector.matches(in: text, range: range) {
-            guard let url = match.url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { continue }
-            if url.path.contains("/channels/jam/audio/") { continue }
-            return url
+        var first: URL?
+        detector?.enumerateMatches(in: text, range: range) { match, _, stop in
+            guard let url = match?.url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  !url.path.contains("/channels/jam/audio/") else { return }
+            first = url
+            stop.pointee = true
         }
-        return nil
+        return first
     }
 }
 

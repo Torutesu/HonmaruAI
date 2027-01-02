@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // Channels you can talk in, as the Worker serves them to the web: a
 // business's channel (`b:<slug>`), a direct conversation (`dm:<ref>`), and
@@ -93,7 +94,7 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     var isAgent: Bool { kind == "agent" }
     var isDeleted: Bool { deleted == true }
     var removedFromHistory: Bool { isDeleted && (parentId != nil || (replyCount ?? 0) == 0) }
-    var date: Date { ChatDates.parse(createdAt) ?? .distantPast }
+    var date: Date { ChatDates.messageDate(createdAt) }
 }
 
 /// The person an agent's message was said for.
@@ -436,11 +437,36 @@ enum ChatDates {
         return f
     }()
     private static let plain = ISO8601DateFormatter()
+
+    // Store absolute instants and serialize access to the shared formatters.
+    // The row still groups and displays these dates using the current calendar.
+    private static let messageDates = OSAllocatedUnfairLock(initialState: [String: Date]())
+    private static let messageDateLimit = 1024
+
+    static func messageDate(_ timestamp: String) -> Date {
+        // Leave unusually long inputs to the parser without retaining their strings.
+        guard timestamp.utf8.count <= 64 else { return parse(timestamp) ?? .distantPast }
+        return messageDates.withLock { dates in
+            if let date = dates[timestamp] { return date }
+            let date = parseTimestamp(timestamp) ?? .distantPast
+            if dates.count == messageDateLimit { dates.removeAll(keepingCapacity: true) }
+            dates[timestamp] = date
+            return date
+        }
+    }
+
     static func parse(_ s: String?) -> Date? {
         guard let s else { return nil }
-        return withFraction.date(from: s) ?? plain.date(from: s)
+        return messageDates.withLock { _ in parseTimestamp(s) }
     }
-    static func string(_ d: Date) -> String { withFraction.string(from: d) }
+
+    private static func parseTimestamp(_ s: String) -> Date? {
+        withFraction.date(from: s) ?? plain.date(from: s)
+    }
+
+    static func string(_ d: Date) -> String {
+        messageDates.withLock { _ in withFraction.string(from: d) }
+    }
     /// A message's time where nothing around it says which day it was (a
     /// thread, unlike a conversation, has no day lines): the time alone
     /// today, the date with it on an earlier day, and the year too in an
