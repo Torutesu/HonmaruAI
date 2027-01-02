@@ -4,7 +4,8 @@ import { skillSessionAuthority } from './skillSessionAuthority.js';
 import { skillPolicyFingerprint, skillSsoDeadline } from './skillPolicyProof.js';
 import { skillMarkdown, MAX_SKILL_FILE_BYTES } from './skillMarkdown.js';
 import { skillSelect, skillVisible } from './skillAccess.js';
-import { mayAccessAgent } from './agents.js';
+import { mayCall, profilesFor } from './agents.js';
+import { explicitAgentRoles } from './agentRoles.js';
 // Skills (docs/kylon-gap-plan.md): how the team does a thing, written once
 // as Markdown and given to any agent. An agent reads every skill it has
 // when it answers (agents.js prepareAgent).
@@ -31,15 +32,36 @@ const pub = (r, userId) => r && ({ id: r.id, name: r.name, description: r.descri
 
 export async function listSkills(db, orgId, userId = "") {
   const { results } = await db.prepare(`${skillSelect} WHERE s.org_id = ?1 AND (ss.skill_id IS NOT NULL OR p.visibility IS NULL OR p.visibility = 'workspace' OR COALESCE(s.owner_id, s.created_by) = ?2) ORDER BY s.name COLLATE NOCASE`).bind(orgId, String(userId)).all();
-  const skills = (await visibleSkillRows(db,orgId,results,userId)).map(r => pub(r,userId));
-  const { results: links } = await db.prepare("SELECT skill_id, agent_id FROM hx_agent_skills WHERE org_id = ?1").bind(orgId).all();
-  const user = userId ? await db.prepare("SELECT login FROM users WHERE github_id = ?1").bind(String(userId)).first() : null;
+  const skills = (await visibleSkillRows(db, orgId, results, userId)).map(row => ({ ...pub(row, userId), agents: [] }));
+  if (!skills.length || !userId) return skills;
+
+  const byId = new Map(skills.map(skill => [skill.id, skill]));
+  const { results: links } = await db.prepare(`SELECT l.skill_id, a.id, a.scope, a.owner_login AS ownerLogin, u.login
+    FROM hx_agent_skills l
+    JOIN custom_agents a ON a.org_id = l.org_id AND a.id = l.agent_id AND a.deleted_at IS NULL
+    JOIN users u ON u.github_id = ?2
+    WHERE l.org_id = ?1 AND l.skill_id IN (SELECT value FROM json_each(?3))
+    ORDER BY l.agent_id`).bind(orgId, String(userId), JSON.stringify([...byId.keys()])).all();
+  const login = links?.[0]?.login;
+  if (!login) return skills;
+
+  const agents = [...new Map(links.map(link => [link.id, link])).values()];
   const visible = new Set();
-  for (const id of new Set((links || []).map(l => l.agent_id))) {
-    const a = await db.prepare("SELECT id, scope, owner_login FROM custom_agents WHERE org_id = ?1 AND id = ?2 AND deleted_at IS NULL").bind(orgId, id).first();
-    if (a && user && await mayAccessAgent(db, orgId, { ...a, ownerLogin: a.owner_login }, user.login)) visible.add(id);
+  // The role query reserves two of D1's 100 bind parameters for the workspace and login.
+  const batchSize = 98;
+  for (let start = 0; start < agents.length; start += batchSize) {
+    const batch = agents.slice(start, start + batchSize);
+    const teamIds = batch.filter(agent => agent.scope === 'team').map(agent => agent.id);
+    const roles = await explicitAgentRoles(db, orgId, teamIds, login);
+    const profileIds = batch.filter(agent => !roles.has(agent.id)).map(agent => agent.id);
+    const profiles = await profilesFor(db, orgId, profileIds);
+    for (const agent of batch) {
+      if (roles.has(agent.id) || mayCall(agent, profiles.get(agent.id), login)) visible.add(agent.id);
+    }
   }
-  for (const s of skills) { s.agents = (links || []).filter(l => l.skill_id === s.id && visible.has(l.agent_id)).map(l => l.agent_id); }
+  for (const link of links) {
+    if (visible.has(link.id)) byId.get(link.skill_id).agents.push(link.id);
+  }
   return skills;
 }
 
