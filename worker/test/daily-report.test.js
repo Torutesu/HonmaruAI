@@ -365,6 +365,135 @@ test("the notification says it is yours to check and where it goes; an unposted 
   expect((await getCard(env.DB, ORG, draft.id)).dailyReport.remindedAt).toBeTruthy();
 });
 
+async function saveReminderDraft(id, login, hoursAgo, orgId = ORG) {
+  const { saveCard } = await import("../src/db.js");
+  await saveCard(env.DB, orgId, {
+    id, recipientUserID: login, senderUserID: login, type: "notification", format: "fyi",
+    title: id, status: "pending", createdAt: at(hoursAgo), dailyReport: { status: "draft" },
+  });
+}
+
+async function mockReminderMail(onSend) {
+  await env.DB.prepare("UPDATE users SET email = login || '@example.com'").run();
+  fetchMock.activate();
+  const origin = `https://${crypto.randomUUID()}.reminder-mail.example`;
+  fetchMock.get(origin).intercept({ path: "/emails", method: "POST" })
+    .reply(async ({ body }) => {
+      const mail = JSON.parse(body);
+      await onSend(mail.subject.replace("[Honmaru] ", ""));
+      return { statusCode: 200, data: { id: "test-mail" } };
+    }).persist();
+  return ENV({
+    APNS_KEY_ID: undefined, FCM_SERVICE_ACCOUNT: undefined, VAPID_PUBLIC_KEY: undefined,
+    RESEND_API_KEY: "test-key", RESEND_API_BASE: origin,
+  });
+}
+
+test("daily reminders use two slots and keep the same login in order across workspaces", async () => {
+  const { getCard, upsertUser, upsertMembership } = await import("../src/db.js");
+  const otherOrg = "personal:other-daily";
+  await upsertMembership(env.DB, otherOrg, "8601", "admin");
+  await upsertUser(env.DB, { githubId: "8603", login: "ren", name: "Ren", locale: "en" });
+  await upsertMembership(env.DB, ORG, "8603", "member");
+  await saveReminderDraft("first", "toru", 6);
+  await saveReminderDraft("same-login", "toru", 5, otherOrg);
+  await saveReminderDraft("second-login", "mika", 4);
+  await saveReminderDraft("third-login", "ren", 3);
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const sent = [];
+  const mailEnv = await mockReminderMail(async (id) => {
+    sent.push(id);
+    if (id === "first") await first.promise;
+    if (id === "second-login") await second.promise;
+  });
+
+  const running = remindDailyDrafts(mailEnv, { now: NOW });
+  try {
+    await expect.poll(() => sent.slice().sort()).toEqual(["first", "second-login"]);
+    expect((await getCard(env.DB, otherOrg, "same-login")).dailyReport.remindedAt).toBeUndefined();
+    expect((await getCard(env.DB, ORG, "third-login")).dailyReport.remindedAt).toBeUndefined();
+    second.resolve();
+    await expect.poll(() => sent.slice().sort()).toEqual(["first", "second-login", "third-login"]);
+    expect((await getCard(env.DB, otherOrg, "same-login")).dailyReport.remindedAt).toBeUndefined();
+  } finally {
+    first.resolve();
+    second.resolve();
+    expect(await running).toEqual({ reminded: 4 });
+  }
+  expect(sent.slice(-1)).toEqual(["same-login"]);
+});
+
+test("overlapping daily reminder ticks send each draft once", async () => {
+  await saveReminderDraft("first", "toru", 4);
+  await saveReminderDraft("second", "mika", 3);
+  const sent = [];
+  const mailEnv = await mockReminderMail((id) => sent.push(id));
+  const bothSelected = Promise.withResolvers();
+  let selections = 0;
+  const DB = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes("ORDER BY created_at ASC LIMIT 50")) return statement;
+      return {
+        bind: (...args) => ({
+          async all() {
+            const batch = await statement.bind(...args).all();
+            if (++selections === 2) bothSelected.resolve();
+            await bothSelected.promise;
+            return batch;
+          },
+        }),
+      };
+    },
+  };
+  const tick = () => remindDailyDrafts({ ...mailEnv, DB }, { now: NOW });
+  const results = await Promise.all([tick(), tick()]);
+  expect(results[0].reminded + results[1].reminded).toBe(2);
+  expect(sent.sort()).toEqual(["first", "second"]);
+});
+
+test("daily reminder claim errors wait for an already started send and leave later drafts unclaimed", async () => {
+  await saveReminderDraft("first", "toru", 5);
+  await saveReminderDraft("broken", "mika", 4);
+  await saveReminderDraft("later", "mika", 3);
+  const { getCard } = await import("../src/db.js");
+  const first = Promise.withResolvers();
+  const sent = [];
+  const mailEnv = await mockReminderMail(async (id) => {
+    sent.push(id);
+    await first.promise;
+  });
+  const error = new Error("claim failed");
+  let failedClaim = false;
+  const failClaim = async () => {
+    failedClaim = true;
+    throw error;
+  };
+  const DB = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes("UPDATE cards SET data = json_set(data, '$.dailyReport.remindedAt'")) return statement;
+      return {
+        bind: (...args) => args[1] === "broken" ? { first: failClaim, run: failClaim } : statement.bind(...args),
+      };
+    },
+  };
+  let rejected;
+  const running = remindDailyDrafts({ ...mailEnv, DB }, { now: NOW }).catch((err) => { rejected = err; });
+  try {
+    await expect.poll(() => failedClaim && sent.includes("first")).toBe(true);
+    expect(rejected).toBeUndefined();
+    expect((await getCard(env.DB, ORG, "later")).dailyReport.remindedAt).toBeUndefined();
+  } finally {
+    first.resolve();
+    await running;
+  }
+  expect(rejected).toBe(error);
+  expect(sent).toEqual(["first"]);
+  expect(await env.DB.prepare("SELECT state FROM notification_jobs WHERE card_id = 'first'").first()).toEqual({ state: "sent" });
+});
+
 test("an unposted draft cannot be put away by any client, and a client cannot forge one", async () => {
   const { saveCard, getCard } = await import("../src/db.js");
   const draft = {

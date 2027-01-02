@@ -581,33 +581,55 @@ export async function expireOlderDrafts(db, orgId, routineId, keepId, { now = ne
 /// once more, on every channel the person has. Once — a report nobody wants
 /// to write today is not made more likely by a third reminder.
 export async function remindDailyDrafts(env, { now = new Date() } = {}) {
+  const at = now.toISOString();
   const before = new Date(now.getTime() - REMIND_AFTER_MS).toISOString();
   const { results } = await env.DB
     .prepare(
-      `SELECT org_id, card_id FROM cards WHERE status = 'pending' AND created_at <= ?1
+      `SELECT org_id, card_id, json_extract(data, '$.recipientUserID') AS login
+         FROM cards WHERE status = 'pending' AND created_at <= ?1
           AND json_extract(data, '$.dailyReport.status') = 'draft'
           AND json_extract(data, '$.dailyReport.remindedAt') IS NULL
         ORDER BY created_at ASC LIMIT 50`
     )
     .bind(before)
     .all();
+  const pending = results || [];
+  const sending = new Map();
   let reminded = 0;
-  for (const { org_id: orgId, card_id: id } of results || []) {
-    // Claimed, so two cron ticks do not both remind.
-    const claim = await env.DB
-      .prepare(
-        `UPDATE cards SET data = json_set(data, '$.dailyReport.remindedAt', ?3)
-          WHERE org_id = ?1 AND card_id = ?2 AND json_extract(data, '$.dailyReport.remindedAt') IS NULL`
-      )
-      .bind(orgId, id, now.toISOString())
-      .run();
-    if (!(claim?.meta?.changes > 0)) continue;
-    const card = await getCard(env.DB, orgId, id);
-    if (!card) continue;
-    reminded += 1;
-    if (anyChannelConfigured(env)) {
-      await notifyCard(env, { card, kind: "nudged", excludeLogin: null, orgId }).catch((err) => console.error("daily reminder failed", safe(err?.message)));
+  try {
+    while (pending.length) {
+      // An older draft can hold up the same login, even across workspaces.
+      const next = sending.size < 2 ? pending.findIndex(({ login }) => !sending.has(login)) : -1;
+      if (next < 0) {
+        await Promise.race(sending.values());
+        continue;
+      }
+      const [{ org_id: orgId, card_id: id, login }] = pending.splice(next, 1);
+      // Claim only when a slot is free, and check the draft is still eligible.
+      const claim = await env.DB
+        .prepare(
+          `UPDATE cards SET data = json_set(data, '$.dailyReport.remindedAt', ?3)
+            WHERE org_id = ?1 AND card_id = ?2 AND status = 'pending' AND created_at <= ?4
+              AND json_extract(data, '$.dailyReport.status') = 'draft'
+              AND json_extract(data, '$.dailyReport.remindedAt') IS NULL
+              AND json_extract(data, '$.recipientUserID') IS ?5
+            RETURNING data`
+        )
+        .bind(orgId, id, at, before, login)
+        .first();
+      if (!claim) continue;
+      const card = JSON.parse(claim.data);
+      reminded += 1;
+      if (anyChannelConfigured(env)) {
+        const send = notifyCard(env, { card, kind: "nudged", excludeLogin: null, orgId })
+          .catch((err) => console.error("daily reminder failed", safe(err?.message)))
+          .finally(() => sending.delete(login));
+        sending.set(login, send);
+      }
     }
+  } finally {
+    // A failed claim still leaves any sends already underway to finish.
+    await Promise.all(sending.values());
   }
   return { reminded };
 }
