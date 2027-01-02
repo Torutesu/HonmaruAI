@@ -346,6 +346,104 @@ test("deleting an unmanaged private channel keeps its history and cards closed",
   expect(recreate.status).toBe(409);
 });
 
+// Observe the preview's database boundary while still running the real Worker and D1.
+async function unusedPreview(token, beforeRead = async () => {}) {
+  const { default: worker } = await import("../src/index.js");
+  let reads = 0;
+  const db = {
+    batch: env.DB.batch.bind(env.DB),
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes("FROM channel_canvases") || !sql.includes("FROM cards")) return statement;
+      return {
+        bind(...args) {
+          const bound = statement.bind(...args);
+          const read = async (method) => {
+            reads++;
+            await beforeRead();
+            return bound[method]();
+          };
+          return { first: () => read("first"), all: () => read("all") };
+        },
+      };
+    },
+  };
+  const request = new Request(`https://example.com/businesses/unused?${new URLSearchParams({ orgId: ORG })}`, { headers: headers(token) });
+  const response = await worker.fetch(request, { ...env, DB: db }, { waitUntil() {} });
+  return { status: response.status, body: await response.json(), reads };
+}
+
+test("unused channel preview counts cards and checks activity with one read", async () => {
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO businesses (org_id, slug, name, created_at, private, archived_at) VALUES
+      (?1, 'zero', 'Zero', '2026-01-01', 0, NULL),
+      (?1, '7', 'Seven', '2026-01-01', 0, NULL),
+      (?1, 'filed', 'Filed', '2026-01-02', 0, NULL),
+      (?1, 'message', 'Message', '2026-01-01', 0, NULL),
+      (?1, 'canvas', 'Canvas', '2026-01-01', 0, NULL),
+      (?1, 'bookmark', 'Bookmark', '2026-01-01', 0, NULL),
+      (?1, 'private', 'Private', '2026-01-01', 1, NULL),
+      (?1, 'archived', 'Archived', '2026-01-01', 0, '2026-02-01')`).bind(ORG),
+    env.DB.prepare(`WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 120)
+      INSERT INTO businesses (org_id, slug, name, created_at) SELECT ?1, printf('room-%03d', n), 'Room', '2026-01-03' FROM numbers`).bind(ORG),
+    env.DB.prepare("INSERT INTO conversation_members (org_id, channel, login, added_at) VALUES (?1, 'b:private', 'member', '2026-01-01')").bind(ORG),
+    env.DB.prepare(`INSERT INTO channel_messages (org_id, id, channel, kind, body, created_at, deleted_at) VALUES
+      (?1, 'live', 'b:message', 'message', 'hi', '2026-01-01', NULL),
+      (?1, 'deleted', 'b:zero', 'message', 'hi', '2026-01-01', '2026-02-01'),
+      (?1, 'event', 'b:zero', 'card', 'hi', '2026-01-01', NULL),
+      ('other', 'remote', 'b:filed', 'message', 'hi', '2026-01-01', NULL)`).bind(ORG),
+    env.DB.prepare("INSERT INTO channel_canvases (org_id, channel, body, version, updated_at) VALUES (?1, 'b:canvas', '', 1, '2026-01-01')").bind(ORG),
+    env.DB.prepare("INSERT INTO channel_bookmarks (org_id, id, channel, title, url, created_at) VALUES (?1, 'bookmark', 'b:bookmark', 'Link', 'https://example.com', '2026-01-01')").bind(ORG),
+    env.DB.prepare(`INSERT INTO cards (org_id, card_id, recipient_user_id, created_at, data) VALUES
+      (?1, 'filed-1', 'owner', '2026-01-01', '{"business":"filed"}'),
+      (?1, 'filed-2', 'member', '2026-01-01', '{"business":"filed"}'),
+      (?1, 'number', 'member', '2026-01-01', '{"business":7}'),
+      (?1, 'unfiled', 'member', '2026-01-01', '{}'),
+      ('other', 'filed-1', 'member', '2026-01-01', '{"business":"filed"}')`).bind(ORG),
+  ]);
+
+  const { status, body, reads } = await unusedPreview(memberToken);
+  expect(status).toBe(200);
+  expect(body.channels).toEqual([
+    { slug: "7", name: "Seven", createdAt: "2026-01-01", cards: 0 },
+    { slug: "zero", name: "Zero", createdAt: "2026-01-01", cards: 0 },
+    { slug: "filed", name: "Filed", createdAt: "2026-01-02", cards: 2 },
+    ...Array.from({ length: 120 }, (_, i) => ({
+      slug: `room-${String(i + 1).padStart(3, "0")}`, name: "Room", createdAt: "2026-01-03", cards: 0,
+    })),
+  ]);
+  expect(reads).toBe(1);
+  expect((await unusedPreview(outsiderToken)).status).toBe(403);
+});
+
+test("unused channel preview checks current privacy and guest role with the activity read", async () => {
+  await env.DB.prepare("INSERT INTO businesses (org_id, slug, name, created_at) VALUES (?1, 'changing', 'Changing', '2026-01-01')").bind(ORG).run();
+  const privatized = await unusedPreview(memberToken, () => env.DB.prepare(
+    "UPDATE businesses SET private = 1 WHERE org_id = ?1 AND slug = 'changing'"
+  ).bind(ORG).run());
+  expect(privatized.body).toEqual({ channels: [] });
+
+  await env.DB.prepare("UPDATE businesses SET private = 0 WHERE org_id = ?1 AND slug = 'changing'").bind(ORG).run();
+  const demoted = await unusedPreview(memberToken, () => env.DB.prepare(
+    "UPDATE memberships SET role = 'guest' WHERE org_id = ?1 AND user_github_id = '6102'"
+  ).bind(ORG).run());
+  expect(demoted.status).toBe(403);
+  expect(demoted.body).not.toHaveProperty("channels");
+});
+
+test("unused channel preview offers no candidates on a failed or malformed read", async () => {
+  await env.DB.prepare("INSERT INTO businesses (org_id, slug, name, created_at) VALUES (?1, 'empty', 'Empty', '2026-01-01')").bind(ORG).run();
+  const dropped = await unusedPreview(memberToken, () => { throw new Error("read dropped"); });
+  expect(dropped).toEqual({ status: 200, body: { channels: [] }, reads: 1 });
+
+  // Simulate a legacy row that predates the JSON expression index.
+  await env.DB.prepare("DROP INDEX idx_cards_daily_draft").run();
+  await env.DB.prepare(`INSERT INTO cards (org_id, card_id, recipient_user_id, created_at, status, data)
+    VALUES (?1, 'malformed', 'member', '2026-01-01', 'pending', '{')`).bind(ORG).run();
+  const malformed = await unusedPreview(memberToken);
+  expect(malformed).toEqual({ status: 200, body: { channels: [] }, reads: 1 });
+});
+
 test("channels nobody talks in are offered for tidying, and archiving hides them with their cards kept", async () => {
   const { upsertBusiness, saveCard, listBusinesses } = await import("../src/db.js");
   const { postMessage } = await import("../src/channels.js");

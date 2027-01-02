@@ -1609,23 +1609,40 @@ async function handle(request, env, url, ctx) {
       if (!orgId) return json({ message: "orgId is required" }, 400);
       const denied = await requireMember(env, request, orgId);
       if (denied) return denied;
-      // The candidates to delete, for someone who may delete them: not a guest.
-      const guest = await guestRefused(env, request, orgId);
-      if (guest) return guest;
-      const who = await viewerLogin();
-      const visible = (await listBusinesses(env.DB, orgId, { viewer: who })).filter((b) => !b.private);
-      const unused = [];
-      for (const b of visible) {
-        const key = `b:${b.slug}`;
-        const talk = await env.DB.prepare(
-          `SELECT (SELECT COUNT(*) FROM channel_messages WHERE org_id = ?1 AND channel = ?2 AND kind = 'message' AND deleted_at IS NULL)
-                + (SELECT COUNT(*) FROM channel_canvases WHERE org_id = ?1 AND channel = ?2)
-                + (SELECT COUNT(*) FROM channel_bookmarks WHERE org_id = ?1 AND channel = ?2) AS n,
-                  (SELECT COUNT(*) FROM cards WHERE org_id = ?1 AND json_extract(data, '$.business') = ?3) AS cards`
-        ).bind(orgId, key, b.slug).first().catch(() => null);
-        if (talk && Number(talk.n) === 0) unused.push({ slug: b.slug, name: b.name, createdAt: b.createdAt, cards: Number(talk.cards) || 0 });
-      }
-      return json({ channels: unused });
+      const session = await getSession(env.DB, request.headers.get("x-session-token"));
+      // Check the current role and room privacy in the same snapshot as activity.
+      // A failed read offers no candidates. A single room skips the grouping sort.
+      // The unary + preserves bound-parameter equality for numeric JSON values.
+      const preview = await env.DB.prepare(
+        `WITH viewer AS MATERIALIZED (
+           SELECT role FROM memberships WHERE org_id = ?1 AND user_github_id = ?2
+         ), unused AS MATERIALIZED (
+           SELECT b.slug, b.name, b.created_at
+           FROM businesses b
+           WHERE b.org_id = ?1 AND b.private = 0 AND b.archived_at IS NULL
+             AND EXISTS (SELECT 1 FROM viewer WHERE LOWER(TRIM(role)) <> 'guest')
+             AND NOT EXISTS (SELECT 1 FROM channel_messages WHERE org_id = ?1 AND channel = 'b:' || b.slug AND kind = 'message' AND deleted_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM channel_canvases WHERE org_id = ?1 AND channel = 'b:' || b.slug)
+             AND NOT EXISTS (SELECT 1 FROM channel_bookmarks WHERE org_id = ?1 AND channel = 'b:' || b.slug)
+         ), card_counts AS (
+           SELECT json_extract(data, '$.business') AS slug, COUNT(*) AS cards
+           FROM cards
+           WHERE org_id = ?1 AND EXISTS (SELECT 1 FROM unused LIMIT 1 OFFSET 1)
+             AND json_extract(data, '$.business') IN (SELECT +slug FROM unused)
+           GROUP BY json_extract(data, '$.business')
+         )
+         SELECT viewer.role, unused.slug, unused.name, unused.created_at AS createdAt,
+                CASE WHEN (SELECT COUNT(*) FROM unused) = 1 THEN (
+                  SELECT COUNT(*) FROM cards WHERE org_id = ?1 AND json_extract(data, '$.business') = +unused.slug
+                ) ELSE COALESCE(card_counts.cards, 0) END AS cards
+         FROM viewer LEFT JOIN unused ON TRUE LEFT JOIN card_counts ON card_counts.slug = unused.slug
+         ORDER BY unused.created_at, unused.slug`
+      ).bind(orgId, String(session.github_id)).all().catch(() => null);
+      if (!preview?.results) return json({ channels: [] });
+      const [viewer] = preview.results;
+      if (!viewer) return json({ message: "not a member of this org" }, 403);
+      if (viewer.role.trim().toLowerCase() === "guest") return json({ message: "A guest sees only the decisions they are on." }, 403);
+      return json({ channels: preview.results.filter((row) => row.slug !== null).map(({ slug, name, createdAt, cards }) => ({ slug, name, createdAt, cards })) });
     }
     // Archive channels: out of every list, their cards and history kept.
     // Anyone but a guest, as deleting one is.
