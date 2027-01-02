@@ -4163,16 +4163,22 @@ export const ClassicList: React.FC<Props> = ({
   ])
   // How many automations run into each channel, for the header's count.
   const [automationCount, setAutomationCount] = useState<Record<string, number>>({})
+  const cachedAutomationCount = view ? automationCount[view] : undefined
   useEffect(() => {
-    if (!view || !view.startsWith('b:') || automationCount[view] !== undefined) return
-    let ignore = false
-    fetch(`${api.httpBase}/channels/details?orgId=${encodeURIComponent(api.orgId)}&channel=${encodeURIComponent(view)}`, { headers: authHeaders })
+    if (harness || !view?.startsWith('b:') || cachedAutomationCount !== undefined) return
+    const controller = new AbortController()
+    const query = new URLSearchParams({ orgId: api.orgId, channel: view, summary: 'automations' })
+    fetch(`${api.httpBase}/channels/details?${query}`, { headers: authHeaders, signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (!ignore && d?.counts) setAutomationCount((prev) => ({ ...prev, [view]: d.counts.automations })) })
+      .then((details) => {
+        const count = details?.counts?.automations
+        if (!controller.signal.aborted && typeof count === 'number') {
+          setAutomationCount((prev) => ({ ...prev, [view]: count }))
+        }
+      })
       .catch(() => { /* the button still opens the panel */ })
-    return () => { ignore = true }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, api.httpBase, api.orgId, authHeaders])
+    return () => controller.abort()
+  }, [harness, view, cachedAutomationCount, api.httpBase, api.orgId, authHeaders])
   /// A journal line's citation: the message, in its conversation — loading
   /// back to it when it is further up than what is loaded — or its thread.
   /// Whether the message was found.
@@ -6539,7 +6545,7 @@ export const ClassicList: React.FC<Props> = ({
               {th.kind === 'channel' && th.slug && onOpenRecord && <SheetRow icon="record" label={t('Record (Markdown)')} onClick={close(() => onOpenRecord())} data="record" />}
               <SheetRow icon="paperclip" label={t('Photos, files and links')} onClick={close(() => openSide({ kind: 'details', tab: 'attachments' }))} data="attachments" />
               <SheetRow icon="pin" label={t('Pinned messages')} onClick={close(() => void loadPins(th.view!))} data="pins" />
-              {th.kind === 'channel' && <SheetRow icon="repeat" label={t('Automations')} hint={String(automationCount[th.view!] ?? 0)} onClick={close(() => openSide({ kind: 'details', tab: 'automations' }))} data="automations" />}
+              {!harness && th.kind === 'channel' && <SheetRow icon="repeat" label={t('Automations')} hint={String(automationCount[th.view!] ?? 0)} onClick={close(() => openSide({ kind: 'details', tab: 'automations' }))} data="automations" />}
               {th.kind === 'channel' && th.slug && <SheetRow icon="settings" label={t('Channel settings')} onClick={close(() => { forgetWanted(); setSettings(true); setRenaming(null) })} data="settings" />}
               {th.private && <SheetRow icon="invite" label={t('Add people')} onClick={close(() => setAddingTo(th.view!))} data="add-people" />}
               {th.kind === 'channel' && th.slug && <SheetRow icon="invite" label={t('Invite a guest to this channel')} onClick={close(() => inviteGuest(th))} data="invite-guest" />}
