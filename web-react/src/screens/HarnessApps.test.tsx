@@ -516,7 +516,9 @@ test.each(['table','board','calendar'] as const)('record search finds system IDs
 })
 
 test('calendar titles and search use relation labels with an ID fallback, and date edits still save', async () => {
-  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'})
+  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible',querySelector:()=>null})
+  const window = new EventTarget()
+  vi.stubGlobal('window',window)
   const now = new Date()
   const date = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`
   const known = {id:'known',values:{customer:'customer_a',due:date},updatedAt:'2026-01-01T00:00:00Z'}
@@ -533,7 +535,13 @@ test('calendar titles and search use relation labels with an ID fallback, and da
   await act(async()=>{tree=create(<AppView httpBase="https://api.example" orgId="team:one" sessionToken="one" onClose={()=>{}} api={state.api} appId="tasks" onBack={()=>{}} initialSection="data"/>);await new Promise(resolve=>setTimeout(resolve,0))})
   const visible=(label:string)=>tree!.root.findAllByProps({'aria-label':`${label}の詳細を開く`}).length
   const search=()=>tree!.root.findAllByType('input').find(node=>node.props['aria-label']==='Search records')!
+  expect(state.api.entityRows).toHaveBeenCalledWith('customers',{columnId:'name'})
   expect(visible('Acme')).toBe(1);expect(visible('customer_missing')).toBe(1)
+  state.api.entityRows.mockRejectedValueOnce(new TypeError('Connection dropped'))
+  await act(async()=>{window.dispatchEvent(new Event('focus'))})
+  expect(visible('customer_a')).toBe(1)
+  await act(async()=>{window.dispatchEvent(new Event('online'))})
+  expect(visible('Acme')).toBe(1)
   act(()=>search().props.onChange({target:{value:'acme'}}))
   expect(visible('Acme')).toBe(1);expect(visible('customer_missing')).toBe(0)
   expect(JSON.stringify(tree!.toJSON())).toContain('1 records')

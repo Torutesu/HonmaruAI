@@ -245,7 +245,19 @@ export function harnessApi(httpBase: string, orgId: string, sessionToken: string
     connectionChange: (id: string, body: Record<string, unknown>) => call<{data?: unknown; authorizeUrl?: string}>('POST', `/apps/${id}/connections`, body),
     appHosting: (id:string) => call<AppHosting>('GET', `/apps/${id}/hosting`),
     changeAppHosting: (id:string, body:Record<string,unknown>) => call<Partial<AppHosting> & {saved?:boolean;deleted?:boolean;name?:string;version?:number}>('POST', `/apps/${id}/hosting`, body),
-    entityRows: (tableId: string) => call<{table: Table; rows: Row[]}>('GET', `/tables/${tableId}`, undefined, {limit:'5000'}),
+    entityRows: async (tableId: string, labelsOnly?: { columnId: string }) => {
+      const path = `/tables/${tableId}`
+      const query = {limit: '5000'}
+      type FullRows = {table: Table; rows: Row[]}
+      if (!labelsOnly) return call<FullRows>('GET', path, undefined, query)
+      const result = await call<FullRows | {table: Table; labelRows: Row[]}>('GET', path, undefined, {
+        ...query, projection: 'relation-labels', labelColumn: labelsOnly.columnId,
+      })
+      // Older workers ignore the projection and return full rows.
+      const rows = 'labelRows' in result ? result.labelRows : result.rows
+      if (!Array.isArray(rows)) throw new Error('Invalid linked-record response')
+      return {table: result.table, rows}
+    },
     deleteApp: (id: string) => call<{ deleted: boolean }>('DELETE', `/apps/${id}`),
     versions: (id: string, cursor?: string) => call<{ versions: Array<{ version: number; note: string | null; createdBy: string; createdAt: string; release: null | { publishedAt: string; publishedBy: string; publishedByName?: string | null; source: 'inline' | 'github-commit'; commitSha?: string; current: boolean; status: 'current' | 'replaced' | 'stopped'; version: number; isReleaseVersion: boolean }; releaseEvent?: { type: 'unpublished'; at: string; by: string }; approvals?: Array<{ kind: 'inline' | 'github-commit'; status: 'pending' | 'approved' | 'rejected' | 'revoked' | 'published'; requestedBy: string; requestedByName: string; reviewerId: string | null; reviewerName: string | null; requestedAt: string; reviewedAt: string | null }> }>; nextCursor?: string }>('GET', `/apps/${id}/versions`, undefined, cursor ? { before: cursor } : undefined),
     restore: (id: string, version: number) => call<{ app: App }>('POST', `/apps/${id}/versions`, { version }),

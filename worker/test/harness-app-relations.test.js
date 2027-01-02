@@ -29,6 +29,49 @@ beforeEach(async()=>{
   app=(await (await call('/apps',owner,{name:'Relation app',columns:[{name:'Task',type:'text'}]})).json()).app;
 });
 
+test('label projection preserves row identity, raw values and paging after table checks', async () => {
+  const entity = await installRelations();
+  const path = `/tables/${entity.table.id}`;
+  const projection = '&projection=relation-labels&labelColumn=name';
+  const labelValues = [null, '', false, 0, ['ref-a', 'ref-b'], { text: 'Historical label' }, undefined];
+  for (const label of labelValues) {
+    const { row } = await (await call(path + '/rows', owner, { values: { name: 'Seed' } })).json();
+    // Historical records may retain values written under a different schema.
+    await env.DB.prepare('UPDATE hx_rows SET data=?1 WHERE id=?2 AND org_id=?3')
+      .bind(JSON.stringify({ name: label, notes: 'Extra record data' }), row.id, orgId).run();
+  }
+  const read = async (query, token = owner) => {
+    const response = await call(path + '?' + query, token);
+    return { status: response.status, body: await response.json() };
+  };
+  const full = await read('limit=20&q=extra');
+  const slim = await read('limit=20&q=extra' + projection);
+  const { rows, ...page } = full.body;
+  expect(rows).toHaveLength(labelValues.length);
+  expect(slim).toEqual({
+    status: 200,
+    body: { ...page, labelRows: rows.map(({ values, ...row }) => ({
+      ...row, values: Object.hasOwn(values, 'name') ? { name: values.name } : {},
+    })) },
+  });
+  expect(await read('limit=20&q=extra&projection=relation-labels&labelColumn=old_name')).toEqual(full);
+  expect(await read('limit=20&q=extra&projection=unknown')).toEqual(full);
+  const partial = await read('limit=2&offset=1' + projection);
+  expect(partial.body).toMatchObject({ total: labelValues.length, offset: 1, limit: 2, nextOffset: 3, labelRows: slim.body.labelRows.slice(1, 3) });
+  expect(await read('limit=0' + projection)).toEqual(await read('limit=0'));
+
+  await upsertUser(env.DB, { githubId: '8104', login: 'outsider', name: 'Outsider' });
+  const outsider = await createSession(env.DB, '8104', 'gho_relation_outsider');
+  const denied = await read('limit=20', outsider);
+  expect(denied.status).toBeGreaterThanOrEqual(400);
+  expect(await read('limit=20' + projection, outsider)).toEqual(denied);
+
+  await privateLink(entity.table.id);
+  const hidden = await read('limit=20');
+  expect(hidden.status).toBe(404);
+  expect(await read('limit=20' + projection)).toEqual(hidden);
+});
+
 test('app relations require valid same-app targets and protect linked records from deletion',async()=>{
   const invalid=await dbCall({action:'migrate',id:'invalid_relation',version:0,operations:[{op:'add_columns',entity:'primary',columns:[{name:'Broken',type:'relation',targetEntity:'missing'}]}]});
   expect(invalid.status).toBe(400);

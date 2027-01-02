@@ -535,7 +535,11 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
     const database=targetKeys.size?await api.appDatabase(appId).catch(()=>null):null
     const targets=await Promise.all((database?.entities||[]).filter(entity=>targetKeys.has(entity.key)).map(async entity=>{
       if(entity.key==='primary')return {...entity,rows:next.rows}
-      try{return {...entity,rows:(await api.entityRows(entity.table.id)).rows}}catch{return {...entity,rows:[]}}
+      try{
+        const labelColumn=entity.table.columns[0]?.id
+        const {rows}=await api.entityRows(entity.table.id,labelColumn?{columnId:labelColumn}:undefined)
+        return {...entity,rows}
+      }catch{return {...entity,rows:[]}}
     }))
     if(sequence!==loadSequence.current)return
     // The refresh above may have taken time for relation data as well.

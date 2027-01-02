@@ -776,7 +776,21 @@ export async function handleHarness(request, env, url, context = {}) {
           sort: url.searchParams.get("sort") || undefined,
           where,
         });
-        return r.error ? fail(r) : json(r);
+        if (r.error) return fail(r);
+        if (url.searchParams.get("projection") !== "relation-labels") return json(r);
+        const labelColumn = r.table.columns?.[0]?.id;
+        // If the viewer's schema changed during the load, keep its full-row fallback.
+        if (!labelColumn || url.searchParams.get("labelColumn") !== labelColumn) return json(r);
+        const { rows, ...page } = r;
+        return json({
+          ...page,
+          labelRows: rows.map(({ values, ...row }) => ({
+            ...row,
+            values: values != null && Object.hasOwn(values, labelColumn)
+              ? { [labelColumn]: values[labelColumn] }
+              : {},
+          })),
+        });
       }
       const table = await getTable(env.DB, orgId, tableId);
       if (!table) return json({ message: "No such table." }, 404);
