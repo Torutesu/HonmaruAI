@@ -797,13 +797,17 @@ async function readThread(env, orgId, rootId, user) {
   const now = new Date().toISOString();
   const access = await externalThreadPermission(env.DB, { orgId, rootId, githubId: user.github_id, now });
   if (!access) return null;
+  // Slice bytes to preserve embedded NULs when seeking either text or blob IDs.
+  // Keep the original equality to check the full author login.
   const { results = [] } = await env.DB.prepare(`SELECT m.id, m.kind, m.body, m.author_login, m.created_at, m.edited_at,
       m.parent_id, u.name AS author_name, a.name AS agent_name, ?4 AS permission
     FROM channel_messages m
     JOIN channel_messages root ON root.org_id=m.org_id AND root.id=?3
       AND root.parent_id IS NULL AND root.deleted_at IS NULL AND root.channel=m.channel
     LEFT JOIN users u ON u.login=m.author_login
-    LEFT JOIN custom_agents a ON 'agent:' || a.id=m.author_login AND a.org_id=m.org_id
+    LEFT JOIN custom_agents a ON a.org_id=m.org_id
+      AND a.id IN (CAST(substr(CAST(m.author_login AS BLOB),7) AS TEXT), substr(CAST(m.author_login AS BLOB),7))
+      AND 'agent:' || a.id=m.author_login
     WHERE m.org_id=?2 AND (m.id=?3 OR m.parent_id=?3) AND m.deleted_at IS NULL
       AND NOT EXISTS(SELECT 1 FROM hx_room_access tombstone
         WHERE tombstone.org_id=root.org_id AND tombstone.channel=root.channel AND tombstone.deleted_at IS NOT NULL)

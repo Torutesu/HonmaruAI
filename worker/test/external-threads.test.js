@@ -337,6 +337,61 @@ test("a verified non-member can read and reply only to an explicitly shared Thre
   expect(await env.DB.prepare("SELECT count(*) AS n FROM channel_messages WHERE org_id=?1 AND parent_id=?2 AND kind='agent'").bind(orgId, rootId).first()).toMatchObject({ n: 0 });
 });
 
+test("shared Thread reads seek by agent ID and preserve exact author names", async () => {
+  const { orgId, rootId, ids, sessions } = await setup();
+  const now = new Date().toISOString();
+  const unusualId = "編:者\0tail";
+  const bytes = value => Array.from(new TextEncoder().encode(value));
+  const authors = [
+    [`agent:${unusualId}`, "Retired agent"],
+    ["agent:binary", "Binary ID"],
+    ["other:binary", "Teammate"],
+    ["agent:foreign", "Teammate"],
+    [ids.owner, "owner"],
+  ];
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO hx_external_resource_grants
+      (id, org_id, resource_type, resource_id, recipient_github_id, permission, granted_by, granted_at)
+      VALUES (?1, ?2, 'thread', ?1, ?3, 'view', ?4, ?5)`)
+      .bind(rootId, orgId, ids.guest, ids.owner, now),
+    env.DB.prepare(`INSERT INTO custom_agents
+      (org_id,id,handle,name,instructions,owner_login,created_at,updated_at,deleted_at)
+      VALUES (?1,CAST(?2 AS TEXT),'retired','Retired agent','',?3,?4,?4,?4),
+             (?1,?5,'binary','Binary ID','',?3,?4,?4,NULL),
+             (?6,'foreign','foreign','Other workspace','',?3,?4,?4,NULL)`)
+      .bind(orgId, bytes(unusualId), ids.owner, now, bytes("binary"), ids.otherOrg),
+    ...authors.map(([login], index) => env.DB.prepare(`INSERT INTO channel_messages
+        (id,org_id,channel,author_login,body,created_at,parent_id)
+        VALUES (?1,?2,'b:private-room',CAST(?3 AS TEXT),'Reply',?4,?5)`)
+      .bind(`${rootId}-${index}`, orgId, bytes(login), now, rootId)),
+  ]);
+
+  let explainAuthors;
+  const dbWithPlan = new Proxy(env.DB, { get(db, key) {
+    if (key !== "prepare") return typeof db[key] === "function" ? db[key].bind(db) : db[key];
+    return sql => {
+      const statement = db.prepare(sql);
+      if (!sql.includes("AS agent_name")) return statement;
+      return { bind(...values) {
+        explainAuthors = () => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(...values).all();
+        return statement.bind(...values);
+      }};
+    };
+  }});
+
+  const response = await call(`/external/threads/${orgId}/${rootId}`, sessions.guest, "GET", undefined, { DB: dbWithPlan });
+  expect(response.status).toBe(200);
+  const { permission, thread } = await response.json();
+  expect(permission).toBe("view");
+  expect(thread.replies.map(({ id, authorName }) => [id, authorName])).toEqual(
+    authors.map(([, name], index) => [`${rootId}-${index}`, name]),
+  );
+  const { results } = await explainAuthors();
+  expect(results.map(({ detail }) => detail)).toEqual(expect.arrayContaining([
+    expect.stringMatching(/^SEARCH a USING INDEX .*\(org_id=\? AND id=\?\) LEFT-JOIN$/),
+  ]));
+});
+
 test("anyone-with-link redeems only an exact Thread grant and revoke removes the redeemed access", async () => {
   const {orgId,rootId,ids,sessions}=await setup();
   const path=`/external/threads/${orgId}/${rootId}/links`;
