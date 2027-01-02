@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { insertMention, matchMembers, mentionQuery, mentionSegments } from '../utils/mentions'
-import type { Mentionable } from '../utils/mentions'
+import type { Mentionable, MentionResolver } from '../utils/mentions'
 import { useCustomEmoji, type CustomEmoji } from '../utils/customEmoji'
 import { bestName, rememberEmoji, searchEmoji, useEmojiData } from '../utils/emojiSearch'
 import type { EmojiEntry } from '../utils/emojiData'
@@ -242,10 +242,10 @@ export function useMentionMenu(
 export function useMentionHighlight(
   box: React.RefObject<HTMLTextAreaElement | null>,
   text: string,
-  members: Mentionable[],
+  resolveMention: MentionResolver,
   layout: string | number | boolean | null = null,
 ): { layer: React.ReactNode; active: boolean } {
-  const parts = useMemo(() => mentionSegments(text, members), [text, members])
+  const parts = useMemo(() => mentionSegments(text, resolveMention), [text, resolveMention])
   const active = parts.some((p) => p.mention && p.kind)
   return {
     active,

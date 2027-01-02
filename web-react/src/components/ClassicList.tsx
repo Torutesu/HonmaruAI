@@ -4477,11 +4477,12 @@ export const ClassicList: React.FC<Props> = ({
   }, [mentionable, userGroups, agents, mentionRoomView, mentionRoomKind, mentionRoomRefs, mentionRoomPrivate, mentionRoomMemberKeys, onlineKeys, t, mentionLocaleRevision])
   const mention = useMentionMenu(composer, draft, setDraft, withAI)
   const threadMention = useMentionMenu(threadComposer, threadDraft, setThreadDraft, withAI)
+  const resolveMention = useMemo(() => createMentionResolver(withAI), [withAI])
   // @names that reach somebody light up as they are typed. What sits over
   // the box — the "Replying to" bar, files waiting to go — moves it when it
   // comes or goes, and the colour moves with it.
-  const draftHl = useMentionHighlight(composer, draft, withAI, `${replyingTo?.quote.id || ''}|${uploads.items.length}`)
-  const threadHl = useMentionHighlight(threadComposer, threadDraft, withAI, threadUploads.items.length)
+  const draftHl = useMentionHighlight(composer, draft, resolveMention, `${replyingTo?.quote.id || ''}|${uploads.items.length}`)
+  const threadHl = useMentionHighlight(threadComposer, threadDraft, resolveMention, threadUploads.items.length)
   // Whether a message calls you and whether an @name is yours, asked of
   // every message each time the conversation is drawn — every keystroke in
   // the composer — so each answer is kept until the team or its groups
@@ -4848,7 +4849,6 @@ export const ClassicList: React.FC<Props> = ({
   /// Words as written, with Slack's formatting read back: lines kept,
   /// links clickable, @names marked.
   const agentHandles = useMemo(() => new Set(agents.map((a) => a.handle.normalize('NFKC').toLowerCase())), [agents])
-  const resolveMention = useMemo(() => createMentionResolver(withAI), [withAI])
   // Only an @name that reaches somebody is drawn as a mention; one that
   // names nobody stays a word, so a typo reads as one.
   // A person's opens their card: the ref goes with it, for onMentionClick.
