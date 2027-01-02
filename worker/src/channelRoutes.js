@@ -3124,16 +3124,20 @@ export async function handleChannels(request, env, url, { route, after }) {
     // Everyone in the conversation sees the bar change, each in their terms
     // — though a bookmark carries no one's login, only names.
     const rows = await listBookmarks(env.DB, body.orgId, ctx.resolved.key);
+    const formatted = rows.map((row) => ({ ...toClientBookmark(row, ctx.members, null), mine: false }));
+    const bookmarksFor = (viewerLogin) => formatted.map((bookmark, i) =>
+      rows[i].created_by === viewerLogin ? { ...bookmark, mine: true } : bookmark
+    );
     after(async () => {
       if (ctx.resolved.kind === "business" && !ctx.resolved.logins) {
-        await announceEvents(env, body.orgId, [customEvent("channel_bookmarks", { channel: ctx.resolved.key, bookmarks: rows.map((b) => toClientBookmark(b, ctx.members, null)) })]);
+        await announceEvents(env, body.orgId, [customEvent("channel_bookmarks", { channel: ctx.resolved.key, bookmarks: bookmarksFor(null) })]);
         return;
       }
       await announceTo(env, body.orgId, ctx.resolved.logins.map((to) => ({
-        to, event: customEvent("channel_bookmarks", { channel: viewOf(ctx.resolved.key, to, ctx.members), bookmarks: rows.map((b) => toClientBookmark(b, ctx.members, to)) }),
+        to, event: customEvent("channel_bookmarks", { channel: viewOf(ctx.resolved.key, to, ctx.members), bookmarks: bookmarksFor(to) }),
       })));
     });
-    return json({ bookmarks: rows.map((b) => toClientBookmark(b, ctx.members, login)) }, request.method === "POST" ? 201 : 200);
+    return json({ bookmarks: bookmarksFor(login) }, request.method === "POST" ? 201 : 200);
   }
 
   // Pins: what a channel keeps at hand.
