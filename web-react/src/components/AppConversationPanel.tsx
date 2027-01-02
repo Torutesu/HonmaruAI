@@ -29,6 +29,11 @@ const ConversationMessage = React.memo(function ConversationMessage({api,body,cr
  </article>
 })
 
+const POLL_INTERVAL_MS=10_000
+const WAKE_GRACE_MS=50
+const RECENT_READ_MS=250
+const NEAR_POLL_MS=1_000
+
 export function mergeMessages(previous:AppMessage[], incoming:AppMessage[]) {
  return [...new Map([...previous,...incoming].map(m=>[m.id,m])).values()].sort((a,b)=>a.id-b.id)
 }
@@ -200,12 +205,52 @@ export function AppConversationPanel({api,appId,tableId,rowId,title,context,onCl
   if(restoredDraft)api.drafts?.write(restoredDraft,appId,tableId,rowId)
   if(initialDraft&&!suggestion)onInitialDraftConsumed?.()
   setError('');setLoading(true);setHasMore(false);setSending(false);setOlder(false);pending.current=false;request.current=null;historyLoaded.current=false;stickToBottom.current=true;scrollAnchor.current=null
-  void refresh(generation)
-  const onAppActivity=(event:Event)=>{if((event as CustomEvent<{appId?:string}>).detail?.appId===appId)void refresh(generation)}
   const activityWindow=typeof window==='undefined'?null:window
+  const visibilityDocument=typeof document==='undefined'?null:document
+  let wake:ReturnType<typeof setTimeout>|undefined
+  let lastReadAt=Date.now()
+  let nextPollAt=lastReadAt+POLL_INTERVAL_MS
+  const cancelWake=()=>{
+   clearTimeout(wake)
+   wake=undefined
+  }
+  const readConversation=()=>{
+   cancelWake()
+   lastReadAt=Date.now()
+   void refresh(generation)
+  }
+  const onAppActivity=(event:Event)=>{
+   if((event as CustomEvent<{appId?:string}>).detail?.appId===appId)readConversation()
+  }
+  const onVisibilityChange=()=>{
+   if(visibilityDocument?.visibilityState!=='visible'){
+    cancelWake()
+    return
+   }
+   const now=Date.now()
+   const sinceRead=now-lastReadAt,untilPoll=nextPollAt-now
+   if(wake!==undefined||(sinceRead>=0&&sinceRead<RECENT_READ_MS)||(untilPoll>=0&&untilPoll<=NEAR_POLL_MS))return
+   // Give queued activity a chance to refresh first. Keep the regular poll on
+   // its original schedule so it can recover if the wake request stalls.
+   wake=setTimeout(()=>{
+    wake=undefined
+    if(visibilityDocument.visibilityState==='visible')readConversation()
+   },WAKE_GRACE_MS)
+  }
+  readConversation()
   activityWindow?.addEventListener('honmaru:app-activity-changed',onAppActivity)
-  const interval=setInterval(()=>{if(document.visibilityState==='visible')void refresh(generation)},10000)
-  return()=>{epoch.current++;clearInterval(interval);activityWindow?.removeEventListener('honmaru:app-activity-changed',onAppActivity)}
+  visibilityDocument?.addEventListener?.('visibilitychange',onVisibilityChange)
+  const interval=setInterval(()=>{
+   nextPollAt=Date.now()+POLL_INTERVAL_MS
+   if(visibilityDocument?.visibilityState==='visible')readConversation()
+  },POLL_INTERVAL_MS)
+  return()=>{
+   epoch.current++
+   cancelWake()
+   clearInterval(interval)
+   activityWindow?.removeEventListener('honmaru:app-activity-changed',onAppActivity)
+   visibilityDocument?.removeEventListener?.('visibilitychange',onVisibilityChange)
+  }
   // This hydrates once for the keyed app/record conversation. Later route
   // changes must not reset text a person has already started editing.
   // eslint-disable-next-line react-hooks/exhaustive-deps
