@@ -112,6 +112,31 @@ async function clientAgentForViewer(env, orgId, agent, members, login, options =
   return client;
 }
 
+async function presentChannelList(db, orgId, rows, login, members, access, limit) {
+  const visible = [];
+  const views = new Map();
+  for (const row of rows) {
+    const view = viewOf(row.channel, login, members, access);
+    if (!view) continue;
+    visible.push(row);
+    views.set(row.id, view);
+    if (visible.length === limit) break;
+  }
+
+  const items = [];
+  // Keep file signing and avatar reads bounded, and stay below the agent lookup cap.
+  const batchSize = 25;
+  for (let i = 0; i < visible.length; i += batchSize) {
+    const batch = visible.slice(i, i + batchSize);
+    // Two saves can point to the same message. Count its thread once, keep both saves.
+    const unique = new Map(batch.map((row) => [row.id, row]));
+    const messages = await present(db, orgId, [...unique.values()], login, (row) => views.get(row.id), members);
+    const byId = new Map(messages.map((message) => [message.id, message]));
+    for (const row of batch) items.push({ row, message: byId.get(row.id) });
+  }
+  return items;
+}
+
 // The routes for talking in a channel, and for turning what was said into
 // a decision. The decision goes through `/ai/route` itself — the same
 // router, the same allowance, the same playbook and research as anything a
@@ -3476,14 +3501,8 @@ export async function handleChannels(request, env, url, { route, after }) {
       const members = await listMembers(env.DB, orgId, who.session.github_id);
       const rows = await listSaved(env.DB, orgId, who.user.login);
       const access = await accessFor(env.DB, orgId, who.user.login);
-      const items = [];
-      for (const r of rows) {
-        const view = viewOf(r.channel, who.user.login, members, access);
-        if (!view) continue;
-        const [message] = await present(env.DB, orgId, [r], who.user.login, view, members);
-        items.push({ id: r.saved_id, remindAt: r.remind_at, remindedAt: r.reminded_at, savedAt: r.saved_at, message });
-      }
-      return json({ items });
+      const items = await presentChannelList(env.DB, orgId, rows, who.user.login, members, access);
+      return json({ items: items.map(({ row, message }) => ({ id: row.saved_id, remindAt: row.remind_at, remindedAt: row.reminded_at, savedAt: row.saved_at, message })) });
     }
     const limited = await enforce(env, request, "chat");
     if (limited) return limited;
@@ -3511,15 +3530,9 @@ export async function handleChannels(request, env, url, { route, after }) {
     if (who.denied) return who.denied;
     const members = await listMembers(env.DB, orgId, who.session.github_id);
     const access = await accessFor(env.DB, orgId, who.user.login);
-    const items = [];
-    for (const r of await listSent(env.DB, orgId, who.user.login)) {
-      const view = viewOf(r.channel, who.user.login, members, access);
-      if (!view) continue;
-      const [message] = await present(env.DB, orgId, [r], who.user.login, view, members);
-      items.push(message);
-      if (items.length >= 50) break;
-    }
-    return json({ items });
+    const rows = await listSent(env.DB, orgId, who.user.login);
+    const items = await presentChannelList(env.DB, orgId, rows, who.user.login, members, access, 50);
+    return json({ items: items.map(({ message }) => message) });
   }
 
   // Clips: messages picked from anywhere you can read, made one decision.
