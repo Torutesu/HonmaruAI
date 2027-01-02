@@ -711,6 +711,8 @@ CREATE INDEX IF NOT EXISTS hx_workflow_remote_mcp_tool_grants_lookup ON hx_workf
 ALTER TABLE hx_agent_app_grants ADD COLUMN membership_since TEXT;
 ALTER TABLE ai_teammate_runs ADD COLUMN source_message_id TEXT;
 ALTER TABLE channel_messages ADD COLUMN keep_replies INTEGER NOT NULL DEFAULT 0;
+-- A rowid-ordered seek over readable replies in this room, skipping tombstones.
+CREATE INDEX IF NOT EXISTS idx_channel_thread_reference_scan ON channel_messages(org_id, channel, parent_id) WHERE deleted_at IS NULL AND parent_id IS NOT NULL;
 -- #1233: a narrower token for the iPhone share extension.
 CREATE TABLE IF NOT EXISTS share_tokens (token TEXT PRIMARY KEY, session TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_share_tokens_session ON share_tokens(session);

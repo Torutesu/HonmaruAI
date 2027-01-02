@@ -18,7 +18,7 @@ export function ThreadReferences({api,sessionToken,channel,threadId,onClose,onOp
    let cursor:string|null=null
    const apps=new Map<string,Page['apps'][number]>(),files=new Map<string,Page['files'][number]>()
    do{
-    const query=new URLSearchParams({orgId:api.orgId,channel,messageId:threadId})
+    const query=new URLSearchParams({orgId:api.orgId,channel,messageId:threadId,skipEmpty:'1'})
     if(cursor)query.set('after',cursor)
     const timeout=setTimeout(()=>controller.abort(),15000)
     let page:Page

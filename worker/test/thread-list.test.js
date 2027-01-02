@@ -255,8 +255,52 @@ test("references scan the whole thread in pages and enforce app visibility", asy
   expect(last.apps).toEqual([{ id: "visible", name: "visible" }]);
   expect(last.nextCursor).toBeNull();
   expect((await (await call(`${url}&after=${first.nextCursor}`, mika)).json()).apps.map(a => a.id)).toEqual(["visible", "private"]);
+  const filtered = `${url}&skipEmpty=1`;
+  expect(await (await call(filtered, toru)).json()).toMatchObject({ apps: last.apps, nextCursor: null });
+  expect((await (await call(filtered, mika)).json()).apps.map(a => a.id)).toEqual(["visible", "private"]);
+  expect((await call(`${filtered}&after=oops`, toru)).status).toBe(400);
   expect((await call(`${url}&after=oops`, toru)).status).toBe(400);
   expect((await call(url.replace("channel=b:cafe", "channel=general"), toru)).status).toBe(404);
+});
+
+test("filtered references resume a bounded scan in row order and recheck access each page", async () => {
+  const root = await say(toru, "Root");
+  await env.DB.prepare(`WITH RECURSIVE hidden(n) AS (
+    VALUES (1) UNION ALL SELECT n+1 FROM hidden WHERE n<1200
+  ) INSERT INTO channel_messages (id,org_id,channel,body,created_at,parent_id,deleted_at)
+    SELECT 'hidden-'||n,?1,CASE WHEN n%2=0 THEN 'b:cafe' ELSE 'b:other' END,
+      '](#/apps/private/other)', '2026-01-01',?2,CASE WHEN n%2=0 THEN '2026-01-01' END
+    FROM hidden`).bind(ORG, root.id).run();
+  await env.DB.prepare(`WITH RECURSIVE replies(n) AS (
+    VALUES (1) UNION ALL SELECT n+1 FROM replies WHERE n<514
+  ) INSERT INTO channel_messages (id,org_id,channel,body,created_at,parent_id)
+    SELECT 'reply-'||n,?1,'b:cafe','Note','2026-01-01',?2 FROM replies`).bind(ORG, root.id).run();
+  await env.DB.prepare(`INSERT INTO message_files (id,org_id,channel,message_id,uploader,name,type,size,created_at)
+    VALUES ('f512',?1,'b:cafe','reply-512','toru','first.txt','text/plain',1,'2026-01-01'),
+           ('f513',?1,'b:cafe','reply-513','toru','second.txt','text/plain',1,'2026-01-01'),
+           ('f514',?1,'b:cafe','reply-514','toru','third.txt','text/plain',1,'2026-01-01'),
+           ('wrong',?1,'b:other','reply-513','toru','hidden.txt','text/plain',1,'2026-01-01')`).bind(ORG).run();
+  const url = `/channels/thread/references?orgId=${encodeURIComponent(ORG)}&channel=b:cafe&messageId=${root.id}&skipEmpty=1`;
+  const first = await (await call(url, toru)).json();
+  expect(first.files.map(file => file.id)).toEqual(["f512"]);
+  expect(first.nextCursor).toBeTruthy();
+  const next = `${url}&after=${encodeURIComponent(first.nextCursor)}`;
+  const last = await (await call(next, toru)).json();
+  expect(last.files.map(file => file.id)).toEqual(["f513", "f514"]);
+  expect(last.nextCursor).toBeNull();
+  await env.DB.prepare("UPDATE channel_messages SET deleted_at='2026-01-01' WHERE org_id=?1 AND id=?2").bind(ORG, root.id).run();
+  expect((await call(next, toru)).status).toBe(404);
+});
+
+test("reference scan seeks only live replies in the indexed room", async () => {
+  const index = await env.DB.prepare("SELECT sql FROM sqlite_master WHERE name='idx_channel_thread_reference_scan'").first();
+  expect(index.sql).toContain("WHERE deleted_at IS NULL AND parent_id IS NOT NULL");
+  const { results } = await env.DB.prepare(`EXPLAIN QUERY PLAN SELECT rowid
+    FROM channel_messages INDEXED BY idx_channel_thread_reference_scan
+    WHERE org_id=?1 AND channel=?2 AND parent_id=?3 AND deleted_at IS NULL AND rowid>?4
+    ORDER BY rowid LIMIT 1 OFFSET 512`).bind(ORG, "b:cafe", "root", 0).all();
+  expect(results.map(row => row.detail).join(" ")).toMatch(/SEARCH.*idx_channel_thread_reference_scan.*rowid>\?/);
+  expect(results.map(row => row.detail).join(" ")).not.toContain("TEMP B-TREE");
 });
 
 test("references exclude deleted messages, unsent files and files from another room", async () => {
@@ -275,6 +319,7 @@ test("references exclude deleted messages, unsent files and files from another r
   await env.DB.prepare("UPDATE channel_messages SET deleted_at='2026-01-01' WHERE id=?1").bind(reply.id).run();
   const url = `/channels/thread/references?orgId=${encodeURIComponent(ORG)}&channel=b:cafe&messageId=${root.id}`;
   const result = await (await call(url, toru)).json();
+  expect(await (await call(`${url}&skipEmpty=1`, toru)).json()).toEqual(result);
   expect(result.files.map(file => file.id)).toEqual(["ref_root"]);
   expect(result.files[0]).toMatchObject({ name: "notes.txt", messageId: root.id });
   expect(result.files[0].url).toBeTruthy();
@@ -286,6 +331,8 @@ test("references exclude deleted messages, unsent files and files from another r
 test("search and references stay open on replies kept after their starter alone was deleted", async () => {
   const root = await say(toru, "Starter needle secret");
   const reply = await say(mika, "Reply needle", root.id);
+  await env.DB.prepare(`INSERT INTO message_files (id,org_id,channel,message_id,uploader,name,type,size,created_at)
+    VALUES ('kept_file',?1,'b:cafe',?2,'mika','notes.txt','text/plain',1,'2026-01-01')`).bind(ORG, reply.id).run();
   const removeOne = (token, messageId) => call("/channels/messages/single", token, { method: "DELETE", body: { orgId: ORG, channel: "b:cafe", messageId } });
   expect((await removeOne(toru, root.id)).status).toBe(200);
   const where = `orgId=${encodeURIComponent(ORG)}&channel=b:cafe&messageId=${root.id}`;
@@ -294,11 +341,13 @@ test("search and references stay open on replies kept after their starter alone 
   const found = await search.json();
   expect(found.messages.map(m => m.id)).toEqual([reply.id]);
   expect(JSON.stringify(found)).not.toContain("secret");
-  expect((await call(`/channels/thread/references?${where}`, kenji)).status).toBe(200);
+  const references = await call(`/channels/thread/references?${where}&skipEmpty=1`, kenji);
+  expect(references.status).toBe(200);
+  expect((await references.json()).files.map(file => file.id)).toEqual(["kept_file"]);
   // With the last reply gone, nothing is left to read there.
   expect((await removeOne(mika, reply.id)).status).toBe(200);
   expect((await call(`/channels/thread/search?${where}&q=needle`, kenji)).status).toBe(404);
-  expect((await call(`/channels/thread/references?${where}`, kenji)).status).toBe(404);
+  expect((await call(`/channels/thread/references?${where}&skipEmpty=1`, kenji)).status).toBe(404);
 });
 
 beforeEach(async () => {
