@@ -167,7 +167,7 @@ export function harnessApi(httpBase: string, orgId: string, sessionToken: string
       method, headers, signal, body: read ? undefined : JSON.stringify({ orgId, ...(body || {}) }),
     })
     const data = await res.json().catch(() => ({}))
-    if (!res.ok) throw new HarnessApiError(data.message || `${res.status}`, res.status, typeof data.code === 'string' ? data.code : undefined)
+    if (!res.ok) throw new HarnessApiError(data?.message || `${res.status}`, res.status, typeof data?.code === 'string' ? data.code : undefined)
     return data as T
   }
   return {

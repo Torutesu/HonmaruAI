@@ -1,6 +1,6 @@
 import { useFloatingApp } from '../components/FloatingAppContext'
 import {AppConversationInbox} from '../components/AppConversationInbox'
-import {AppConversationPanel} from '../components/AppConversationPanel'
+import {AppConversationPanel,isTransientConversationError,type AppConversationAccess} from '../components/AppConversationPanel'
 import {AppAnnotationDialog, AppAnnotationLayer, AppAnnotationList, AppAnnotationMarkers, type AppAnnotationSelection} from '../components/AppAnnotation'
 import {AppRecordDialog} from '../components/AppRecordDialog'
 import {AppRowDeleteConfirm} from '../components/AppRowDeleteConfirm'
@@ -450,6 +450,26 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
   const [annotationListOpen,setAnnotationListOpen]=useState(false),[openAnnotationId,setOpenAnnotationId]=useState<string|null>(null)
   const [annotationDraft,setAnnotationDraft]=useState<{id:string;text:string;marker:AppAnnotationMeta}|null>(null)
   const [annotations,setAnnotations]=useState<AppAnnotation[]>([])
+  const conversationAccess=React.useMemo<AppConversationAccess>(()=>({
+    version:0,nextRead:0,appliedRead:0,
+    acceptPins(read,pins){
+      // An explicit empty snapshot always clears pins within this access
+      // version. Keep the newest read number so older pins cannot return.
+      if(read<=this.appliedRead)return pins?.length===0
+      this.appliedRead=read
+      return true
+    },
+    invalidatePins(){
+      this.version++
+      setAnnotations(previous=>previous.length?[]:previous)
+      setOpenAnnotationId(null)
+      setAnnotationListOpen(false)
+    },
+  }),[api,appId])
+  useLayoutEffect(()=>{
+    conversationAccess.invalidatePins()
+    return()=>{conversationAccess.version++}
+  },[conversationAccess])
   const coveredMain=floating&&chatOpen&&((floatingCompact&&!fullscreen)||(typeof innerWidth==='number'&&innerWidth<720))
   const mainRoot=useRef<HTMLDivElement|null>(null)
   const mainInteraction=useCallback((node:HTMLDivElement|null)=>{mainRoot.current=node;node?.toggleAttribute('inert',coveredMain)},[coveredMain])
@@ -478,7 +498,15 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
       if(active)setAnnotations(previous=>previous.length===0&&next.length===0?previous:next)
     }
     const refreshAnnotations=()=>{
-      void api.conversation(appId).then(result=>commitAnnotations(result.annotations||[]),()=>commitAnnotations([]))
+      const version=conversationAccess.version,read=++conversationAccess.nextRead
+      void api.conversation(appId).then(result=>{
+        if(!active||version!==conversationAccess.version||!conversationAccess.acceptPins(read,result.annotations))return
+        commitAnnotations(result.annotations||[])
+      },error=>{
+        if(!active||version!==conversationAccess.version||isTransientConversationError(error))return
+        if(conversationAccess.denyPanel)conversationAccess.denyPanel()
+        else conversationAccess.invalidatePins()
+      })
     }
     const onAppActivity=(event:Event)=>{if((event as CustomEvent<{appId?:string}>).detail?.appId===appId)refreshAnnotations()}
     const activityWindow=typeof window==='undefined'?null:window
@@ -486,7 +514,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
     activityWindow?.addEventListener('honmaru:app-activity-changed',onAppActivity)
     const interval=setInterval(()=>{if(document.visibilityState==='visible')refreshAnnotations()},15000)
     return()=>{active=false;clearInterval(interval);activityWindow?.removeEventListener('honmaru:app-activity-changed',onAppActivity)}
-  },[api,appId])
+  },[api,appId,conversationAccess])
   const syncAnnotations=useCallback((next:AppAnnotation[])=>setAnnotations(next.filter(annotation=>!annotation.tableId&&!annotation.rowId)),[])
   const [newColumn, setNewColumn] = useState('')
   const [newColumnType, setNewColumnType] = useState<Column['type']>('text')
@@ -724,7 +752,7 @@ export const AppView: React.FC<HarnessProps & { api: HarnessApi; appId: string; 
       nested
       actions={<><button className="pill-btn quiet" onClick={() => void customizeApp()}><Icon name="grid" size={14} />{t('Customize app')}</button><button className="pill-btn quiet" onClick={() => selectSection('settings')}><Icon name="share" size={14} />{t('Sharing')}</button><AppConversationInbox api={api} appId={app.id} onOpen={scope=>{setChatScope(scope);setChatOpen(true)}}/>{(section==='data'||section==='overview'&&Boolean(app.definition.custom?.published))&&<button className="hx-app-icon-button" aria-label={annotationActive?t('End annotation mode'):t('Add annotation')} aria-pressed={annotationActive} title={annotationActive?t('End annotation mode'):t('Add annotation')} onClick={()=>{setAnnotationSelection(null);setAnnotationActive(value=>!value)}}><Icon name="annotate" size={16}/></button>}<button className="hx-app-icon-button" aria-label={chatOpen?t('Close app conversation'):t('Open app conversation')} aria-pressed={chatOpen} onClick={()=>{setChatScope({});setChatOpen(!chatOpen)}}><Icon name="message" size={16}/></button><button className="hx-app-icon-button" aria-label={fullscreen?t('Exit full screen'):t('Full screen')} aria-pressed={fullscreen} onClick={()=>setFullscreen(!fullscreen)}><Icon name={fullscreen?'minimize':'maximize'} size={16}/></button><HarnessAppMenu api={api} appId={app.id} orgId={orgId} onSection={selectSection} onFloat={!floating&&floatApp&&['overview','data'].includes(section)?()=>{floatApp(app.id,section);onBack()}:undefined} /><button className="hx-app-icon-button" aria-label={floating?t('Close floating app'):t('Close panel')} onClick={onClose}><Icon name="x" size={16}/></button></>}
     >
-      {chatOpen&&<AppConversationPanel key={`${orgId}:${app.id}:${chatScope.rowId||"app"}`} api={api} appId={app.id} {...chatScope} title={chatScope.rowId?t('Record conversation'):app.name} initialDraft={chatScope.rowId||consumedDraft.current===initialDraft?undefined:initialDraft} onInitialDraftConsumed={consumeDraft} annotationDraft={annotationDraft} onAnnotationDraftConsumed={id=>setAnnotationDraft(current=>current?.id===id?null:current)} onAnnotationsChange={syncAnnotations} context={chatScope.rowId?(displayCellText(table.columns[0],data.rows.find(r=>r.id===chatScope.rowId)?.values[table.columns[0].id])||t('Selected record')):section==='data'?t('Current data view: {view}',{view:view.name}):undefined} onClose={()=>setChatOpen(false)}/>}
+      {chatOpen&&<AppConversationPanel key={`${orgId}:${app.id}:${chatScope.rowId||"app"}`} api={api} appId={app.id} {...chatScope} title={chatScope.rowId?t('Record conversation'):app.name} initialDraft={chatScope.rowId||consumedDraft.current===initialDraft?undefined:initialDraft} onInitialDraftConsumed={consumeDraft} annotationDraft={annotationDraft} onAnnotationDraftConsumed={id=>setAnnotationDraft(current=>current?.id===id?null:current)} access={chatScope.rowId||chatScope.tableId?undefined:conversationAccess} onAnnotationsChange={syncAnnotations} context={chatScope.rowId?(displayCellText(table.columns[0],data.rows.find(r=>r.id===chatScope.rowId)?.values[table.columns[0].id])||t('Selected record')):section==='data'?t('Current data view: {view}',{view:view.name}):undefined} onClose={()=>setChatOpen(false)}/>}
       <div ref={mainInteraction} className="hx-app-main">
       {annotationActive&&<AppAnnotationLayer key={`${appId}:${section}`} tableId={section==='data'?table.id:undefined} columns={section==='data'?displayColumns:[]} showAnnotations={annotationListOpen} onShowAnnotations={()=>setAnnotationListOpen(value=>!value)} onCancel={()=>{setAnnotationActive(false);setAnnotationListOpen(false)}} onSelect={selection=>{if(annotationSection.current!==section||currentAppId.current!==appId||currentApi.current!==api)return;setAnnotationSelection(selection);setAnnotationActive(false)}}/>}
       {(section==='overview'||section==='data')&&<AppAnnotationMarkers annotations={annotations} section={section} openId={openAnnotationId} onOpenChange={setOpenAnnotationId}/>}
