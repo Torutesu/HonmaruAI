@@ -318,24 +318,134 @@ test.each(['table','board','calendar'] as const)('record search filters the %s v
   expect(state.api.updateRow).toBeUndefined()
 })
 
-test('Data Viewer exports the searched view rows with relation labels',async()=>{
+test('grouped search reads each record once and reuses linked lookups until refresh', async () => {
+  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'})
+  vi.stubGlobal('window',new EventTarget())
+  let titleReads = 0, linkedIdReads = 0
+  const rows = Array.from({length:24},(_,i)=>({
+    id:`row-${i}`,
+    updatedAt:'',
+    values:{get title(){titleReads++;return `Record ${i}`},stage:'Open',customer:['customer_ref','missing_ref']},
+  }))
+  const linkedRows = Array.from({length:24},(_,i)=>({
+    get id(){linkedIdReads++;return i===23?'customer_ref':`other-${i}`},
+    updatedAt:'',
+    values:{name:i===23?'Preferred label':`Customer ${i}`},
+  }))
+  const columns = [{id:'title',name:'Title',type:'text'},{id:'stage',name:'Stage',type:'select'},{id:'customer',name:'Customer',type:'relation',targetEntity:'customers',multiple:true}]
+  const customerTable = {id:'customers',name:'Customers',columns:[{id:'name',name:'Name',type:'text'}]}
+  const view = {id:'all',type:'table',name:'All',groupBy:'stage',rows,lanes:[{key:'Open',rows}]}
+  const entityRows = vi.fn().mockImplementation(async (tableId:string)=>({rows:tableId==='customers'
+    ? [...linkedRows,{id:'customer_ref',values:{name:'Duplicate row label'}}]
+    : [{id:'customer_ref',values:{name:'Duplicate entity label'}}]}))
+  state.api = {
+    app:vi.fn().mockResolvedValue({app:{id:'tasks',name:'Tasks',version:1,definition:{views:[view]}},table:{id:'tasks',name:'Tasks',columns},rows,views:[view],canCustomize:false}),
+    personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'all',views:[],computed:[],layouts:{}}),
+    appDatabase:vi.fn().mockResolvedValue({entities:[{key:'customers',table:customerTable},{key:'customers',table:{...customerTable,id:'duplicate'}}]}),
+    entityRows,
+    conversation:vi.fn().mockResolvedValue({annotations:[]}),
+  }
+  await act(async()=>{tree=create(<AppView httpBase="https://api.example" orgId="team:one" sessionToken="one" api={state.api} appId="tasks" onBack={()=>{}} onClose={()=>{}} initialSection="data"/>)})
+  const search = (value:string)=>act(()=>tree!.root.findByProps({type:'search'}).props.onChange({target:{value}}))
+  const visible = ()=>tree!.root.findAllByType('tr').filter(row=>row.props['data-row'])
+  titleReads = 0
+  linkedIdReads = 0
+  search('no match')
+  expect(visible()).toHaveLength(0)
+  expect(titleReads).toBe(rows.length)
+  expect(linkedIdReads).toBeLessThanOrEqual(linkedRows.length)
+
+  search('preferred label, missing_ref')
+  expect(visible().map(row=>row.props['data-row'])).toEqual(rows.map(row=>row.id))
+  search('duplicate')
+  expect(visible()).toHaveLength(0)
+  search('preferred label')
+
+  entityRows.mockResolvedValueOnce({rows:[{id:'customer_ref',values:{name:'Renamed label'}}]})
+  await act(async()=>{window.dispatchEvent(new Event('focus'))})
+  expect(visible()).toHaveLength(0)
+  search('renamed label')
+  expect(visible()).toHaveLength(rows.length)
+
+  entityRows.mockRejectedValueOnce(new HarnessApiError('Forbidden',403))
+  await act(async()=>{window.dispatchEvent(new Event('focus'))})
+  expect(visible()).toHaveLength(0)
+  search('customer_ref, missing_ref')
+  expect(visible()).toHaveLength(rows.length)
+})
+
+test.each([false,true])('Data Viewer exports the searched view rows with relation labels (grouped: %s)',async grouped=>{
  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'});const download=vi.spyOn(csvExport,'downloadCsv').mockImplementation(()=>{}),downloadExcel=vi.spyOn(csvExport,'downloadXlsx').mockImplementation(()=>{})
  const alpha={id:'a',values:{title:'Alpha',customer:'customer_a'},updatedAt:'2026-01-01T00:00:00Z'},beta={id:'b',values:{title:'Beta',customer:'customer_b'},updatedAt:'2026-01-02T00:00:00Z'},excluded={id:'c',values:{title:'Excluded'},updatedAt:'2026-01-03T00:00:00Z'}
- const view={id:'all',type:'table',name:'All records',rows:[alpha,beta]}
+ const view={id:'all',type:'table',name:'All records',rows:[alpha,beta],...(grouped?{groupBy:'customer',lanes:[{key:'customer_b',rows:[beta]},{key:'customer_a',rows:[alpha]}]}:{})}
  state.api={app:vi.fn().mockResolvedValue({app:{id:'tasks',name:'Tasks',description:'',icon:'grid',tableId:'tasks',version:1,channels:[],definition:{views:[view]}},table:{id:'tasks',name:'Tasks',columns:[{id:'title',name:'Title',type:'text'},{id:'customer',name:'Customer',type:'relation',targetEntity:'customers'}]},rows:[alpha,beta,excluded],views:[view],canCustomize:false}),appDatabase:vi.fn().mockResolvedValue({entities:[{key:'customers',table:{id:'customers',name:'Customers',columns:[{id:'name',name:'Name',type:'text'}]}}]}),entityRows:vi.fn().mockResolvedValue({rows:[{id:'customer_a',values:{name:'Acme'},updatedAt:''},{id:'customer_b',values:{name:'Globex'},updatedAt:''}]}),personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'all',views:[],computed:[],layouts:{}}),conversation:vi.fn().mockResolvedValue({messages:[],hasMore:false,annotations:[]}),conversationNotifications:vi.fn().mockResolvedValue({items:[]})}
  await act(async()=>{tree=create(<AppView httpBase="https://api.example" orgId="team:one" sessionToken="one" onClose={()=>{}} api={state.api} appId="tasks" onBack={()=>{}} initialSection="data"/>);await new Promise(resolve=>setTimeout(resolve,0))})
  const openMenu=()=>act(()=>tree!.root.findAllByType('button').find(node=>['More data viewer actions','その他のデータビューアー操作','Más acciones de la vista de datos','Autres actions de la vue des données','Weitere Aktionen der Datenansicht'].includes(node.props['aria-label']))!.props.onClick()),menuItem=(index:number)=>tree!.root.findAllByProps({role:'menuitem'})[index]
+ if(grouped){
+   expect(tree!.root.findAllByType('tr').flatMap(row=>row.props['data-row']||[])).toEqual(['b','a'])
+   openMenu();act(()=>menuItem(0).props.onClick())
+   expect(download.mock.calls[0][1]).toBe('"Title","Customer"\r\n"Beta","Globex"\r\n"Alpha","Acme"')
+   download.mockClear()
+ }
  act(()=>tree!.root.findAllByType('input').find(node=>node.props.type==='search')!.props.onChange({target:{value:'globex'}}));openMenu();act(()=>menuItem(0).props.onClick())
  expect(download).toHaveBeenCalledOnce();expect(download.mock.calls[0][0]).toBe('Tasks-All records');expect(download.mock.calls[0][1]).toBe('"Title","Customer"\r\n"Beta","Globex"');expect(download.mock.calls[0][1]).not.toContain('Excluded')
  openMenu();act(()=>menuItem(1).props.onClick());expect(downloadExcel).toHaveBeenCalledOnce();expect(downloadExcel.mock.calls[0][0]).toBe('Tasks-All records');expect([...downloadExcel.mock.calls[0][1].slice(0,4)]).toEqual([0x50,0x4b,0x03,0x04])
  download.mockRestore();downloadExcel.mockRestore()
 })
 
-test('Data Viewer exports enabled system columns using their displayed values in CSV and Excel',async()=>{
+test.each(['csv','xlsx'])('grouped %s preserves custom and linked date labels from the visible search', async format => {
+  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'})
+  const csv = vi.spyOn(csvExport,'downloadCsv').mockImplementation(()=>{})
+  const excel = vi.spyOn(csvExport,'downloadXlsx').mockImplementation(()=>{})
+  let timeZone = 'UTC'
+  const local = Date.prototype.toLocaleString
+  const clock = vi.spyOn(Date.prototype,'toLocaleString').mockImplementation(function(this: Date) {
+    return local.call(this,'en-US',{timeZone})
+  })
+  try {
+    const start = '2026-10-09T18:00:00Z', end = '2026-10-09T19:00:00Z'
+    const row = {id:'a',values:{start,slot:'s'},updatedAt:''}
+    const view = {id:'all',type:'table',name:'All',rows:[row],groupBy:'slot',lanes:[{key:'s',rows:[row]}]}
+    const columns = [{id:'start',name:'Start',type:'datetime'},{id:'slot',name:'Slot',type:'relation',targetEntity:'slots'}]
+    state.api = {
+      app:vi.fn().mockResolvedValue({app:{id:'tasks',name:'Tasks',version:1,definition:{views:[view]}},table:{id:'tasks',name:'Tasks',columns},rows:[row],views:[view],canCustomize:false}),
+      appDatabase:vi.fn().mockResolvedValue({entities:[{key:'slots',table:{id:'slots',name:'Slots',columns:[{id:'end',name:'End',type:'datetime'}]}}]}),
+      entityRows:vi.fn().mockResolvedValue({rows:[{id:'s',values:{end},updatedAt:''}]}),
+      personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'all',views:[],computed:[],layouts:{}}),
+      conversation:vi.fn().mockResolvedValue({annotations:[]}),
+    }
+    await act(async()=>{tree=create(<AppView httpBase="https://api.example" orgId="team:one" sessionToken="one" api={state.api} appId="tasks" onBack={()=>{}} onClose={()=>{}} initialSection="data"/>)})
+    const labels = () => [start,end].map(value=>new Date(value).toLocaleString())
+    const visible = labels()
+    const search = (value:string) => act(()=>tree!.root.findByProps({type:'search'}).props.onChange({target:{value}}))
+    search(visible[1])
+    const displayed = () => tree!.root.findAll(node=>typeof node.props.displayValue==='string').map(node=>node.props.displayValue)
+    expect(displayed()).toEqual(visible)
+    act(()=>tree!.root.findByProps({'aria-label':'その他のデータビューアー操作'}).props.onClick())
+    timeZone = 'Asia/Tokyo'
+    act(()=>tree!.root.findAllByProps({role:'menuitem'})[format==='csv'?0:1].props.onClick())
+    const text = format==='csv' ? csv.mock.calls[0][1] : new TextDecoder().decode(excel.mock.calls[0][1])
+    for (const label of visible) expect(text).toContain(label)
+    for (const label of labels()) expect(text).not.toContain(label)
+    search('')
+    expect(displayed()).toEqual(labels())
+  } finally {
+    clock.mockRestore()
+    csv.mockRestore()
+    excel.mockRestore()
+  }
+})
+
+test.each([false,true])('Data Viewer exports visible timestamps after a time zone change (grouped: %s)',async grouped=>{
  vi.stubGlobal('document',{addEventListener:vi.fn(),removeEventListener:vi.fn(),visibilityState:'visible'})
  const download=vi.spyOn(csvExport,'downloadCsv').mockImplementation(()=>{}),downloadExcel=vi.spyOn(csvExport,'downloadXlsx').mockImplementation(()=>{})
  const row={id:'ID-ABC-123',values:{title:'Alpha'},createdAt:'2026-10-09T08:07:06Z',updatedAt:'2026-10-12T11:10:09Z'}
- const view={id:'all',type:'table',name:'All records',rows:[row]}
+ const view={id:'all',type:'table',name:'All records',rows:[row],...(grouped?{groupBy:'title',lanes:[{key:'Alpha',rows:[row]}]}:{})}
+ const DateTimeFormat=Intl.DateTimeFormat
+ let timeZone='UTC'
+ const formatter=vi.spyOn(Intl,'DateTimeFormat').mockImplementation(function(locale,options){
+  return new DateTimeFormat(locale,{...options,timeZone})
+ })
  state.api={
   app:vi.fn().mockResolvedValue({app:{id:'tasks',name:'Tasks',description:'',icon:'grid',tableId:'tasks',version:1,channels:[],definition:{views:[view]}},table:{id:'tasks',name:'Tasks',columns:[{id:'title',name:'Title',type:'text'}]},rows:[row],views:[view],canCustomize:false}),
   personalViews:vi.fn().mockResolvedValue({revision:0,activeView:'all',views:[],computed:[],layouts:{}}),
@@ -349,18 +459,18 @@ test('Data Viewer exports enabled system columns using their displayed values in
  expect(state.api.savePersonalViews).toHaveBeenCalledWith('tasks',expect.objectContaining({layouts:expect.objectContaining({all:expect.objectContaining({hidden:[]})})}))
  const openMenu=()=>act(()=>tree!.root.findAllByType('button').find(node=>node.props['aria-label']==='More data viewer actions'||node.props['aria-label']==='その他のデータビューアー操作')!.props.onClick())
  const menuItem=(index:number)=>tree!.root.findAllByProps({role:'menuitem'})[index]
+ const created=systemCellText(row,'$row.createdAt'),updated=systemCellText(row,'$row.updatedAt')
+ act(()=>tree!.root.findAllByType('input').find(node=>node.props.type==='search')!.props.onChange({target:{value:created}}))
  const exportFromMenu=(index:number)=>{
   openMenu()
-  const formatter=vi.spyOn(Intl,'DateTimeFormat')
-  try {
-   act(()=>menuItem(index).props.onClick())
-   expect(formatter).toHaveBeenCalledOnce()
-  } finally {
-   formatter.mockRestore()
-  }
+  expect(tree!.root.findAllByType('tr').flatMap(tr=>tr.props['data-row']||[])).toEqual([row.id])
+  timeZone='Asia/Tokyo'
+  formatter.mockClear()
+  act(()=>menuItem(index).props.onClick())
+  timeZone='UTC'
+  expect(formatter).not.toHaveBeenCalled()
  }
  exportFromMenu(0)
- const created=systemCellText(row,'$row.createdAt'),updated=systemCellText(row,'$row.updatedAt')
  expect(download).toHaveBeenCalledOnce()
  expect(download.mock.calls[0][1]).toBe(`"Title","ID","作成日時","更新日時"\r\n"Alpha","ID-ABC-123","${created}","${updated}"`)
  expect(download.mock.calls[0][1]).not.toContain(row.createdAt)
@@ -368,6 +478,7 @@ test('Data Viewer exports enabled system columns using their displayed values in
  const workbook=new TextDecoder().decode(downloadExcel.mock.calls[0][1])
  expect(workbook).toContain('ID-ABC-123');expect(workbook).toContain(created);expect(workbook).toContain(updated)
  expect(workbook).not.toContain(row.createdAt)
+ formatter.mockRestore()
  download.mockRestore();downloadExcel.mockRestore()
 })
 
