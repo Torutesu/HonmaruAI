@@ -139,6 +139,70 @@ test("metrics say how the feed is doing, from the cards themselves", async () =>
   expect((await SELF.fetch(`https://example.com/metrics?orgId=${encodeURIComponent(ORG)}`)).status).toBe(401);
 });
 
+test("metrics read compact card rows and preserve legacy grouping", async () => {
+  const { orgMetrics } = await import("../src/insights.js");
+  const orgId = "personal:metrics-projection";
+  const now = Date.now();
+  const at = (minutesAgo) => new Date(now - minutesAgo * 60000).toISOString();
+  // Old rows can have invalid JSON. The newer expression indexes reject it on insert.
+  for (const name of ["idx_cards_recent_decided", "idx_cards_legacy_pending", "idx_cards_daily_draft"]) {
+    await env.DB.prepare(`DROP INDEX ${name}`).run();
+  }
+  const insert = `INSERT INTO cards
+    (org_id, card_id, recipient_user_id, sender_user_id, created_at, decided_at, status, data)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+  const fixtures = [
+    ["wide", "bob", "bob", at(3), at(1), "rejected",
+      JSON.stringify({ sourceApp: "郵便 📬", context: "context".repeat(2000), decision: { action: "decline", note: "note".repeat(2000) } })],
+    ["typed", "bob", "alice", at(3), at(2), "approved", '{"sourceApp":true,"decision":{"action":42}}'],
+    ["duplicate", "bob", null, at(4), at(3), "approved",
+      '{"sourceApp":"first","sourceApp":["last"],"decision":{"action":"wrong"},"decision":{"action":{"ok":true}}}'],
+    ["escaped", "bob", null, at(5), at(4), "approved",
+      String.raw`{"source\u0041pp":"x\u0000y","decision":{"actio\u006e":true}}`],
+    ["blank", "", "", at(6), null, "pending", '{"sourceApp":null,"decision":null}'],
+    ["broken", "bob", null, at(7), at(6), null, '{"sourceApp":"ignored"'],
+    ["null", "bob", null, at(8), at(7), "approved", "null"],
+    ["nul-key", "bob", null, at(9), at(8), "approved",
+      String.raw`{"sourceApp\u0000tail":"ignored","decision":{"action\u0000tail":"ignored","action":"first","action":false}}`],
+    ["nested-duplicate", "bob", null, at(10), at(9), "approved",
+      String.raw`{"decision":{"\u0061ction":"decline","action":"approve"}}`],
+    ["string-decision", "bob", null, at(11), at(10), "approved",
+      JSON.stringify({ decision: '{"action":"decline"}' })],
+  ];
+  await env.DB.batch(fixtures.map((fixture) => env.DB.prepare(insert).bind(orgId, ...fixture)));
+
+  let cardRowsSize;
+  const db = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!sql.includes("FROM cards")) return statement;
+      return {
+        bind(...args) {
+          return {
+            async all() {
+              const result = await statement.bind(...args).all();
+              cardRowsSize = JSON.stringify(result.results).length;
+              return result;
+            },
+          };
+        },
+      };
+    },
+  };
+  const metrics = await orgMetrics(db, orgId);
+  expect(metrics).toMatchObject({ cards: 10, pending: 1, decided: 9, selfAddressed: 1, declineRate: 1 / 9 });
+  expect(metrics.bySource).toEqual([
+    { source: "You", count: 6 }, { source: true, count: 1 }, { source: "郵便 📬", count: 1 },
+    { source: ["last"], count: 1 }, { source: "x\0y", count: 1 },
+  ]);
+  expect(metrics.byAction).toEqual([
+    { action: "approved", count: 3 }, { action: 42, count: 1 }, { action: "decline", count: 1 },
+    { action: { ok: true }, count: 1 }, { action: true, count: 1 }, { action: "decided", count: 1 },
+    { action: "approve", count: 1 },
+  ]);
+  expect(cardRowsSize).toBeLessThan(4096);
+});
+
 test("the router is told what the team carries and what it decided lately", async () => {
   const { recipientLoad, recentDecisions } = await import("../src/insights.js");
   const load = await recipientLoad(env.DB, ORG);
