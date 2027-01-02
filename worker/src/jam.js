@@ -39,6 +39,8 @@ export const AUDIO_TYPES = new Set(["audio/webm", "audio/ogg", "audio/mp4", "aud
 export const JAM_SIGNAL_BUDGET = 1500;
 
 const STORE = (orgId, key) => `jam:${orgId}:${key}`;
+// Each value may include a full live transcript. Keep only one small batch in flight.
+const JAM_SNAPSHOT_BATCH_SIZE = 8;
 
 // Keep concurrent joins to the same channel ordered while one of them is
 // rechecking access. Other Jam messages and unrelated channels remain free.
@@ -341,12 +343,30 @@ export async function jamStatesFor(relay, orgId, login, githubId) {
   if (!keys.size) return [];
   const members = await listMembers(relay.db, orgId, githubId);
   const access = await accessFor(relay.db, orgId, login);
-  const out = [];
+  const visible = [];
   for (const key of keys) {
     const view = viewOf(key, login, members, access);
-    if (!view) continue;
-    const meta = await relay.state.storage.get(STORE(orgId, key));
-    out.push(customEvent("jam_state", { channel: view, ...jamState(jamPeers(relay.state.getWebSockets(), orgId, key), members, meta) }));
+    if (view) visible.push({ key, view, storageKey: STORE(orgId, key) });
+  }
+
+  const out = [];
+  for (let i = 0; i < visible.length; i += JAM_SNAPSHOT_BATCH_SIZE) {
+    const batch = visible.slice(i, i + JAM_SNAPSHOT_BATCH_SIZE);
+    const metadata = await relay.state.storage.get(batch.map(({ storageKey }) => storageKey));
+    const peersByKey = new Map(batch.map(({ key }) => [key, []]));
+    // Pair this read with the current attachments before the next await can
+    // leave us holding metadata from a Jam that has since ended and restarted.
+    for (const ws of relay.state.getWebSockets()) {
+      if (typeof ws.readyState === "number" && ws.readyState !== 1) continue;
+      const att = ws.deserializeAttachment?.();
+      if (att?.orgId === orgId && att.jam && !att.jam.pending) {
+        peersByKey.get(att.jam.key)?.push({ att });
+      }
+    }
+    for (const { key, view, storageKey } of batch) {
+      const peers = peersByKey.get(key).sort((a, b) => String(a.att.jam.since).localeCompare(String(b.att.jam.since)));
+      out.push(customEvent("jam_state", { channel: view, ...jamState(peers, members, metadata.get(storageKey)) }));
+    }
   }
   return out;
 }
