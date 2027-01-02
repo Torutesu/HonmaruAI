@@ -278,12 +278,16 @@ async function originalsOf(db, orgId, rows) {
   const out = new Map();
   for (let i = 0; i < ids.length; i += 90) {
     const chunk = ids.slice(i, i + 90);
+    const requested = chunk.map((_, j) => `(?${j + 2})`).join(", ");
+    // Drive the join from the requested IDs so SQLite seeks each primary key,
+    // even when it has no statistics for the workspace's messages.
     const { results } = await db.prepare(
       `SELECT m.id, m.channel, m.parent_id, m.created_at, m.kind, m.body, m.author_login, m.deleted_at,
               COALESCE(u.name, (SELECT ca.name FROM custom_agents ca WHERE ca.org_id = m.org_id AND 'agent:' || ca.id = m.author_login), (SELECT 'Webhook · ' || h.name FROM hx_room_hooks h WHERE h.org_id = m.org_id AND h.channel = m.channel AND 'webhook:' || h.id = m.author_login)) AS author_name,
               (SELECT f.name FROM message_files f WHERE f.org_id = m.org_id AND f.message_id = m.id ORDER BY f.created_at LIMIT 1) AS file_name
-         FROM channel_messages m LEFT JOIN users u ON u.login = m.author_login
-        WHERE m.org_id = ?1 AND m.id IN (${chunk.map((_, j) => `?${j + 2}`).join(", ")})`
+         FROM (VALUES ${requested}) wanted
+         CROSS JOIN channel_messages m ON m.id = wanted.column1 AND m.org_id = ?1
+         LEFT JOIN users u ON u.login = m.author_login`
     ).bind(orgId, ...chunk).all();
     for (const r of results || []) out.set(r.id, r);
   }
