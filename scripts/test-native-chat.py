@@ -4,9 +4,11 @@
 This extracts unchanged Swift declarations/methods; it does not build the iOS app,
 use a session/keychain, or make network calls. UIKit/SwiftUI rendering still needs
 simulator/device acceptance. Run: python3 scripts/test-native-chat.py
+Add --benchmark-quotes to measure pin updates in an optimized fixture.
 """
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,18 +21,25 @@ def between(source, start, end):
 
 
 models = between(service, 'struct ChatReaction:', 'struct ChatMemberStatus:')
+benchmark_quotes = sys.argv[1:] == ['--benchmark-quotes']
+if not benchmark_quotes:
+    # Count constructor calls in the fixture instead of enforcing a timing threshold.
+    quote_initializer = '    init(of m: ChatMessage) {\n'
+    assert models.count(quote_initializer) == 1
+    models = models.replace(quote_initializer, quote_initializer + '        QuoteBuilds.count += 1\n')
+    models += 'enum QuoteBuilds { static var count = 0 }\n'
 models += between(service, 'struct ChatThreadItem:', '/// A user group:')
 models += between(service, 'struct ChatThread:', 'struct ChatScheduled:')
 models += between(store, 'struct ChatOutbox {', '/// Everything the chat tab knows')
 
 methods = between(store, '    private struct ThreadRange', '    /// The open thread\'s replies') + between(store, '    private struct ThreadRead', '    var unreadThreads:')
-methods += between(store, '    func open(_ view:', '    /// Messages in another language')
+methods += between(store, '    private func currentHistory(', '    /// Messages in another language')
 methods += between(store, '    func markRead(_ view:', '    /// A conversation\'s latest messages')
 methods += between(store, '    private func heldMessage(', '    /// The server has it: its copy')
 methods += between(store, '    /// Bound before picker', '    /// A conversation with several')
 methods += between(store, '    private struct ReactionChange', '    /// Take the link cards')
 methods += between(store, '    /// One navigation owns', '    func pins(')
-methods += between(store, '    /// A changed or new message', '    private func receiveMessage(')
+methods += between(store, '    /// A changed or new message', '    private var inboxRefresh:')
 # No production declaration is edited except access control for test fixtures.
 methods = methods.replace('private ', '')
 
@@ -183,19 +192,61 @@ checks = r'''
         // Quotes update in channels, open/cached threads, pending outbox and composer references.
         var original = message("original", "old words"), quoted = message("quoted")
         quoted.replyTo = ChatQuote(of: original)
+        quoted.threadParent = quoted.replyTo
         var unrelated = message("unrelated"); unrelated.replyTo = ChatQuote(of: message("other", "keep"))
+        var otherChannel = quoted; otherChannel.channel = "b:other"
         store.messages["b:general"] = [quoted, unrelated]
+        store.messages[otherChannel.channel] = [otherChannel]
         store.thread = ChatThread(parent: parent, replies: [quoted])
         store.threads = [ChatThreadItem(parent: parent, replies: [quoted], replyCount: 1, lastReplyAt: reply.createdAt, unread: true)]
-        store.heldSends["tmp-q"] = ChatOutbox.Entry(clientId: "tmp-q", user: "alice", orgId: "A", view: "b:general", text: "held", decide: false, parentId: nil, alsoChannel: false, files: [], replyTo: ChatQuote(of: original), createdAt: reply.createdAt, reason: nil)
-        original.body = "corrected"; store.upsert(original)
+        store.threadReference = quoted
+        func hold(_ id: String, user: String = "alice", org: String = "A", channel: String = "b:general") {
+            store.heldSends[id] = ChatOutbox.Entry(clientId: id, user: user, orgId: org, view: channel,
+                text: "held", decide: false, parentId: nil, alsoChannel: false, files: [],
+                replyTo: quoted.replyTo, createdAt: reply.createdAt, reason: nil)
+        }
+        hold("tmp-q")
+        hold("tmp-room", channel: otherChannel.channel)
+        hold("tmp-workspace", org: "B")
+        hold("tmp-account", user: "bob")
+        store.dataWarning = Warning(view: original.channel, replyTo: quoted.replyTo)
+        original.body = "corrected"
+        QuoteBuilds.count = 0
+        store.upsert(original)
+        check(QuoteBuilds.count == 1, "Constructed \(QuoteBuilds.count) quotes for one edit")
         check(store.messages["b:general"]![0].replyTo?.excerpt == "corrected")
+        check(store.messages["b:general"]![0].threadParent?.excerpt == "corrected")
         check(store.thread!.replies[0].replyTo?.excerpt == "corrected")
         check(store.threadCache.values.flatMap { $0.replies }.first { $0.id == "quoted" }?.replyTo?.excerpt == "corrected")
-        original.deleted = true; store.upsert(original)
+        check(store.threadReference?.replyTo?.excerpt == "corrected")
+        check(store.heldSends["tmp-q"]?.replyTo?.excerpt == "corrected")
+        check(store.dataWarning?.replyTo?.excerpt == "corrected")
+        original.body = "corrected " + String(repeating: "abcdefghijklmno ", count: 256)
+        let manyReplies = (0..<100).map { index -> ChatMessage in
+            var row = message("quote-\(index)")
+            row.replyTo = quoted.replyTo
+            return row
+        }
+        store.thread = ChatThread(parent: parent, replies: manyReplies)
+        QuoteBuilds.count = 0
+        original.pinned = true
+        store.upsert(original)
+        check(QuoteBuilds.count == 1, "Constructed \(QuoteBuilds.count) quotes for one pin with 100 replies")
+        let largeQuote = store.quote(of: original)
+        check(largeQuote.excerpt.count == 120 && largeQuote.excerpt.hasPrefix("corrected ") && largeQuote.excerpt.hasSuffix("…"))
+        check(store.thread!.replies.allSatisfy { $0.replyTo == largeQuote })
+        original.deleted = true
+        QuoteBuilds.count = 0
+        store.upsert(original)
+        check(QuoteBuilds.count == 1, "Constructed \(QuoteBuilds.count) quotes for one deletion")
         check(store.messages["b:general"]![0].replyTo?.deleted == true && store.messages["b:general"]![0].replyTo?.excerpt == "")
         check(store.threads[0].replies[0].replyTo?.deleted == true)
         check(store.heldSends["tmp-q"]?.replyTo?.deleted == true)
+        check(store.dataWarning?.replyTo?.deleted == true)
+        check(store.messages[otherChannel.channel] == [otherChannel])
+        for id in ["tmp-room", "tmp-workspace", "tmp-account"] {
+            check(store.heldSends[id]?.replyTo == quoted.replyTo, "Changed a held quote outside its scope")
+        }
         check(store.quote(of: original).excerpt == "")
         check(store.messages["b:general"]![1].replyTo?.excerpt == "keep")
         // Reaction feedback precedes the response; duplicate taps do not toggle twice.
@@ -586,8 +637,42 @@ checks = r'''
 }
 '''
 
+quote_benchmark = r'''
+}
+@main struct QuoteBenchmark {
+    @MainActor static func main() {
+        for count in [1, 100] {
+            let channel = "b:general"
+            let body = String(repeating: "abcdefghijklmno ", count: 256)
+            var original = ChatMessage(id: "source", channel: channel, kind: "message",
+                                       body: body, mine: false, createdAt: "2026-01-01T00:00:00Z")
+            let initial = ChatQuote(of: original)
+            let replies = (0..<count).map { index -> ChatMessage in
+                var reply = ChatMessage(id: "reply-\(index)", channel: channel, kind: "message",
+                                        body: "Synthetic reply", mine: false, createdAt: original.createdAt)
+                reply.replyTo = initial
+                return reply
+            }
+            let store = ChatStore()
+            store.threadCache[store.viewKey(original.id)!] = ChatThread(parent: original, replies: replies)
+            let samples = (-5..<35).compactMap { index -> Double? in
+                original.pinned = index.isMultiple(of: 2)
+                let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                store.upsert(original)
+                let elapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start
+                return index >= 0 ? Double(elapsed) / 1_000_000 : nil
+            }.sorted()
+            print("Quote pin, \(count) replies, \(body.utf8.count) bytes, thread CPU p50/p95 (ms)",
+                  String(format: "%.3f/%.3f", samples[17], samples[33]))
+        }
+    }
+}
+'''
+
 with tempfile.TemporaryDirectory(prefix='honmaru-native-chat-') as directory:
     path = Path(directory)
-    (path / 'main.swift').write_text('import Foundation\n' + models + stubs + methods + checks)
-    subprocess.run(['swiftc', '-swift-version', '5', '-parse-as-library', str(path / 'main.swift'), '-o', str(path / 'checks')], check=True)
+    runner = quote_benchmark if benchmark_quotes else checks
+    flags = ['-O'] if benchmark_quotes else []
+    (path / 'main.swift').write_text('import Foundation\n' + models + stubs + methods + runner)
+    subprocess.run(['swiftc', '-j', '1', '-swift-version', '5', '-parse-as-library', *flags, str(path / 'main.swift'), '-o', str(path / 'checks')], check=True)
     subprocess.run([str(path / 'checks')], check=True)

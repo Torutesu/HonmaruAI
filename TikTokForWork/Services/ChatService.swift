@@ -131,11 +131,15 @@ extension ChatQuote {
 
 /// Refresh references even when the changed original is outside the loaded page.
 extension ChatMessage {
-    func refreshingQuotes(from original: ChatMessage) -> ChatMessage {
+    func refreshingQuotes(from original: ChatMessage, using quote: ChatQuote? = nil) -> ChatMessage {
         guard channel == original.channel else { return self }
+        let updatesReply = replyTo?.id == original.id
+        let updatesParent = threadParent?.id == original.id
+        guard updatesReply || updatesParent else { return self }
+        let fresh = quote ?? ChatQuote(of: original)
         var copy = self
-        if replyTo?.id == original.id { copy.replyTo = ChatQuote(of: original) }
-        if threadParent?.id == original.id { copy.threadParent = ChatQuote(of: original) }
+        if updatesReply { copy.replyTo = fresh }
+        if updatesParent { copy.threadParent = fresh }
         return copy
     }
 

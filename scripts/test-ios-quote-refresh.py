@@ -28,6 +28,11 @@ store = source('TikTokForWork/Features/Chat/ChatStore.swift')
 models = between(service, 'struct ChatReaction:', 'struct ChatMemberStatus:')
 models += between(service, 'struct ChatThreadItem:', '/// A user group:')
 models += between(service, 'struct ChatThread:', '/// New servers return one reference')
+if not args.benchmark:
+    initializer = '    init(of m: ChatMessage) {\n'
+    assert models.count(initializer) == 1
+    models = models.replace(initializer, initializer + '        QuoteBuilds.count += 1\n')
+models += 'enum QuoteBuilds { static var count = 0 }\n'
 state = between(store, '    @Published var thread: ChatThread?', '    @Published var error:')
 state += between(store, '    @Published private(set) var messages:', '    @Published private(set) var more:')
 state += between(store, '    @Published private(set) var threads:', '    /// "@sales"')
@@ -109,7 +114,9 @@ struct ChatActivity { let channel: String; let lastAt: String; let preview: Stri
         store.threadCacheWrites = 0
 
         original.body = "edited words"
+        QuoteBuilds.count = 0
         store.refreshQuotes(from: original)
+        check(QuoteBuilds.count == 1, "Expected one quote across DM alias and cached thread")
         let edited = ChatQuote(of: original)
         check(store.messages[alias]?.first?.replyTo == edited, "Canonical update missed a page loaded under the DM alias")
         check(store.threadCache[key]?.replies.first?.threadParent == edited, "Edit missed a quote in a cached thread")
