@@ -2229,7 +2229,7 @@ export async function handleHarness(request, env, url, context = {}) {
     }
     if (!sub) {
       if (request.method === "GET") {
-        const r = await renderApp(env.DB, orgId, appId);
+        const r = await renderApp(env.DB, orgId, appId, { card: url.searchParams.get("preview") === "card" });
         if (r.error) return fail(r);
         const [visibleApp] = await visibleAppLinks(env.DB, orgId, [r.app], who.user);
         const canCustomize = await mayChangeApp();
