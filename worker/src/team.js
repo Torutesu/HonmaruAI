@@ -214,10 +214,19 @@ export async function previewMemberDeparture(env, input) {
   const { target, members, leaving } = context;
   const { orgId } = input;
   const { agents, skills, rooms, version } = await departureResponsibilities(env.DB, orgId, target);
-  const eligibleCandidates=[];
-  for(const m of members.filter(m=>m.userId!==target.userId&&m.role!=='guest')) {
-    const count=rooms.length ? await env.DB.prepare('SELECT COUNT(*) AS n FROM conversation_members WHERE org_id=?1 AND login=?2 AND channel IN(SELECT value FROM json_each(?3))').bind(orgId,m.login,JSON.stringify(rooms.map(r=>r.channel))).first('n') : 0;
-    if(count===rooms.length)eligibleCandidates.push({ref:m.ref,name:m.name});
+  let candidates = members.filter(m => m.userId !== target.userId && m.role !== "guest");
+  if (rooms.length && candidates.length) {
+    const channels = JSON.stringify(rooms.map(room => room.channel));
+    // Start with the managed rooms so SQLite can look up each room by its
+    // primary key prefix instead of scanning all memberships in the workspace.
+    const { results } = await env.DB.prepare(
+      `SELECT cm.login FROM json_each(?2) AS room
+        CROSS JOIN conversation_members AS cm
+        WHERE cm.org_id = ?1 AND cm.channel = room.value
+        GROUP BY cm.login HAVING COUNT(*) = ?3`
+    ).bind(orgId, channels, rooms.length).all();
+    const joinedEveryRoom = new Set(results.map(row => row.login));
+    candidates = candidates.filter(m => joinedEveryRoom.has(m.login));
   }
   return {
     version,
@@ -225,7 +234,7 @@ export async function previewMemberDeparture(env, input) {
     agents: agents.map(a => ({ id: a.id, name: a.name, owned: a.owner_login === target.login, scope: a.scope, version: a.version })),
     skills: skills.map(s => ({ id: s.id, name: s.name, visibility: s.visibility, version: s.version })),
     rooms: rooms.map(r=>({channel:r.channel,name:r.name,version:r.version})),
-    candidates: eligibleCandidates,
+    candidates: candidates.map(m => ({ ref: m.ref, name: m.name })),
   };
 }
 

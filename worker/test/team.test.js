@@ -378,6 +378,62 @@ test('departure preview names only live managed-agent responsibilities and opaqu
   expect((await own.json()).member).toMatchObject({ref,mine:true});
 });
 
+test('departure preview checks all managed rooms in one candidate read', async () => {
+  const { memberRef, previewMemberDeparture } = await import('../src/team.js');
+  const { upsertUser, upsertMembership } = await import('../src/db.js');
+  await upsertUser(env.DB, { githubId: '9004', login: 'ari', name: 'Ari', locale: 'en' });
+  await upsertMembership(env.DB, TEAM, '9004', 'member');
+  await upsertUser(env.DB, { githubId: '9005', login: 'guest', name: 'Guest', locale: 'en' });
+  await upsertMembership(env.DB, TEAM, '9005', 'guest');
+  const candidate = async (id, name) => ({ ref: await memberRef(TEAM, id), name });
+  const dana = await candidate('9001', 'Dana');
+  const aya = await candidate('9003', 'Aya');
+  const ari = await candidate('9004', 'Ari');
+  let candidateReads = 0;
+  let failCandidateRead = false;
+  const failure = new Error('Room memberships unavailable');
+  const db = {
+    prepare(sql) {
+      if (sql.includes('conversation_members') && sql.includes('json_each')) {
+        candidateReads++;
+        if (failCandidateRead) {
+          return { bind: () => ({ all: async () => { throw failure; } }) };
+        }
+      }
+      return env.DB.prepare(sql);
+    },
+  };
+  const preview = () => previewMemberDeparture({ ...env, DB: db }, { orgId: TEAM, actorId: '9002', ref: '9002' });
+
+  expect((await preview()).candidates).toEqual([dana, aya, ari]);
+  expect(candidateReads).toBe(0);
+
+  for (const slug of ['first', 'second']) {
+    const channel = 'b:' + slug;
+    await env.DB.prepare(`INSERT INTO businesses(org_id,slug,name,private,created_by,created_at)
+      VALUES (?1,?2,?2,1,'9002','now')`).bind(TEAM, slug).run();
+    await env.DB.prepare('INSERT INTO hx_room_access(org_id,channel,version) VALUES (?1,?2,1)').bind(TEAM, channel).run();
+    for (const login of ['kenji', 'dana', 'ari', 'guest']) {
+      await env.DB.prepare(`INSERT INTO conversation_members(org_id,channel,login,added_at)
+        VALUES (?1,?2,?3,'joined')`).bind(TEAM, channel, login).run();
+    }
+    await env.DB.prepare(`INSERT INTO hx_room_roles(org_id,channel,subject_kind,subject_id,role,member_since,updated_by,updated_at)
+      SELECT ?1,?2,'person','9002','admin',created_at||'/joined','9002','now'
+      FROM memberships WHERE org_id=?1 AND user_github_id='9002'`).bind(TEAM, channel).run();
+  }
+  // Aya belongs to both room names, but only one in this workspace.
+  await env.DB.prepare(`INSERT INTO conversation_members(org_id,channel,login,added_at)
+    VALUES (?1,'b:first','aya','joined'),(?2,'b:second','aya','joined')`).bind(TEAM, REPO_ORG).run();
+
+  const result = await preview();
+  expect(result.rooms.map(room => room.channel)).toEqual(['b:first', 'b:second']);
+  expect(result.candidates).toEqual([dana, ari]);
+  expect(candidateReads).toBe(1);
+
+  failCandidateRead = true;
+  await expect(preview()).rejects.toBe(failure);
+});
+
 test('departure preview cannot inspect another member without removal authority',async()=>{
   const {memberRef}=await import('../src/team.js');
   const ref=await memberRef(TEAM,'9003');
