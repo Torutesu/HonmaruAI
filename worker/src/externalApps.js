@@ -6,7 +6,7 @@ import { sha256Hex } from "./auth.js";
 import { addRow, updateRow, deleteRow } from "./harness/tables.js";
 import { auditAppRowChange } from "./harness/appRowAudit.js";
 import { deliverExternalInvite } from "./externalInviteMail.js";
-import { sealCollaboratorRef, openCollaboratorRef, outsiderLabel, recipientFromParam } from "./harness/collaboratorRefs.js";
+import { sealCollaboratorRef, sealCollaboratorRefs, openCollaboratorRef, outsiderLabel, recipientFromParam } from "./harness/collaboratorRefs.js";
 import { MAX_PREVIEW_SOURCE, validateSource } from "./harness/customApps.js";
 import { resourceAudienceAccessSql, resourceAudiencePermissionSql, resourceAudiencePermission, listResourceAudienceRooms, readResourceAudience, writeResourceAudience } from "./harness/externalResourceAudiences.js";
 
@@ -374,8 +374,9 @@ async function appSharing(request, env, url, orgId, appId, actor, parts) {
     // when they redeemed an emailed invitation a manager typed it into: an
     // account id or login can be the address itself (#956).
     const scope = { orgId, resourceType: "app", resourceId: appId };
-    const guests = [];
-    for (const g of grants.results || []) guests.push({ ref: await sealCollaboratorRef(env.DB, scope, String(g.githubId)), ...outsiderLabel(g), email: g.invitedEmail || null, permission: g.permission, expiresAt: g.expiresAt, grantedAt: g.grantedAt });
+    const rows = grants.results || [];
+    const refs = await sealCollaboratorRefs(env.DB, scope, rows.map(row => row.githubId));
+    const guests = rows.map((row, index) => ({ ref: refs[index], ...outsiderLabel(row), email: row.invitedEmail || null, permission: row.permission, expiresAt: row.expiresAt, grantedAt: row.grantedAt }));
     return json({ guests, invites: invites.results || [], canManage: true, customUnsupported });
   }
   if (parts.length === 5 && request.method === "POST") {

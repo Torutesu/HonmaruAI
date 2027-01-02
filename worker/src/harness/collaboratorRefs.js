@@ -49,14 +49,28 @@ function unb64url(text) {
   return Uint8Array.from(s, (c) => c.charCodeAt(0));
 }
 
-/// A handle for `userId` that opens only for this one resource.
-export async function sealCollaboratorRef(db, scope, userId) {
+async function sealWithKey(key, scope, userId) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: scopeOf(scope) }, await refKey(db), enc.encode(String(userId))));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: scopeOf(scope) }, key, enc.encode(String(userId))));
   const out = new Uint8Array(iv.length + ct.length);
   out.set(iv);
   out.set(ct, iv.length);
   return PREFIX + b64url(out);
+}
+
+/// A handle for `userId` that opens only for this one resource.
+export async function sealCollaboratorRef(db, scope, userId) {
+  return sealWithKey(await refKey(db), scope, userId);
+}
+
+/// In input order, seal a fresh handle per recipient for one resource list.
+/// Read the current key once so every handle in the response uses the same key.
+export async function sealCollaboratorRefs(db, scope, userIds) {
+  if (userIds.length === 0) return [];
+  const key = await refKey(db);
+  const refs = [];
+  for (const userId of userIds) refs.push(await sealWithKey(key, scope, userId));
+  return refs;
 }
 
 /// The account id a handle stands for, or null when it was not issued by
