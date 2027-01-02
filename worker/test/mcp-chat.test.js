@@ -99,6 +99,35 @@ test('MCP timeline honors token private and DM scopes and refuses inaccessible i
   expect((await call('timeline_list', {}, expanded)).items.some(item => item.message.id === privateMessage.id)).toBe(true);
 });
 
+test('MCP timeline batches room status reads and denies pins when the read fails', async () => {
+  const root = await seed('b:general', 'my thread');
+  const reply = (await postMessage(env.DB, {
+    orgId, key: 'b:general', authorLogin: 'beth', body: 'reply for alex', parentId: root.id,
+  })).row;
+  await postMessage(env.DB, {
+    orgId, key: 'b:general', authorLogin: 'beth', body: 'another reply', parentId: root.id,
+  });
+  let roomReads = 0;
+  let failRoomRead = false;
+  const db = {
+    prepare(sql) {
+      if (/SELECT (?:b\.slug, b\.private, b\.archived_at|private,archived_at FROM businesses)/.test(sql)) {
+        roomReads++;
+        if (failRoomRead) throw new Error('Room status unavailable');
+      }
+      return env.DB.prepare(sql);
+    },
+  };
+  const count = await callChatTool({ ...env, DB: db }, actor, 'timeline_count');
+  expect(count.structuredContent).toEqual({ unreadCount: 2, considered: 2, capped: false });
+  expect(roomReads).toBe(1);
+  failRoomRead = true;
+  await expect(callChatTool({ ...env, DB: db }, actor, 'timeline_pin', { key: `m:${reply.id}`, pinned: true }))
+    .rejects.toThrow('Room status unavailable');
+  expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM channel_thread_pins WHERE org_id=?1 AND user_id=?2')
+    .bind(orgId, actor.githubId).first('n')).toBe(0);
+});
+
 test('MCP Room rename, archive, restore and archive listing preserve membership boundaries', async () => {
   await upsertBusiness(env.DB, orgId, { name: 'Roadmap', createdBy: 'mcp-b' });
   await initializeRoomRoles(env.DB, orgId, 'b:roadmap', 'mcp-b');

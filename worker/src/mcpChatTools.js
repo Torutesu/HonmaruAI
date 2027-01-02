@@ -156,18 +156,36 @@ export async function callChatTool(env, actor, name, args = {}, request = null, 
   if (name.startsWith('timeline_')) {
     const context = await mcpConversationContext(env, actor);
     const feed = await activityFeed(env.DB, actor.orgId, actor.login, context.members, { limit: 100 });
-    const canSee = async item => {
+    const roomSlugs = new Set();
+    for (const item of feed.items) {
+      const channel = item?.message?.channel;
+      if (typeof channel === 'string' && channel.startsWith('b:')) roomSlugs.add(channel.slice(2));
+    }
+    const rooms = new Map();
+    if (roomSlugs.size) {
+      // Recheck private membership and deletions with the room status, after building the feed.
+      const { success, results } = await env.DB.prepare(`
+        SELECT b.slug, b.private, b.archived_at,
+          EXISTS (SELECT 1 FROM conversation_members c
+            WHERE c.org_id=b.org_id AND c.channel='b:'||b.slug AND c.login=?3) AS joined
+        FROM businesses b
+        WHERE b.org_id=?1 AND b.slug IN (SELECT value FROM json_each(?2))
+          AND NOT EXISTS (SELECT 1 FROM hx_room_access r
+            WHERE r.org_id=b.org_id AND r.channel='b:'||b.slug AND r.deleted_at IS NOT NULL)
+      `).bind(actor.orgId, JSON.stringify([...roomSlugs]), actor.login).all();
+      if (!success) throw new Error('Could not read Activity room access.');
+      for (const room of results) rooms.set(room.slug, room);
+    }
+    const visible = feed.items.filter(item => {
       const channel = item?.message?.channel;
       if (typeof channel !== 'string') return false;
       if ((channel.startsWith('dm:') || channel.startsWith('g:')) && !actor.scopes.includes('chat:dm')) return false;
       if (channel.startsWith('b:')) {
-        const room = await env.DB.prepare('SELECT private,archived_at FROM businesses WHERE org_id=?1 AND slug=?2').bind(actor.orgId, channel.slice(2)).first();
-        if (!room || room.archived_at || (room.private && !actor.scopes.includes('chat:private'))) return false;
+        const room = rooms.get(channel.slice(2));
+        if (!room || room.archived_at || (room.private && (!room.joined || !actor.scopes.includes('chat:private')))) return false;
       }
       return Boolean(viewOf(channel, actor.login, context.members, context.access));
-    };
-    const visible = [];
-    for (const item of feed.items) if (await canSee(item)) visible.push(item);
+    });
     if (name === 'timeline_list') {
       const items = visible.filter(item => !args.unread || item.unread).slice(0, args.limit || 20);
       return mcpResult({ items, limit: args.limit || 20, unreadOnly: args.unread === true });
