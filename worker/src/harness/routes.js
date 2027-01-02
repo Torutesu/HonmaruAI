@@ -1078,7 +1078,9 @@ export async function handleHarness(request, env, url, context = {}) {
     if (!skillId) {
       if (request.method === "GET") {
         const skills = await listSkills(env.DB, orgId, me);
-        for (const skill of skills) skill.canEdit = (skill.canShare || await allowed(env.DB, orgId, who.session.github_id, 'harness.delete_others'));
+        const canEditOthers = skills.some(skill => !skill.canShare)
+          && await allowed(env.DB, orgId, who.session.github_id, 'harness.delete_others');
+        for (const skill of skills) skill.canEdit = skill.canShare || canEditOthers;
         return json({ skills });
       }
       if (request.method === "POST") {
