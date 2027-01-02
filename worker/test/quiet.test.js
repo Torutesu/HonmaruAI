@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { beforeEach, expect, test } from "vitest";
 import schemaSql from "../schema.sql?raw";
 import worker from "../src/index.js";
-import { outsideSchedule, cleanSchedule, quietFor, pauseUntil } from "../src/quiet.js";
+import { outsideSchedule, cleanSchedule, quietFor, quietEnds, pauseUntil } from "../src/quiet.js";
 import { queueMessagePushes, sendDuePushes, PUSH_DELAY_MS } from "../src/pushes.js";
 import { listMembers } from "../src/team.js";
 
@@ -65,7 +65,6 @@ test("paused from /me, and a message waiting for a push is held until the pause 
 });
 
 test("quiet time ends at the end of a pause, at the next allowed minute, or not soon enough to hold for", async () => {
-  const { quietEnds } = await import("../src/quiet.js");
   const { upsertUser } = await import("../src/db.js");
   await upsertUser(env.DB, { githubId: "q9", login: "qq", name: "Q", avatarUrl: null, locale: "en" });
   const now = new Date("2026-10-13T10:00:00Z"); // a Tuesday, 19:00 in Tokyo
@@ -80,7 +79,6 @@ test("quiet time ends at the end of a pause, at the next allowed minute, or not 
 });
 
 test("hours shorter than a quarter hour are found from any minute, and held for", async () => {
-  const { quietEnds } = await import("../src/quiet.js");
   const { upsertUser } = await import("../src/db.js");
   await upsertUser(env.DB, { githubId: "q8", login: "qs", name: "S", avatarUrl: null, locale: "en" });
   const hours = (from, to, days = [1, 2, 3, 4, 5]) => env.DB.prepare("UPDATE users SET timezone = 'UTC', notify_paused_until = NULL, notify_schedule = ?1 WHERE login = 'qs'")
@@ -108,4 +106,24 @@ test("hours shorter than a quarter hour are found from any minute, and held for"
   // Past the hours, tomorrow's are more than a hold away.
   await env.DB.prepare("UPDATE users SET notify_paused_until = NULL WHERE login = 'qs'").run();
   expect(await ends("2026-10-13T09:06:00Z")).toBeNull();
+});
+
+test("quiet end reuses one wall-clock formatter across a half-hour daylight-saving change", async () => {
+  await env.DB.prepare("UPDATE users SET timezone = ?1, notify_schedule = ?2 WHERE login = 'toru'")
+    .bind("Australia/Lord_Howe", JSON.stringify({ enabled: true, days: [0], from: "02:35", to: "02:37" })).run();
+  const original = Intl.DateTimeFormat;
+  let wallClockFormatters = 0;
+  Intl.DateTimeFormat = new Proxy(original, {
+    construct(target, args, newTarget) {
+      if (args[1]?.hourCycle === "h23") wallClockFormatters += 1;
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+  try {
+    const next = await quietEnds(env.DB, "toru", new Date("2026-10-03T14:30:00Z"));
+    expect(next?.toISOString()).toBe("2026-10-03T15:35:00.000Z");
+    expect(wallClockFormatters).toBeLessThanOrEqual(1);
+  } finally {
+    Intl.DateTimeFormat = original;
+  }
 });
