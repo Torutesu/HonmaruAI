@@ -1664,15 +1664,33 @@ async function handle(request, env, url, ctx) {
       if (!orgId) return json({ message: "orgId is required" }, 400);
       const denied = await requireMember(env, request, orgId);
       if (denied) return denied;
-      const who = await viewerLogin();
+      const session = await getSession(env.DB, request.headers.get("x-session-token"));
+      // Apply the archive limit before visibility filtering. Read the rooms,
+      // current membership, and private access in the same database snapshot.
       const { results } = await env.DB.prepare(
-        "SELECT slug, name, COALESCE(private, 0) AS private, archived_at FROM businesses WHERE org_id = ?1 AND archived_at IS NOT NULL ORDER BY archived_at DESC LIMIT 200"
-      ).bind(orgId).all();
-      const channels = [];
-      for (const r of results || []) {
-        if (r.private && !(await canTouchChannel(env.DB, orgId, r.slug, who))) continue;
-        channels.push({ slug: r.slug, name: r.name, private: Boolean(r.private), archivedAt: r.archived_at });
-      }
+        `WITH recent AS (
+           SELECT slug, name, COALESCE(private, 0) AS private, archived_at
+             FROM businesses WHERE org_id = ?1 AND archived_at IS NOT NULL
+            ORDER BY archived_at DESC LIMIT 200
+         )
+         SELECT r.slug, r.name, r.private, r.archived_at, m.role
+           FROM recent r
+           JOIN memberships m ON m.org_id = ?1 AND m.user_github_id = ?2
+           LEFT JOIN users u ON u.github_id = m.user_github_id
+          WHERE r.private = 0 OR (
+            u.login <> '' AND EXISTS (
+              SELECT 1 FROM conversation_members c
+               WHERE c.org_id = ?1 AND c.channel = 'b:' || r.slug AND c.login = u.login
+            ) AND NOT EXISTS (
+              SELECT 1 FROM hx_room_access a
+               WHERE a.org_id = ?1 AND a.channel = 'b:' || r.slug AND a.deleted_at IS NOT NULL
+            )
+          )
+          ORDER BY r.archived_at DESC`
+      ).bind(orgId, String(session.github_id)).all();
+      const channels = (results || [])
+        .filter(r => !r.private || r.role.trim().toLowerCase() !== "guest")
+        .map(r => ({ slug: r.slug, name: r.name, private: Boolean(r.private), archivedAt: r.archived_at }));
       return json({ channels });
     }
     // Bring an archived channel back, with everything it held. Whoever may
