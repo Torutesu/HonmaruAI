@@ -31,6 +31,94 @@ async function open() {
   await act(async () => { tree = create(<HarnessWorkflows {...props} />) })
   await act(async () => { tree.root.findByProps({ 'data-workflow': workflow.id }).props.onClick() })
 }
+test('a failed workflow directory load stops loading and offers an explicit reload', async () => {
+  const updated = { ...workflow, name: 'Fresh workflow' }
+  state.api.workflows.mockRejectedValueOnce(new Error('Directory unavailable')).mockResolvedValueOnce({ workflows: [updated] })
+
+  await act(async () => { tree = create(<HarnessWorkflows {...props} />) })
+  expect(tree.root.findByProps({ role: 'alert' }).children).toContain('Directory unavailable')
+  expect(tree.root.findAllByProps({ className: 'empty' })).toHaveLength(0)
+  expect(state.api.workflows).toHaveBeenCalledTimes(1)
+
+  await act(async () => { await button('Reload workflows').props.onClick() })
+  expect(state.api.workflows).toHaveBeenCalledTimes(2)
+  expect(tree.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
+  expect(tree.root.findByProps({ 'data-workflow': workflow.id }).findByProps({ className: 'row-main' }).children).toContain(updated.name)
+})
+test('refreshing the workflow directory hides old rows until access is checked again', async () => {
+  await open()
+  let rejectRefresh!: (reason: Error) => void
+  state.api.workflows.mockReturnValueOnce(new Promise((_, reject) => { rejectRefresh = reject }))
+    .mockResolvedValueOnce({ workflows: [] })
+
+  await act(async () => { tree.root.findByProps({ 'aria-label': 'Back' }).props.onClick() })
+  const rowsWhileLoading = tree.root.findAllByProps({ 'data-workflow': workflow.id }).length
+  await act(async () => { rejectRefresh(new Error('Directory unavailable')) })
+  expect(rowsWhileLoading).toBe(0)
+  expect(tree.root.findAllByProps({ 'data-workflow': workflow.id })).toHaveLength(0)
+  expect(button('Edit workflow')).toBeUndefined()
+
+  await act(async () => { await button('Reload workflows').props.onClick() })
+  expect(tree.root.findAllByProps({ 'data-workflow': workflow.id })).toHaveLength(0)
+  expect(JSON.stringify(tree.toJSON())).toContain('No workflows yet.')
+})
+test.each([
+  { older: 'success', latest: 'success' },
+  { older: 'failure', latest: 'success' },
+  { older: 'success', latest: 'failure' },
+] as const)('an older directory $older cannot replace a newer $latest', async ({ older, latest }) => {
+  const fresh = { ...workflow, id: 'wf_fresh', name: 'Current workflow' }
+  let resolveRetry!: (value: { workflows: typeof workflow[] }) => void
+  let rejectRetry!: (reason: Error) => void
+  const pending = new Promise<{ workflows: typeof workflow[] }>((resolve, reject) => {
+    resolveRetry = resolve
+    rejectRetry = reject
+  })
+  state.api.workflows.mockRejectedValueOnce(new Error('Directory unavailable')).mockReturnValueOnce(pending)
+  if (latest === 'success') state.api.workflows.mockResolvedValueOnce({ workflows: [fresh] })
+  else state.api.workflows.mockRejectedValueOnce(new Error('Current directory failure'))
+  state.api.createWorkflow = vi.fn().mockResolvedValue({ workflow: fresh })
+
+  await act(async () => { tree = create(<HarnessWorkflows {...props} />) })
+  await act(async () => { button('Set up an automation').props.onClick() })
+  await act(async () => { button('Manual setup').props.onClick() })
+  await act(async () => { tree.root.findByProps({ 'aria-label': 'Workflow name' }).props.onChange({ target: { value: fresh.name } }) })
+  await act(async () => { void button('Reload workflows').props.onClick() })
+  expect(button('Save workflow').props.disabled).toBe(false)
+  await act(async () => { await button('Save workflow').props.onClick() })
+  expect(state.api.workflows).toHaveBeenCalledTimes(3)
+
+  await act(async () => {
+    if (older === 'success') resolveRetry({ workflows: [workflow] })
+    else rejectRetry(new Error('Older directory failure'))
+  })
+  expect(tree.root.findAllByProps({ 'data-workflow': workflow.id })).toHaveLength(0)
+  expect(tree.root.findAllByProps({ 'data-workflow': fresh.id })).toHaveLength(latest === 'success' ? 1 : 0)
+  expect(tree.root.findAllByProps({ role: 'alert' }).flatMap(alert => alert.children))
+    .toEqual(latest === 'success' ? [] : ['Current directory failure'])
+})
+test('opening workflow details after a directory failure discards the pending reload when returning', async () => {
+  const fresh = { ...workflow, id: 'wf_fresh', name: 'Current workflow' }
+  let resolveRetry!: (value: { workflows: typeof workflow[] }) => void
+  state.api.workflows.mockRejectedValueOnce(new Error('Directory unavailable'))
+    .mockReturnValueOnce(new Promise<{ workflows: typeof workflow[] }>(resolve => { resolveRetry = resolve }))
+    .mockResolvedValue({ workflows: [fresh] })
+  state.api.workflow.mockResolvedValue({ workflow: fresh, runs: [], summary: emptySummary, canEdit: true })
+  const navigate = vi.fn()
+
+  await act(async () => { tree = create(<HarnessWorkflows {...props} onNavigateWorkflow={navigate} />) })
+  await act(async () => { void button('Reload workflows').props.onClick() })
+  await act(async () => { tree.update(<HarnessWorkflows {...props} onNavigateWorkflow={navigate} requestedWorkflowId={fresh.id} />) })
+  await act(async () => { tree.root.findByProps({ 'aria-label': 'Back' }).props.onClick() })
+  expect(navigate).toHaveBeenCalledOnce()
+  expect(navigate).toHaveBeenCalledWith()
+  await act(async () => { tree.update(<HarnessWorkflows {...props} onNavigateWorkflow={navigate} />) })
+  await act(async () => { resolveRetry({ workflows: [workflow] }) })
+
+  expect(tree.root.findAllByProps({ 'data-workflow': workflow.id })).toHaveLength(0)
+  expect(tree.root.findAllByProps({ 'data-workflow': fresh.id })).toHaveLength(1)
+  expect(tree.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
+})
 test('failed runs link to the source chat for recovery without rerunning the workflow',async()=>{
  const failed={id:'run_failed',workflowId:workflow.id,startedAt:'2026-10-24T10:00:00.000Z',status:'failed',trigger:'schedule',log:[],usage:null}
  state.api.workflow.mockResolvedValue({workflow,runs:[failed],summary:emptySummary,canEdit:true})

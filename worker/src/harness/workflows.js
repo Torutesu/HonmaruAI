@@ -3,15 +3,17 @@ import {enqueueWorkflowProgram,settleWorkflowProgram} from './workflowCodeJobs.j
 import {recordWorkflowUsage,workflowRunUsage} from './workflowUsage.js';
 import {workflowSourceMayRun} from './workflowSourceAuthority.js';
 import {clearScheduledBudgetSkip,recordScheduledBudgetSkip,tryWorkflowNotice} from './workflowNoticeDelivery.js';
-import {ensureWorkflowSafety,readWorkflowSafety,workflowBudgetStatus,workflowBudgetWindows,workflowAiBudgetWindows,workflowBudgetReason,recoverWorkflowBudgetPause,pauseWorkflowForBudget,workflowSettlementStatements} from './workflowSafety.js';
+import {ensureWorkflowSafety,readWorkflowSafety,workflowSafetyColumns,workflowBudgetStatus,workflowBudgetWindows,workflowAiBudgetWindows,workflowBudgetReason,recoverWorkflowBudgetPause,pauseWorkflowForBudget,workflowSettlementStatements} from './workflowSafety.js';
 import {managedAutomationGuard,managedAutomationRelease,managedAutomationMayRun} from './appAutomationGuard.js';
 import {workflowApprovalClaimAuthority,workflowEffectAuthority} from './workflowEffectAuthority.js';
 import { mayUseApp, mayUseTable, mayWriteTableRecords } from './resourceAccess.js';
+import { ROLE_RANK } from '../auth.js';
 import { allowed } from '../permissions.js';
 import { appConnectionsForViewer,invokeAppConnection } from './appConnectionGrants.js';
 import { holdWorkflowEvent } from './workflowHeld.js';
 import { WORKFLOW_WEBHOOK_REPLAY_TTL_MS, verifyWorkflowWebhook } from './workflowWebhookSignature.js';
 import { mayUseConversation } from './conversationAccess.js';
+import { conversationWriteAuthority } from './conversationWriteAuthority.js';
 import { getMode } from './mode.js';
 import { enforce } from '../ratelimit.js';
 import { callRemoteMcpTool, remoteMcpTools } from './remoteMcp.js';
@@ -43,7 +45,7 @@ import { workflowStepInputPreview, workflowPreviewBytes, publicWorkflowInputPrev
 // is what carries it on (or ends it) — afterDecision in relay.js calls
 // settleWorkflowApproval.
 
-import { getUserByLogin, getUserByGithubId, isMember } from "../db.js";
+import { businessSlug, getUserByLogin, getUserByGithubId, isMember } from "../db.js";
 import { postMessage } from "../channels.js";
 import { nextRunAt, nextScheduledRunAt, CADENCES, isTimeZone, isIsoInstant, MIN_SCHEDULE_INTERVAL_MS, MAX_SCHEDULE_INTERVAL_MS, validateCronExpression } from "../schedule.js";
 import { appendCardEvent } from "../events.js";
@@ -628,12 +630,18 @@ async function unavailableProgramNode(db,orgId,steps) {
   return node?null:{error:'Choose an available execution node in this workspace.'};
 }
 
+async function readableWorkflowSource(db, orgId, workflowId, viewerId) {
+  if (!workflowId) return null;
+  const source = await db.prepare('SELECT channel FROM hx_workflow_sources WHERE org_id=?1 AND workflow_id=?2').bind(orgId, workflowId).first();
+  return source && !await mayUseConversation(db, orgId, viewerId, source.channel) ? false : source;
+}
+
 export async function mayViewWorkflow(db, orgId, workflow, viewerId) {
-  if (!workflow) return false;
-  if(workflow.id){
-    const source=await db.prepare('SELECT channel FROM hx_workflow_sources WHERE org_id=?1 AND workflow_id=?2').bind(orgId,workflow.id).first();
-    if(source&&!await mayUseConversation(db,orgId,viewerId,source.channel))return false;
-  }
+  if (!workflow || await readableWorkflowSource(db, orgId, workflow.id, viewerId) === false) return false;
+  return mayViewWorkflowResources(db, orgId, workflow, viewerId);
+}
+
+async function mayViewWorkflowResources(db, orgId, workflow, viewerId) {
   if (workflow.trigger?.tableId && !(await mayUseTable(db, orgId, workflow.trigger.tableId, viewerId))) return false;
   if (workflow.trigger?.type === 'app_record_change' && !(await mayUseApp(db, orgId, workflow.trigger.appId, viewerId))) return false;
   for (const step of workflow.steps || []) {
@@ -657,19 +665,90 @@ export async function getWorkflow(db, orgId, id, opts = {}) {
 }
 
 export async function listWorkflows(db, orgId, { viewerId } = {}) {
-  const { results } = await db.prepare("SELECT * FROM hx_workflows WHERE org_id = ?1 ORDER BY created_at ASC").bind(orgId).all();
-  const {results: sourceRows} = await db.prepare("SELECT workflow_id AS workflowId, channel FROM hx_workflow_sources WHERE org_id = ?1").bind(orgId).all();
-  const sourceChannels = new Map((sourceRows || []).map(source => [source.workflowId, source.channel]));
-  const visible = [];
+  const { results } = await db.prepare(`SELECT w.*, source.channel AS source_channel FROM hx_workflows w
+    LEFT JOIN hx_workflow_sources source ON source.org_id=w.org_id AND source.workflow_id=w.id
+    WHERE w.org_id=?1 ORDER BY w.created_at ASC`).bind(orgId).all();
+  const entries = [];
+  const roomCandidates = new Map();
   for (const row of results || []) {
     const wf = publicWorkflow(await sealLegacyHookSecret(db, row));
-    if (!viewerId || await mayViewWorkflow(db, orgId, wf, viewerId)) visible.push({
-      ...wf,
-      ...(viewerId && sourceChannels.has(wf.id) ? {sourceChannel:sourceChannels.get(wf.id)} : {}),
-      safety:await readWorkflowSafety(db,orgId,wf.id),
-    });
+    const channel = viewerId && workflowListPostRoom(wf, row.source_channel);
+    if (channel) {
+      roomCandidates.set(wf.id, channel);
+      entries.push({ wf, row });
+      continue;
+    }
+    const source = viewerId ? await readableWorkflowSource(db, orgId, wf.id, viewerId) : null;
+    if (source !== false && (!viewerId || await mayViewWorkflowResources(db, orgId, wf, viewerId))) {
+      entries.push({ wf, sourceChannel: source?.channel });
+    }
+  }
+  if (!entries.length) return [];
+
+  const { results: safetyRows } = await db.prepare(`SELECT workflow_id,${workflowSafetyColumns}
+    FROM hx_workflow_safety WHERE org_id=?1 AND workflow_id IN (SELECT value FROM json_each(?2))`)
+    .bind(orgId, JSON.stringify(entries.map(({ wf }) => wf.id))).all();
+  const safetyById = new Map(safetyRows.map(({ workflow_id, ...safety }) => [workflow_id, safety]));
+
+  // Recheck membership for every entry after the per-workflow checks. When
+  // there are Room candidates, read membership, Room access and sources in
+  // the same statement so a demotion cannot leave fallback entries visible.
+  const rooms = new Map();
+  let viewerRole;
+  if (roomCandidates.size) {
+    const { success, results: readable } = await db.prepare(`WITH candidates AS (
+        SELECT key AS workflow_id,value AS channel FROM json_each(?3)
+      ), readable_rooms AS MATERIALIZED (
+        SELECT candidate.channel FROM (SELECT DISTINCT channel FROM candidates) candidate
+        WHERE ${conversationWriteAuthority('?1', 'candidate.channel', '?2')}
+          AND NOT EXISTS(SELECT 1 FROM hx_room_access room
+            WHERE room.org_id=?1 AND room.channel=candidate.channel AND room.deleted_at IS NOT NULL)
+      ), readable_workflows AS (
+        SELECT w.id,w.trigger,w.steps,source.channel AS sourceChannel
+        FROM candidates candidate
+        JOIN readable_rooms room ON room.channel=candidate.channel
+        JOIN hx_workflows w ON w.org_id=?1 AND w.id=candidate.workflow_id
+        LEFT JOIN hx_workflow_sources source ON source.org_id=w.org_id AND source.workflow_id=w.id
+        WHERE source.workflow_id IS NULL OR source.channel=candidate.channel
+      )
+      SELECT member.role AS viewerRole,w.*
+      FROM memberships member LEFT JOIN readable_workflows w ON 1
+      WHERE member.org_id=?1 AND member.user_github_id=?2`)
+      .bind(orgId, String(viewerId), JSON.stringify(Object.fromEntries(roomCandidates))).all();
+    if (success === false || !Array.isArray(readable)) throw new Error('Could not read workflow listing permissions.');
+    viewerRole = readable[0]?.viewerRole;
+    for (const room of readable) {
+      if (room.id != null) rooms.set(room.id, room);
+    }
+  } else if (viewerId) {
+    const member = await db.prepare('SELECT role FROM memberships WHERE org_id=?1 AND user_github_id=?2')
+      .bind(orgId, String(viewerId)).first();
+    viewerRole = member?.role;
+  }
+  if (viewerId) {
+    const role = typeof viewerRole === 'string' ? viewerRole.trim().toLowerCase() : null;
+    if (role === 'guest' || !ROLE_RANK.has(role)) return [];
+  }
+
+  const visible = [];
+  for (const { wf, row, sourceChannel } of entries) {
+    const room = rooms.get(wf.id);
+    if (row && (!room || row.trigger !== room.trigger || row.steps !== room.steps)) continue;
+    const channel = row ? room.sourceChannel : sourceChannel;
+    visible.push({ ...wf, ...(channel != null ? { sourceChannel: channel } : {}), safety: safetyById.get(wf.id) ?? null });
   }
   return visible;
+}
+
+// Only stored business rooms can use the SQL access check here. Workflows
+// with other resource dependencies still use their normal visibility checks.
+function workflowListPostRoom(workflow, sourceChannel) {
+  if (!['manual', 'schedule'].includes(workflow.trigger?.type) || workflow.trigger.tableId) return null;
+  if (!Array.isArray(workflow.steps)) return null;
+  const channel = workflow.steps[0]?.channel;
+  if (typeof channel !== 'string' || !channel.startsWith('b:') || businessSlug(channel.slice(2)) !== channel.slice(2)) return null;
+  if (sourceChannel !== null && sourceChannel !== channel) return null;
+  return workflow.steps.every(step => step?.type === 'post' && step.channel === channel && !step.tableId && !step.agentId) ? channel : null;
 }
 
 function workflowRemoteMcpGrantStatements(db, orgId, workflowId, steps, grantedBy, at, { removeUnused = false, requireUpdatedAt = null } = {}) {
