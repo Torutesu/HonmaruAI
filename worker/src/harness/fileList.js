@@ -24,7 +24,7 @@ export async function listWorkspaceFiles(db,{orgId,userId,scope,query='',directo
  const {results}=await db.prepare(`SELECT f.id,f.scope,f.path,COALESCE(o.source,'unknown') AS origin,CASE WHEN EXISTS(SELECT 1 FROM users author WHERE author.github_id=f.created_by) THEN f.created_by ELSE 'deleted-user' END AS created_by,f.created_at,f.updated_at,f.current_version,v.kind,v.content_type,v.size
   FROM hx_workspace_files f JOIN hx_workspace_file_versions v ON v.org_id=f.org_id AND v.file_id=f.id AND v.version=f.current_version
   LEFT JOIN hx_workspace_file_origins o ON o.org_id=f.org_id AND o.file_id=f.id
-  WHERE f.org_id=?1 AND (?15 IS NULL OR f.id=?15) AND (?14 IS NULL OR COALESCE(o.source,'unknown')=?14) AND ${fileScopeAuthority('f.org_id','f.scope','?2')}
+  WHERE f.org_id=?1 AND ${exactFileId===null?'(?15 IS NULL OR f.id=?15)':'f.id=?15'} AND (?14 IS NULL OR COALESCE(o.source,'unknown')=?14) AND ${fileScopeAuthority('f.org_id','f.scope','?2')}
    AND (?3 IS NULL OR f.scope=?3) AND instr(lower(f.path),lower(?4))>0 AND substr(f.path,1,length(?5))=?5
    AND (?13=0 OR instr(substr(f.path,length(?5)+1),'/')=0)
    AND (?6 IS NULL OR f.created_by=?6) AND (?7 IS NULL OR f.created_at>=?7) AND (?8 IS NULL OR f.created_at<=?8)
