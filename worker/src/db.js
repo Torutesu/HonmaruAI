@@ -166,14 +166,13 @@ export async function cardsCreatedSince(db, orgId, login, since) {
     .filter(Boolean);
 }
 
-export async function loadContexts(db, orgId) {
-  const { results } = await db
-    .prepare("SELECT user_id, data FROM contexts WHERE org_id = ?1")
-    .bind(orgId)
-    .all();
-  const contexts = {};
-  for (const row of results) contexts[row.user_id] = JSON.parse(row.data);
-  return contexts;
+export async function loadContext(db, orgId, userId) {
+  const row = await db
+    .prepare("SELECT data FROM contexts WHERE org_id = ?1 AND user_id = ?2")
+    .bind(orgId, userId)
+    .first();
+  // A stored JSON null still counts as an existing row for context updates.
+  return row ? JSON.parse(row.data) : undefined;
 }
 
 export async function saveContext(db, orgId, userId, context) {

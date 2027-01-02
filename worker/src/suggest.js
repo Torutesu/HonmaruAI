@@ -1,4 +1,4 @@
-import { getSession, isMember, getUserByGithubId, loadContexts, listBusinesses } from "./db.js";
+import { getSession, isMember, getUserByGithubId, loadContext, listBusinesses } from "./db.js";
 import { enforce } from "./ratelimit.js";
 import { listMembers } from "./team.js";
 import { listRoutines } from "./routines.js";
@@ -56,7 +56,7 @@ export async function gatherMaterial(db, orgId, user, members, { now = new Date(
     return m?.name || displayName(login);
   };
   const me = members.find((m) => m.login === user.login);
-  const [cards, businesses, routines, messages, contexts] = await Promise.all([
+  const [cards, businesses, routines, messages, context] = await Promise.all([
     db.prepare(
       `SELECT data, status, created_at, sender_user_id, recipient_user_id FROM cards
         WHERE org_id = ?1 AND (sender_user_id = ?2 OR recipient_user_id = ?2)
@@ -71,7 +71,7 @@ export async function gatherMaterial(db, orgId, user, members, { now = new Date(
         WHERE org_id = ?1 AND author_login = ?2 AND deleted_at IS NULL AND channel LIKE 'b:%'
         ORDER BY created_at DESC LIMIT 12`
     ).bind(orgId, user.login).all().then((r) => r.results || []).catch(() => []),
-    loadContexts(db, orgId).catch(() => ({})),
+    loadContext(db, orgId, user.login).catch(() => undefined),
   ]);
 
   const day = 24 * 60 * 60 * 1000;
@@ -93,7 +93,7 @@ export async function gatherMaterial(db, orgId, user, members, { now = new Date(
   const channelName = (key) => businesses.find((b) => `b:${b.slug}` === key)?.name || key.slice(2);
   return {
     me: { name: me?.name || user.name || displayName(user.login), title: me?.title || null },
-    howIWork: clip(contexts?.[user.login]?.text || "", 600) || null,
+    howIWork: clip(context?.text || "", 600) || null,
     teammates: members.filter((m) => m.login !== user.login).slice(0, 15).map((m) => ({ name: m.name, title: m.title || null })),
     channels: businesses.map((b) => ({ name: b.name, slug: b.slug })),
     waitingOnOthers: sentWaiting.slice(0, 8),
