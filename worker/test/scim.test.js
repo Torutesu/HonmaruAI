@@ -11,7 +11,7 @@ const ORG = "team:acme";
 let owner;
 const pending = [];
 const ctx = { waitUntil: (p) => pending.push(p) };
-const call = async (path, { token, key, method = "GET", body } = {}) => {
+const call = async (path, { token, key, method = "GET", body, db = env.DB } = {}) => {
   const res = await worker.fetch(new Request(`https://example.com${path}`, {
     method,
     headers: {
@@ -19,7 +19,7 @@ const call = async (path, { token, key, method = "GET", body } = {}) => {
       ...(token ? { "x-session-token": token } : {}), ...(key ? { authorization: `Bearer ${key}` } : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
-  }), env, ctx);
+  }), db === env.DB ? env : { ...env, DB: db }, ctx);
   while (pending.length) await pending.shift();
   return res;
 };
@@ -201,4 +201,116 @@ test("groups become user groups, and follow the provider's members", async () =>
 
   expect((await call(`/scim/v2/Groups/${group.id}`, { key, method: "DELETE" })).status).toBe(204);
   expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM user_groups WHERE org_id = ?1").bind(ORG).first()).n).toBe(0);
+});
+
+function trackReads(matches, fail = () => false) {
+  const reads = [];
+  const db = {
+    prepare(sql) {
+      const statement = env.DB.prepare(sql);
+      if (!matches(sql)) return statement;
+      return {
+        bind(...values) {
+          const bound = statement.bind(...values);
+          const read = async (method, args) => {
+            reads.push(values);
+            if (fail(values)) throw new Error("Test dropped a directory read");
+            return bound[method](...args);
+          };
+          return { all: (...args) => read("all", args), first: (...args) => read("first", args) };
+        },
+      };
+    },
+  };
+  return { db, reads };
+}
+
+test("SCIM hydrates names only for the filtered user page", async () => {
+  const key = await makeKey();
+  await env.DB.prepare(
+    `WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n < 249)
+     INSERT INTO scim_users SELECT ?1, printf('%03d', n),
+       CASE n WHEN 1 THEN '8602' ELSE printf('missing-%d', n) END,
+       printf('user%03d@acme.jp', n), CASE WHEN n < 3 THEN 'match' ELSE NULL END,
+       CASE WHEN n = 0 THEN NULL ELSE 'Directory name' END, 1, '2026', '2026' FROM seq`
+  ).bind(ORG).run();
+  await env.DB.prepare("INSERT INTO scim_users VALUES ('other', 'foreign', '8601', 'foreign@other.test', 'match', NULL, 1, '2026', '2026')").run();
+
+  const names = trackReads((sql) => /SELECT github_id, (?:name|login, name).*FROM users/.test(sql));
+  const list = async (query, db = names.db) => (await call(`/scim/v2/Users?${query}`, { key, db })).json();
+  const page = await list("startIndex=2&count=2");
+  expect(page).toMatchObject({ totalResults: 250, startIndex: 2, itemsPerPage: 2, Resources: [
+    { id: "001", displayName: "Aya" }, { id: "002", displayName: "Directory name" },
+  ] });
+  expect(names.reads).toEqual([[JSON.stringify(["8602", "missing-2"])]]);
+  names.reads.length = 0;
+  const filter = encodeURIComponent('externalId eq "match"');
+  expect(await list(`filter=${filter}&count=0`)).toMatchObject({ totalResults: 3, itemsPerPage: 0, Resources: [] });
+  expect(await list("startIndex=999999999999999999999")).toMatchObject({ totalResults: 250, Resources: [] });
+  expect(names.reads).toEqual([]);
+  expect(await list(`filter=${filter}&startIndex=3`)).toMatchObject({ totalResults: 3, Resources: [{ id: "002" }] });
+  expect(await list(`filter=${encodeURIComponent('emails.value eq " USER000@ACME.JP "')}`))
+    .toMatchObject({ totalResults: 1, Resources: [{ id: "000", displayName: "user000@acme.jp" }] });
+  const capped = await list("count=999");
+  expect(capped.itemsPerPage).toBe(200);
+  expect(capped.Resources.at(-1).id).toBe("199");
+
+  const dropped = trackReads(
+    (sql) => /SELECT github_id, (?:name|login, name).*FROM users/.test(sql),
+    ([id]) => id.startsWith("[") || id === "8602",
+  );
+  expect(await list("count=2", dropped.db)).toMatchObject({ totalResults: 250, Resources: [
+    { id: "000", displayName: "user000@acme.jp" }, { id: "001", displayName: "Directory name" },
+  ] });
+  expect(dropped.reads).toEqual([[JSON.stringify(["missing-0", "8602"])], ["missing-0"], ["8602"]]);
+});
+
+test("SCIM reads only visible group members and keeps workspace and member ordering", async () => {
+  const key = await makeKey();
+  await env.DB.prepare(
+    `INSERT INTO scim_users VALUES
+      (?1, 'a', '8601', 'z@acme.jp', NULL, NULL, 1, '2026', '2026'),
+      (?1, 'z', '8602', 'a@acme.jp', NULL, NULL, 1, '2026', '2026'),
+      ('other', 'foreign', '8602', 'foreign@other.test', NULL, NULL, 1, '2026', '2026')`
+  ).bind(ORG).run();
+  await env.DB.prepare(
+    `INSERT INTO scim_groups VALUES
+      (?1, '3', 'off-page', '営業', NULL, '2026', '2026'),
+      (?1, '2', 'empty', 'Empty', 'External', '2026', '2026'),
+      (?1, '1', 'visible', ' Équipe ', NULL, '2026', '2026'),
+      ('other', 'foreign', 'visible', 'Équipe', NULL, '2026', '2026')`
+  ).bind(ORG).run();
+  await env.DB.prepare(
+    `INSERT INTO user_group_members VALUES
+      (?1, 'visible', 'u:toru@acme.jp'), (?1, 'visible', 'u:aya@acme.jp'),
+      (?1, 'off-page', 'u:aya@acme.jp'), ('other', 'visible', 'u:aya@acme.jp')`
+  ).bind(ORG).run();
+
+  const matches = (sql) => sql.includes("FROM user_group_members g");
+  const members = trackReads(matches, ([, handle]) => handle === "off-page");
+  const list = async (query, db = members.db) => (await call(`/scim/v2/Groups?${query}`, { key, db })).json();
+  const page = await list("count=2");
+  expect(page).toMatchObject({ totalResults: 3, itemsPerPage: 2, Resources: [
+    { id: "1", members: [
+      { value: "z", display: "a@acme.jp", $ref: "https://example.com/scim/v2/Users/z" },
+      { value: "a", display: "z@acme.jp", $ref: "https://example.com/scim/v2/Users/a" },
+    ] },
+    { id: "2", members: [] },
+  ] });
+  expect(members.reads).toEqual([[ORG, JSON.stringify(["visible", "empty"])]]);
+  members.reads.length = 0;
+  const filter = encodeURIComponent('displayName eq "équipe"');
+  const excluded = await list(`filter=${filter}&excludedAttributes=MeMbErS`);
+  expect(excluded).toMatchObject({ totalResults: 1, Resources: [{ id: "1" }] });
+  expect(excluded.Resources[0]).not.toHaveProperty("members");
+  expect(await list("count=0")).toMatchObject({ totalResults: 3, Resources: [] });
+  expect(members.reads).toEqual([]);
+  expect(await list(`filter=${encodeURIComponent('externalId eq "External"')}`))
+    .toMatchObject({ totalResults: 1, Resources: [{ id: "2", members: [] }] });
+
+  const dropped = trackReads(matches, ([, handle]) => handle.startsWith("["));
+  expect(await list("count=2", dropped.db)).toEqual(page);
+  expect(dropped.reads).toEqual([[ORG, JSON.stringify(["visible", "empty"])], [ORG, "visible"], [ORG, "empty"]]);
+  const unavailable = trackReads(matches, () => true);
+  expect((await call("/scim/v2/Groups?count=2", { key, db: unavailable.db })).status).toBe(500);
 });
