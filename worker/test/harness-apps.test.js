@@ -102,6 +102,64 @@ beforeEach(async () => {
   outsider = await createSession(env.DB, "9104", "gho_nobody");
 });
 
+test("app listing and Harness Home load links at the 100-app workspace limit", async () => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const appIds = Array.from({ length: 100 }, (_, index) => `limit-app-${String(index).padStart(2, "0")}`);
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO hx_tables (id,org_id,name,columns,created_by,created_at,updated_at)
+      SELECT 'limit-table-' || key, ?1, value, '[]', '9101', ?2, ?2 FROM json_each(?3)`)
+      .bind(ORG, at, JSON.stringify(appIds)),
+    env.DB.prepare(`INSERT INTO hx_apps (id,org_id,name,table_id,definition,created_by,created_at,updated_at)
+      SELECT value, ?1, value, 'limit-table-' || key, '{"views":[]}', '9101',
+        datetime(?2, '+' || key || ' seconds'), ?2 FROM json_each(?3)`)
+      .bind(ORG, at, JSON.stringify(appIds)),
+    env.DB.prepare(`INSERT INTO businesses (org_id,slug,name,private,created_by,created_at)
+      VALUES (?1,'alpha','Alpha',0,'9101',?2), (?1,'zeta','Zeta',0,'9101',?2),
+        (?1,'foreign','Foreign',0,'9101',?2)`).bind(ORG, at),
+    env.DB.prepare(`INSERT INTO hx_app_links (app_id,org_id,channel,created_by,created_at)
+      VALUES (?1,?3,'b:zeta','9101',?4), (?1,?3,'b:alpha','9101',?4),
+        (?2,?3,'b:alpha','9101',?4), (?1,'personal:elsewhere','b:foreign','9104',?4)`)
+      .bind(appIds[0], appIds.at(-1), ORG, at),
+  ]);
+
+  const listing = await get(`/apps?orgId=${ORG}`, mika);
+  expect(listing.status).toBe(200);
+  const { apps } = await listing.json();
+  expect(apps.map(app => app.id)).toEqual(appIds);
+  expect(apps[0].channels).toEqual(["b:alpha", "b:zeta"]);
+  expect(apps[1].channels).toEqual([]);
+  expect(apps.at(-1).channels).toEqual(["b:alpha"]);
+
+  const home = await get(`/harness/home?orgId=${ORG}`, mika);
+  expect(home.status).toBe(200);
+  const { apps: summaries } = await home.json();
+  expect(summaries.map(app => app.id)).toEqual(appIds.slice(0, 12));
+  expect(summaries[0].channels).toEqual(apps[0].channels);
+
+  const filtered = await get(`/apps?orgId=${ORG}&channel=b%3Aalpha`, mika);
+  expect(filtered.status).toBe(200);
+  expect((await filtered.json()).apps).toEqual([apps[0], apps.at(-1)]);
+});
+
+test.each(["hx_apps", "hx_app_links"])("app listing and Harness Home fail when the %s read drops", async table => {
+  const created = await send("POST", "/apps", toru, { orgId: ORG, template: "tracker", sample: false });
+  expect(created.status).toBe(201);
+  const db = env.DB;
+  egressTestEnv = { ...env, DB: {
+    prepare(sql) {
+      if (!sql.startsWith(`SELECT ${table === "hx_apps" ? "*" : "app_id, channel"} FROM ${table} WHERE`)) return db.prepare(sql);
+      return { bind: () => ({ all: async () => { throw new Error("Synthetic listing read failure"); } }) };
+    },
+    batch: statements => db.batch(statements),
+  } };
+
+  for (const path of ["/apps", "/harness/home"]) {
+    const failed = await get(`${path}?orgId=${ORG}`, mika);
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ message: "Something went wrong on our side.", requestId: expect.any(String) });
+  }
+});
+
 test("a workspace is simple until an admin makes it a harness", async () => {
   const before = await (await get(`/orgs/mode?orgId=${ORG}`, mika)).json();
   expect(before).toMatchObject({ mode: "simple", canEdit: false, modes: ["simple", "harness"] });
