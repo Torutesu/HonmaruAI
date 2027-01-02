@@ -2,13 +2,15 @@ import React,{useCallback,useEffect,useRef,useState} from 'react'
 import type {App,AppConnection,AppEntity,Gateway,HarnessApi,Step} from '../utils/harness'
 import {useT} from '../utils/i18n'
 import {Icon} from './Icon'
+import type {WorkflowSyntaxResult} from './workflowSyntax'
+import {createWorkflowSyntaxChecker} from './workflowSyntaxChecker'
 
 export function WorkflowProgramEditor({api,step,onChange,sourceApps=[]}:{api:HarnessApi;step:Step;onChange:(step:Step)=>void;sourceApps?:Array<{app:Pick<App,'id'|'name'>;entities:AppEntity[]}>}) {
  const t=useT(),generation=useRef(0),connectionGeneration=useRef(0)
  const lineNumbers=useRef<HTMLPreElement>(null)
- const compileGeneration=useRef(0)
+ const syntaxChecker=useRef<ReturnType<typeof createWorkflowSyntaxChecker> | null>(null)
  const [nodes,setNodes]=useState<Gateway[]>([]),[agents,setAgents]=useState<Array<{id:string;handle:string;name:string;emoji?:string|null}>>([]),[busy,setBusy]=useState(false),[error,setError]=useState('')
- const [compileState,setCompileState]=useState<{status:'idle'|'checking'|'ready'|'error'|'unavailable';diagnostics:Array<{line:number;column:number;message:string}>;output:string}>({status:'idle',diagnostics:[],output:''})
+ const [compileState,setCompileState]=useState<WorkflowSyntaxResult & {status:'idle'|'checking'|'ready'|'error'|'unavailable'}>({status:'idle',diagnostics:[],output:''})
  const [connectionAppId,setConnectionAppId]=useState(step.sourceConnections?.[0]?.appId||step.sourceAppId||sourceApps[0]?.app.id||''),[connections,setConnections]=useState<AppConnection[]>([]),[connectionsBusy,setConnectionsBusy]=useState(false),[connectionsError,setConnectionsError]=useState('')
  const load=useCallback(async()=>{
   const token=++generation.current;setBusy(true);setError('')
@@ -27,22 +29,28 @@ export function WorkflowProgramEditor({api,step,onChange,sourceApps=[]}:{api:Har
  },[api,connectionAppId])
  const bytes=new TextEncoder().encode(step.code||'').length
  useEffect(()=>{
-  const code=step.code||'',token=++compileGeneration.current
-  if(!code.trim()||new TextEncoder().encode(code).length>48000){setCompileState({status:'idle',diagnostics:[],output:''});return()=>{compileGeneration.current++}}
+  const checker=createWorkflowSyntaxChecker()
+  syntaxChecker.current=checker
+  return()=>{
+   checker.dispose()
+   syntaxChecker.current=null
+  }
+ },[])
+ useEffect(()=>{
+  const code=step.code||''
+  if(!code.trim()||bytes>48000){setCompileState({status:'idle',diagnostics:[],output:''});return}
+  syntaxChecker.current?.prepare()
+  const controller=new AbortController()
   const timer=setTimeout(()=>{
    setCompileState(previous=>({...previous,status:'checking'}))
-   void import('typescript').then(ts=>{
-    const result=ts.transpileModule(code,{fileName:'workflow.ts',reportDiagnostics:true,compilerOptions:{target:ts.ScriptTarget.ESNext,module:ts.ModuleKind.ESNext,jsx:ts.JsxEmit.Preserve,verbatimModuleSyntax:true}})
-    if(token!==compileGeneration.current)return
-    const diagnostics=(result.diagnostics||[]).filter(item=>item.category===ts.DiagnosticCategory.Error).map(item=>{
-     const location=item.file&&item.start!==undefined?item.file.getLineAndCharacterOfPosition(item.start):null
-     return {line:location?location.line+1:0,column:location?location.character+1:0,message:ts.flattenDiagnosticMessageText(item.messageText,'\n')}
-    })
-    setCompileState({status:diagnostics.length?'error':'ready',diagnostics,output:result.outputText})
-   }).catch(()=>{if(token===compileGeneration.current)setCompileState({status:'unavailable',diagnostics:[],output:''})})
+   syntaxChecker.current?.check(code,controller.signal,result=>{
+    setCompileState(result
+     ? {...result,status:result.diagnostics.length?'error':'ready'}
+     : {status:'unavailable',diagnostics:[],output:''})
+   })
   },300)
-  return()=>{clearTimeout(timer);compileGeneration.current++}
- },[step.code])
+  return()=>{clearTimeout(timer);controller.abort()}
+ },[step.code,bytes])
  const lineCount=(step.code||'').split('\n').length
  const selectedSources=(step.sourceTables??(step.sourceEntityId&&step.sourceTableId?[{appId:step.sourceAppId,entityId:step.sourceEntityId,tableId:step.sourceTableId}]:[])).map(source=>({...source,appId:source.appId||step.sourceAppId||''}))
  const selectedAgentIds=new Set(step.sourceAgents??[])
