@@ -100,14 +100,23 @@ export async function scheduleFollowup(db, { orgId, channel, threadId = null, ag
 const statusFilter = (param) => `(${param} = 'all' OR status = ${param} OR (${param} = 'scheduled' AND status = 'running'))`;
 
 export async function listFollowups(db, orgId, { channel, agentId, status = "scheduled", viewerId } = {}) {
+  if (!viewerId) return [];
   const { results } = await db.prepare(`SELECT * FROM hx_followups
     WHERE org_id = ?1 AND ${statusFilter('?2')} AND (?3 IS NULL OR channel = ?3)
       AND (?4 IS NULL OR agent_id = ?4)
     ORDER BY due_at, id LIMIT ?5`)
     .bind(orgId, status, channel || null, agentId || null, channel ? -1 : 200).all();
   const visible = [];
+  // Reuse an approval only until the next conversation. A failed read can
+  // look like a denial, so the next row still gets its own check in that case.
+  let allowedChannel = null;
   for (const row of results || []) {
-    if (viewerId && await mayUseConversation(db, orgId, viewerId, row.channel)) visible.push(pub(row));
+    if (allowedChannel === null || allowedChannel !== row.channel) {
+      allowedChannel = null;
+      if (!await mayUseConversation(db, orgId, viewerId, row.channel)) continue;
+      allowedChannel = row.channel;
+    }
+    visible.push(pub(row));
   }
   return visible;
 }
